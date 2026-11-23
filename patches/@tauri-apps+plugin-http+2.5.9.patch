@@ -1,0 +1,62 @@
+diff --git a/node_modules/@tauri-apps/plugin-http/dist-js/index.cjs b/node_modules/@tauri-apps/plugin-http/dist-js/index.cjs
+index f1bba45..6921195 100644
+--- a/node_modules/@tauri-apps/plugin-http/dist-js/index.cjs
++++ b/node_modules/@tauri-apps/plugin-http/dist-js/index.cjs
+@@ -29,6 +29,11 @@ var core = require('@tauri-apps/api/core');
+  * @module
+  */
+ const ERROR_REQUEST_CANCELLED = 'Request cancelled';
++/** 将网关的 Unicode 头值还原成 Headers 接受的 UTF-8 字节字符串。 */
++function responseHeaderValueToByteString(value) {
++    if (!/[^\u0000-\u00ff]/.test(value)) return value;
++    return Array.from(new TextEncoder().encode(value), (byte) => String.fromCharCode(byte)).join('');
++}
+ /**
+  * Fetch a resource from the network. It returns a `Promise` that resolves to the
+  * `Response` to that `Request`, whether it is successful or not.
+@@ -113,9 +118,13 @@ async function fetch(input, init) {
+         throw new Error(ERROR_REQUEST_CANCELLED);
+     }
+     signal?.addEventListener('abort', () => void abort());
+-    const { status, statusText, url, headers: responseHeaders, rid: responseRid } = await core.invoke('plugin:http|fetch_send', {
++    const { status, statusText, url, headers: rawResponseHeaders, rid: responseRid } = await core.invoke('plugin:http|fetch_send', {
+         rid
+     });
++    const responseHeaders = rawResponseHeaders.map(([name, value]) => [
++        name,
++        responseHeaderValueToByteString(value)
++    ]);
+     const dropBody = () => {
+         return core.invoke('plugin:http|fetch_cancel_body', { rid: responseRid });
+     };
+diff --git a/node_modules/@tauri-apps/plugin-http/dist-js/index.js b/node_modules/@tauri-apps/plugin-http/dist-js/index.js
+index 01f0ea4..9b3cb35 100644
+--- a/node_modules/@tauri-apps/plugin-http/dist-js/index.js
++++ b/node_modules/@tauri-apps/plugin-http/dist-js/index.js
+@@ -27,6 +27,11 @@ import { invoke } from '@tauri-apps/api/core';
+  * @module
+  */
+ const ERROR_REQUEST_CANCELLED = 'Request cancelled';
++/** 将网关的 Unicode 头值还原成 Headers 接受的 UTF-8 字节字符串。 */
++function responseHeaderValueToByteString(value) {
++    if (!/[^\u0000-\u00ff]/.test(value)) return value;
++    return Array.from(new TextEncoder().encode(value), (byte) => String.fromCharCode(byte)).join('');
++}
+ /**
+  * Fetch a resource from the network. It returns a `Promise` that resolves to the
+  * `Response` to that `Request`, whether it is successful or not.
+@@ -111,9 +116,13 @@ async function fetch(input, init) {
+         throw new Error(ERROR_REQUEST_CANCELLED);
+     }
+     signal?.addEventListener('abort', () => void abort());
+-    const { status, statusText, url, headers: responseHeaders, rid: responseRid } = await invoke('plugin:http|fetch_send', {
++    const { status, statusText, url, headers: rawResponseHeaders, rid: responseRid } = await invoke('plugin:http|fetch_send', {
+         rid
+     });
++    const responseHeaders = rawResponseHeaders.map(([name, value]) => [
++        name,
++        responseHeaderValueToByteString(value)
++    ]);
+     const dropBody = () => {
+         return invoke('plugin:http|fetch_cancel_body', { rid: responseRid });
+     };

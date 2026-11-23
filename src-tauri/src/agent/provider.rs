@@ -1042,10 +1042,32 @@ fn supports_ark_thinking_param(config: &LlmConfig) -> bool {
         })
 }
 
+/// 智谱官方 GLM-5.3 系列必须开启思考；关闭意图只能映射为最低推理档位。
+/// 参数依据：https://docs.bigmodel.cn/cn/guide/capabilities/thinking
+fn supports_bigmodel_forced_thinking(config: &LlmConfig) -> bool {
+    config.provider == "custom"
+        && matches!(config.model.trim().to_ascii_lowercase().as_str(),
+            "glm-5.3" | "glm-5.3-flash" | "glm-5.3-flashx")
+        && reqwest::Url::parse(&config.custom_endpoint).ok().is_some_and(|url| {
+            url.host_str() == Some("open.bigmodel.cn")
+        })
+}
+
 fn apply_openai_reasoning(body: &mut Value, config: &LlmConfig) {
     let Some(reasoning) = config.reasoning.as_ref() else {
         return;
     };
+    if supports_bigmodel_forced_thinking(config) {
+        let effort = match reasoning.mode.as_deref() {
+            Some("off" | "low") => "low",
+            Some("medium" | "high") => "high",
+            Some("max") => "max",
+            _ => return,
+        };
+        body["thinking"] = json!({ "type": "enabled" });
+        body["reasoning_effort"] = json!(effort);
+        return;
+    }
     if supports_ark_thinking_param(config) {
         if reasoning.mode.as_deref() == Some("off") {
             body["thinking"] = json!({ "type": "disabled" });
@@ -1517,6 +1539,63 @@ mod tests {
             cfg.model = model.into();
             let client = LlmClient::new(cfg).unwrap();
             let client = if structured { client.structured_task_config(32_768) } else { client };
+            let body = client.openai_like_body("system", "user", &[], true, false);
+            assert!(body.get("thinking").is_none(), "{base}: {model}");
+            assert!(body.get("reasoning_effort").is_none());
+        }
+    }
+
+    /// 复现当前智谱配置：工具决策要求关闭思考时，强制思考模型应使用最低推理档位。
+    /// 同时覆盖流式和非流式最终请求体，避免只修改内存配置而未传给供应商。
+    #[test]
+    fn bigmodel_glm53_structured_tasks_use_low_reasoning() {
+        for base in ["https://open.bigmodel.cn/api/paas/v4", "https://open.bigmodel.cn/api/coding/paas/v4"] {
+            for model in ["GLM-5.3", "GLM-5.3-Flash", "glm-5.3-flashx"] {
+                for stream in [false, true] {
+                    let mut cfg = config("custom");
+                    cfg.custom_endpoint = base.into();
+                    cfg.model = model.into();
+                    let client = LlmClient::new(cfg).unwrap().structured_task_config(32_768);
+                    let body = client.openai_like_body("system", "user", &[], true, stream);
+                    assert_eq!(body["thinking"]["type"], "enabled", "{base}: {model}");
+                    assert_eq!(body["reasoning_effort"], "low");
+                    assert_eq!(body["max_tokens"], 32_768);
+                }
+            }
+        }
+    }
+
+    /// 普通聊天保留默认行为；显式档位转换为该模型支持的 low/high/max。
+    #[test]
+    fn bigmodel_glm53_reasoning_respects_chat_configuration() {
+        for (mode, expected) in [("auto", None), ("off", Some("low")),
+            ("low", Some("low")), ("medium", Some("high")),
+            ("high", Some("high")), ("max", Some("max"))] {
+            let mut cfg = config("custom");
+            cfg.custom_endpoint = "https://open.bigmodel.cn/api/paas/v4".into();
+            cfg.model = "GLM-5.3-Flash".into();
+            cfg.reasoning = Some(LlmReasoningConfig { mode: Some(mode.into()), budget_tokens: None });
+            let client = LlmClient::new(cfg).unwrap();
+            let body = client.openai_like_body("system", "user", &[], true, false);
+            assert_eq!(body["reasoning_effort"].as_str(), expected, "{mode}");
+            assert_eq!(body["thinking"]["type"].as_str(), expected.map(|_| "enabled"));
+        }
+    }
+
+    /// 只适配已确认的官方模型与域名，不向同名第三方模型或其他版本发送私有参数。
+    #[test]
+    fn bigmodel_reasoning_preserves_other_models_and_gateways() {
+        for (base, model) in [
+            ("https://example.com/v1", "GLM-5.3-Flash"),
+            ("https://open.bigmodel.cn.example.com/api/paas/v4", "GLM-5.3-Flash"),
+            ("https://open.bigmodel.cn/api/paas/v4", "GLM-4.7"),
+            ("https://open.bigmodel.cn/api/paas/v4", "GLM-5.2"),
+            ("https://open.bigmodel.cn/api/paas/v4", "GLM-5.3-unknown"),
+        ] {
+            let mut cfg = config("custom");
+            cfg.custom_endpoint = base.into();
+            cfg.model = model.into();
+            let client = LlmClient::new(cfg).unwrap().structured_task_config(32_768);
             let body = client.openai_like_body("system", "user", &[], true, false);
             assert!(body.get("thinking").is_none(), "{base}: {model}");
             assert!(body.get("reasoning_effort").is_none());

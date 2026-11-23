@@ -92,6 +92,10 @@ describe("审阅证据与请求上下文", () => {
     expect(request).toContain("不重新执行提取、查重、合并和入库审阅")
     expect(request).toContain("用户尚未明确回复时先核查分析")
     expect(request).toContain("不得自行关闭或忽略审阅条目")
+    expect(request).toContain("同一结论只保留一处")
+    expect(request).toContain("审核经过、处理状态、修改理由和完成日期放在会话回复中")
+    expect(request).toContain("将其中独有且有依据的事实、条件和引用合入对应正文")
+    expect(request).toContain("除用户明确要求保留审核历史外")
     expect(reviewChatMessage("普通对话")).toBe("普通对话")
   })
 
