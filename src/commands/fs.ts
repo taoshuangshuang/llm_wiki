@@ -220,6 +220,48 @@ export async function clearFileHistory(projectPath: string): Promise<void> {
   return invoke<void>("clear_file_history", { projectPath })
 }
 
+export interface IngestRetentionSettings {
+  enabled: boolean
+  retentionDays: number
+  lastPrunedAt: number
+}
+
+export interface IngestArtifactStats {
+  logFiles: number
+  logBytes: number
+  diagnosticRuns: number
+  diagnosticBytes: number
+  expiredFiles: number
+  expiredBytes: number
+}
+
+export interface IngestPruneResult {
+  skipped: boolean
+  removedFiles: number
+  removedDirectories: number
+  freedBytes: number
+}
+
+export async function getIngestRetentionSettings(projectPath: string): Promise<IngestRetentionSettings> {
+  return invoke<IngestRetentionSettings>("get_ingest_retention_settings", { projectPath })
+}
+
+export async function setIngestRetentionSettings(
+  projectPath: string,
+  settings: IngestRetentionSettings,
+): Promise<IngestRetentionSettings> {
+  return invoke<IngestRetentionSettings>("set_ingest_retention_settings", { projectPath, settings })
+}
+
+export async function getIngestArtifactStats(projectPath: string): Promise<IngestArtifactStats> {
+  return invoke<IngestArtifactStats>("ingest_retention_stats", { projectPath })
+}
+
+/** 后端自行按一天节流；设置页“立即清理”才传 force。 */
+export async function pruneIngestArtifacts(projectPath: string, force = false): Promise<IngestPruneResult> {
+  return invoke<IngestPruneResult>("prune_ingest_artifacts", { projectPath, force })
+}
+
 export async function listFileHistory(projectPath: string, filePath: string): Promise<FileHistoryEntry[]> {
   return invoke<FileHistoryEntry[]>("list_file_history", { projectPath, filePath })
 }

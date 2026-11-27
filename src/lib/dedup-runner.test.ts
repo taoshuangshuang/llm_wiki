@@ -61,7 +61,7 @@ const cfg: LlmConfig = {
   ollamaUrl: "http://localhost:11434",
   customEndpoint: "",
   apiMode: "chat_completions",
-  maxContextSize: 8192,
+  maxContextSize: 128000,
 }
 
 const FOO_PATH = "/project/wiki/entities/foo.md"
@@ -147,13 +147,21 @@ function mockDetectorGroup(slugs: string[] = ["foo", "bar"]) {
 }
 
 describe("buildDedupLlmCall", () => {
+  it("输出截断时拒绝返回可写入的合并正文", async () => {
+    mockStreamChat.mockImplementation(async (_c, _m, cb) => {
+      cb.onToken("# 合并页\n尚未生成完整")
+      cb.onDone({ truncated: true, finishReason: "max_tokens" })
+    })
+    await expect(buildDedupLlmCall(cfg)("system", "user")).rejects.toThrow("truncated")
+  })
+
   it("disables thinking and caps output so reasoning models answer instead of streaming chain-of-thought to the backstop", async () => {
     mockStreamChat.mockImplementation(async (_c, _m, cb) => {
       cb.onToken('{"groups": []}')
       cb.onDone()
     })
 
-    const call = buildDedupLlmCall(cfg, 8192)
+    const call = buildDedupLlmCall(cfg)
     const out = await call("system prompt", "user message", undefined)
     expect(out).toBe('{"groups": []}')
 
@@ -161,22 +169,22 @@ describe("buildDedupLlmCall", () => {
     expect(overrides).toMatchObject({
       temperature: 0.1,
       reasoning: { mode: "off" },
-      max_tokens: 8192,
+      max_tokens: Math.min(16_384, Math.floor((cfg.maxContextSize - "system prompt".length - "user message".length - 1024) / 4)),
     })
   })
 
-  it("forwards the caller's max_tokens budget (detection small, merge generous)", async () => {
+  it("按实际输入动态分配去重输出额度", async () => {
     mockStreamChat.mockImplementation(async (_c, _m, cb) => cb.onDone())
 
-    await buildDedupLlmCall(cfg, 32768)("s", "u", undefined)
-    expect(mockStreamChat.mock.calls[0][4]).toMatchObject({ max_tokens: 32768 })
+    await buildDedupLlmCall(cfg)("s", "u", undefined)
+    expect(mockStreamChat.mock.calls[0][4]).toMatchObject({ max_tokens: Math.min(16_384, Math.floor((cfg.maxContextSize - 2 - 1024) / 4)) })
   })
 
   it("forces reasoning off even when the config requests a thinking mode", async () => {
     mockStreamChat.mockImplementation(async (_c, _m, cb) => cb.onDone())
 
     const reasoningCfg: LlmConfig = { ...cfg, reasoning: { mode: "high" } }
-    await buildDedupLlmCall(reasoningCfg, 8192)("s", "u", undefined)
+    await buildDedupLlmCall(reasoningCfg)("s", "u", undefined)
 
     expect(mockStreamChat.mock.calls[0][4]).toMatchObject({
       reasoning: { mode: "off" },
@@ -187,7 +195,7 @@ describe("buildDedupLlmCall", () => {
     mockStreamChat.mockImplementation(async (_c, _m, cb) => cb.onDone())
     const controller = new AbortController()
 
-    await buildDedupLlmCall(cfg, 8192)("s", "u", controller.signal)
+    await buildDedupLlmCall(cfg)("s", "u", controller.signal)
 
     expect(mockStreamChat.mock.calls[0][3]).toBe(controller.signal)
   })
@@ -197,7 +205,7 @@ describe("buildDedupLlmCall", () => {
       cb.onError(new Error("HTTP 500: model unavailable"))
     })
 
-    await expect(buildDedupLlmCall(cfg, 8192)("s", "u", undefined)).rejects.toThrow(
+    await expect(buildDedupLlmCall(cfg)("s", "u", undefined)).rejects.toThrow(
       /HTTP 500: model unavailable/,
     )
   })

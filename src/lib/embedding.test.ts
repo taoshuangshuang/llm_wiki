@@ -1241,6 +1241,22 @@ describe("fetchEmbedding (via searchByEmbedding) — auto-halve", () => {
 // ── embedPage — replaces page's chunks in LanceDB ──────────────────
 
 describe("embedPage", () => {
+  it("超长围栏的 embedding 输入补上下文，写入的 chunk_text 保持原文", async () => {
+    const content = "## 表格\n```text\nname|type|tenant\n" + Array.from({ length: 100 }, (_, i) => `row${i}|${"甲".repeat(100)}|0`).join("\n") + "\n```"
+    mockHttpFetch.mockImplementation(async () => okResponse([0.1, 0.2]))
+    await expect(embedPage("/tmp/p", "table", "表格", content, cfg)).resolves.toBe(true)
+    expect(mockHttpFetch.mock.calls.length).toBeGreaterThan(1)
+    for (const call of mockHttpFetch.mock.calls) {
+      const text = JSON.parse((call[1] as RequestInit).body as string).input as string
+      expect(text).toContain("name|type|tenant")
+      expect(text.match(/```/g)).toHaveLength(2)
+    }
+    const write = mockInvoke.mock.calls.find(([command]) => command === "vector_upsert_indexed_chunks")!
+    for (const chunk of (write[1] as { chunks: Array<{ chunk_text: string }> }).chunks) {
+      expect(content.includes(chunk.chunk_text)).toBe(true)
+    }
+  })
+
   it("页面版本过期时丢弃已生成向量，不覆盖现有索引", async () => {
     mockHttpFetch.mockImplementation(async () => okResponse([0.1, 0.2, 0.3]))
     // 调用方已在提交前检测到页面变化；向量准备可以完成，但不能写入 LanceDB。
@@ -1343,14 +1359,9 @@ describe("embedPage", () => {
   })
 
   it("preserves the previous page index when any chunk fails", async () => {
-    // Two 1100-char paragraphs under default opts produce exactly 3
-    // chunks after packing + merging + overlap. Fail the middle embed
-    // (call index 1) — upsert must receive 2 rows at indexes 0 and 2,
-    // proving the failed chunk's index is preserved (NOT backfilled
-    // to [0, 1]) so a re-embed later can update the gap directly.
-    // 新契约：单个分块失败时整页不提交，下一轮会重新生成完整页面。
+    // 三个独立二级主题确保产生多个块；中间请求失败时不能覆盖旧索引。
     const para = "a".repeat(1100)
-    const content = `${para}\n\n${para}`
+    const content = `## A\n${para}\n## B\n${para}\n## C\n${para}`
     let call = 0
     mockHttpFetch.mockImplementation(async () => {
       const i = call++
@@ -1438,15 +1449,9 @@ describe("embedPage", () => {
   })
 
   it("honors cfg.maxChunkChars: smaller value produces more chunks", async () => {
-    // Wiring check for the Settings → Embedding chunk-size knob.
-    // Input is a single paragraph of exactly 2000 chars. With the
-    // default targetChars=1000 we expect ~2 chunks; with maxChunkChars
-    // forced to 400 we should see noticeably more (roughly 5 pieces
-    // before merging). If the draft → cfg → chunker plumbing breaks,
-    // BOTH calls would produce the same chunk count and this fires.
+    // 调整目标影响小节装桶数量，不在 5,000 字符以内的小节内部强制切分。
     mockHttpFetch.mockImplementation(async () => okResponse([0.5]))
-
-    const content = "a".repeat(2000)
+    const content = Array.from({ length: 6 }, (_, i) => `## S${i}\n${"字".repeat(500)}`).join("\n")
 
     mockInvoke.mockClear()
     await embedPage("/tmp/p", "p", "P", content, { ...cfg })
@@ -1469,13 +1474,10 @@ describe("embedPage", () => {
     ).toBeGreaterThan(defaultChunks)
   })
 
-  it("honors cfg.overlapChunkChars: larger overlap produces longer subsequent chunks", async () => {
-    // Wiring check for the overlap knob. Same input, only difference
-    // is overlapChunkChars. Non-first chunks under overlap=200 must
-    // be meaningfully longer than their overlap=0 counterparts —
-    // the overlap injection is literally prepended text.
+  it("完整小节装桶不追加重叠正文", async () => {
+    // 完整小节装桶不注入 overlap；历史配置不改变原文切片。
     mockHttpFetch.mockImplementation(async () => okResponse([0.5]))
-    const content = `${"ab ".repeat(400)}\n\n${"cd ".repeat(400)}`
+    const content = `## A\n${"ab ".repeat(400)}\n## B\n${"cd ".repeat(400)}`
 
     mockInvoke.mockClear()
     await embedPage("/tmp/p", "p", "P", content, { ...cfg, overlapChunkChars: 0 })
@@ -1492,16 +1494,8 @@ describe("embedPage", () => {
     expect(zeroOverlap.length).toBeGreaterThanOrEqual(2)
     expect(bigOverlap).toHaveLength(zeroOverlap.length)
 
-    // The first chunk is identical (no prepending); chunks 1..N have
-    // the overlap prefix from the previous chunk's tail added.
-    expect(bigOverlap[0].chunk_text).toBe(zeroOverlap[0].chunk_text)
-    for (let i = 1; i < bigOverlap.length; i++) {
-      const delta = bigOverlap[i].chunk_text.length - zeroOverlap[i].chunk_text.length
-      expect(
-        delta,
-        `chunk[${i}] overlap delta=${delta} (zero=${zeroOverlap[i].chunk_text.length}, big=${bigOverlap[i].chunk_text.length}) — cfg.overlapChunkChars plumbing is probably broken`,
-      ).toBeGreaterThanOrEqual(100)
-    }
+    expect(bigOverlap).toEqual(zeroOverlap)
+    expect(bigOverlap.every((chunk) => [...chunk.chunk_text].length <= 5000)).toBe(true)
   })
 })
 
@@ -1866,7 +1860,7 @@ describe("embedAllPages", () => {
     listDirectoryMock.mockResolvedValueOnce([
       { name: "partial.md", path: "/proj/wiki/partial.md", is_dir: false },
     ])
-    readFileMock.mockResolvedValueOnce(`${"First chunk body. ".repeat(20)}\n\n${"Second chunk body. ".repeat(20)}`)
+    readFileMock.mockResolvedValueOnce(`## First\n${"First chunk body. ".repeat(20)}\n## Second\n${"Second chunk body. ".repeat(20)}`)
     const smallChunks = { ...cfg, maxChunkChars: 220, overlapChunkChars: 0 }
     mockHttpFetch
       .mockResolvedValueOnce(okResponse([0.5]))

@@ -2,6 +2,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { createTempProject, fileExists, readFileRaw, realFs, writeFileRaw } from "@/test-helpers/fs-temp"
 import { createDeferred, flushIO } from "@/test-helpers/deferred"
+import { ingestStage } from "@/test-helpers/ingest-stage"
 
 vi.mock("@/commands/fs", () => realFs)
 vi.mock("./evidence-retrieval", () => ({ retrieveEvidence: vi.fn() }))
@@ -59,20 +60,21 @@ beforeEach(async () => {
   useReviewStore.setState({ items: [] })
   vi.mocked(streamChat).mockImplementation(async (_config, messages, callbacks) => {
     const system = String(messages[0].content)
+    const stage = ingestStage(system)
     let response = "Source analysis."
-    if (system.startsWith("核对新知识页和候选页")) {
+    if (stage === "page-match") {
       const input = JSON.parse(String(messages[1].content))
       callbacks.onToken(JSON.stringify({ decisions: input.candidates.map((page: { path: string }) => ({ path: page.path, verdict: "same" })) }))
       callbacks.onDone()
       return
     }
-    if (system.startsWith("You are merging ")) {
+    if (stage === "merge") {
       await waitAt("merge")
       response = `${incoming}\nOld evidence.`
     } else if (system.includes("业务模块分类器")) {
       await waitAt("classification")
       response = '{"moduleIds":["query"]}'
-    } else if (system.includes("generate wiki files")) {
+    } else if (stage === "generation") {
       response = `---FILE: ${target}---\n${incoming}\n---END FILE---`
     }
     callbacks.onToken(response)
@@ -161,7 +163,7 @@ describe("自动入库的项目锁", () => {
     await writeFileRaw(`${project.path}/raw/sources/second.md`, "Independent source evidence.")
     const originalMock = vi.mocked(streamChat).getMockImplementation()!
     vi.mocked(streamChat).mockImplementation(async (config, messages, callbacks, signal, overrides) => {
-      if (String(messages[0].content).includes("generate wiki files") && JSON.parse(String(messages[1].content)).source_identity === "second.md") {
+      if (ingestStage(String(messages[0].content)) === "generation" && JSON.parse(String(messages[1].content)).source_identity === "second.md") {
         callbacks.onToken(`---FILE: ${secondPath}---\n${incoming.replace(/incoming\.md/g, "second.md")}\n---END FILE---`)
         callbacks.onDone()
       } else await originalMock(config, messages, callbacks, signal, overrides)
@@ -206,10 +208,10 @@ describe("自动入库的项目锁", () => {
     expect(await readFileRaw(`${project.path}/${addedPath}`)).toBe(addedContent)
     // 新增页的重复检查交后台审阅；提交前不再检索或调用模型复核新增候选。
     expect(vi.mocked(retrieveEvidence).mock.calls.some(([request]) => request.scope?.includePaths?.includes(addedPath))).toBe(false)
-    const comparisons = vi.mocked(streamChat).mock.calls.filter(([, messages]) => String(messages[0].content).startsWith("核对新知识页和候选页"))
+    const comparisons = vi.mocked(streamChat).mock.calls.filter(([, messages]) => ingestStage(String(messages[0].content)) === "page-match")
     expect(comparisons).toHaveLength(1)
     expect(JSON.parse(String(comparisons[0][1][1].content)).candidates).toEqual([{ path: target, content: original }])
-    expect(vi.mocked(streamChat).mock.calls.filter(([, messages]) => String(messages[0].content).startsWith("You are merging "))).toHaveLength(1)
+    expect(vi.mocked(streamChat).mock.calls.filter(([, messages]) => ingestStage(String(messages[0].content)) === "merge")).toHaveLength(1)
     const [run] = await listIngestRuns(project.path)
     expect(run.writeStatus).toBe("complete")
     expect(run.writeError).toBeUndefined()
@@ -257,7 +259,7 @@ describe("自动入库的项目锁", () => {
     release.resolve()
     await operation
     expect(await readFileRaw(`${project.path}/${target}`)).toBe(edited)
-    expect(vi.mocked(streamChat).mock.calls.filter(([, messages]) => String(messages[0].content).includes("generate wiki files"))).toHaveLength(1)
+    expect(vi.mocked(streamChat).mock.calls.filter(([, messages]) => ingestStage(String(messages[0].content)) === "generation")).toHaveLength(1)
   })
 
   it("审阅基于提交快照，页面变化后结果保留为待核对", async () => {

@@ -292,6 +292,7 @@ export function EmbeddingSection({ draft, setDraft }: Props) {
               <Input
                 type="number"
                 min={200}
+                max={5000}
                 step={100}
                 value={draft.embeddingMaxChunkChars ?? ""}
                 onChange={(e) => {
@@ -305,27 +306,6 @@ export function EmbeddingSection({ draft, setDraft }: Props) {
               />
               <p className="text-xs text-muted-foreground">
                 {t("settings.sections.embedding.maxChunkCharsHint")}
-              </p>
-            </div>
-
-            <div className="space-y-2">
-              <Label>{t("settings.sections.embedding.overlapChunkChars")}</Label>
-              <Input
-                type="number"
-                min={0}
-                step={50}
-                value={draft.embeddingOverlapChunkChars ?? ""}
-                onChange={(e) => {
-                  const v = e.target.value.trim()
-                  setDraft(
-                    "embeddingOverlapChunkChars",
-                    v === "" ? undefined : Number(v),
-                  )
-                }}
-                placeholder="200"
-              />
-              <p className="text-xs text-muted-foreground">
-                {t("settings.sections.embedding.overlapChunkCharsHint")}
               </p>
             </div>
 

@@ -80,7 +80,7 @@ describe("冲突复核的材料与诊断契约", () => {
     expect(input).toMatchObject({ issue: { title: issue.title, description: issue.description }, materials: [{ id: "after-0", path: target, text: markdown, snapshot: { side: "after", runId: run.runId } }] })
     expect(input.evidence).toMatchObject(issue.evidence.map(({ id, quote }) => ({ id, quote, path: target })))
     const inputChars = verification[1].reduce((sum, message) => sum + String(message.content).length, 0)
-    expect(verification[4]?.max_tokens).toBe(Math.floor((128_000 - inputChars - 1_024) / 4))
+    expect(verification[4]?.max_tokens).toBe(Math.min(16_384, Math.floor((128_000 - inputChars - 1_024) / 4)))
   })
 
   it("复核无法判断时保留具体原因和原始判定日志，不重新初筛或误标通过", async () => {

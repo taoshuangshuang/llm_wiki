@@ -197,7 +197,7 @@
     },
     "general": {
       "name": "General",
-      "description": "Minimal setup — a blank slate for any purpose"
+      "description": "Default metadata page types, business modules, and collection rules"
     }
   },
   "sources": {
@@ -734,8 +734,8 @@
         "extraHeaders": "Custom request headers",
         "extraHeadersHint": "Optional. One per line, formatted `Header-Name: value`. Used for gateways that route by request header — e.g. mify needs `X-Model-Provider-Id: siliconflow`. Authorization, Content-Type, Host, Content-Length, and x-goog-api-key are managed by the client and will be ignored.",
         "chunking": "Chunking",
-        "maxChunkChars": "Max chunk size (characters)",
-        "maxChunkCharsHint": "Target size of each chunk. Lower this (e.g. 500) when your endpoint's context is small (llama.cpp n_ctx=512, mxbai-embed-large, etc.).",
+        "maxChunkChars": "Bucket target characters",
+        "maxChunkCharsHint": "Append complete heading sections until the target is reached. Finish the current section. Default: 1,000 characters; split at structural boundaries only above 5,000. No text overlap.",
         "overlapChunkChars": "Overlap (characters)",
         "overlapChunkCharsHint": "Characters of overlap between adjacent chunks so ideas aren't severed at boundaries.",
         "concurrency": "Concurrent requests",
@@ -1023,6 +1023,18 @@
           "usage": "{{size}} across {{files}} history files ({{entries}} versions)",
           "clear": "Clear version history",
           "confirm": "Clear all rollback snapshots for this project? Current project files will not be deleted."
+        },
+        "retention": {
+          "title": "Ingest diagnostic artifacts",
+          "description": "Ingest logs and diagnostics exist only for after-the-fact export and troubleshooting. They are pruned automatically once a day and never affect pages, review decisions, or retrieval.",
+          "enabled": "Prune automatically",
+          "enabledHint": "Enabled by default. Runs once a day while a project is open; turning it off keeps every artifact.",
+          "retention": "Keep artifacts for",
+          "retentionValue": "{{count}} days",
+          "retentionHint": "Choose 1–90 days. Files older than this are removed; anything still being written today is always kept.",
+          "usage": "Logs: {{logs}} files ({{logSize}}). Diagnostics: {{runs}} runs ({{runSize}}). {{expired}} is already past the retention window.",
+          "prune": "Prune now",
+          "pruned": "Removed {{files}} logs and {{runs}} diagnostic runs, freeing {{size}}."
         },
         "dedup": {
           "title": "Detect duplicate entities / concepts",

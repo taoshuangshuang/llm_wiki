@@ -243,6 +243,61 @@ fn indexed_candidates(pages: &BTreeMap<String, Page>, query: &str, scope: &Scope
         .map(|(index, (path, _))| Candidate { path, rank: index + 1, channel: "indexPage".into(), quote: None }).collect()
 }
 
+/// 各通道候选融合成页级排序：取「每页各通道的最好名次」而不是把各通道票值相加。
+///
+/// 求和等于给被多个通道同时命中的页发多份票，单通道但通道内第 1 的必要页（实测 Q11、Q14
+/// 的向量第 1）会被只有 2、3 名的多通道页挤到第 9–11 位；取最大值后这些页回到前 3。
+/// 票数只做次级排序，保证「同样最好名次时多通道命中优先」，路径兜底保证输出确定。
+fn fuse_candidates(candidates: &[Candidate]) -> Vec<(String, f64)> {
+    let mut best = BTreeMap::<String, f64>::new();
+    let mut votes = BTreeMap::<String, usize>::new();
+    let mut voted = BTreeSet::new();
+    for candidate in candidates {
+        if !voted.insert((candidate.path.clone(), candidate.channel.clone())) { continue; }
+        let value = channel_weight(&candidate.channel) / (RRF_K + candidate.rank as f64);
+        let entry = best.entry(candidate.path.clone()).or_default();
+        if value > *entry { *entry = value; }
+        *votes.entry(candidate.path.clone()).or_default() += 1;
+    }
+    let mut ranked: Vec<_> = best.into_iter().collect();
+    ranked.sort_by(|a, b| b.1.total_cmp(&a.1)
+        .then_with(|| votes[b.0.as_str()].cmp(&votes[a.0.as_str()]))
+        .then_with(|| a.0.cmp(&b.0)));
+    ranked
+}
+
+/// 证据所在的标题祖先链；此前把所有前置标题平铺成数组，兄弟小节会被误读成父子关系。
+fn heading_trail(text: &str, start_line: usize) -> Vec<String> {
+    let mut stack: Vec<(usize, String)> = Vec::new();
+    let mut fence: Option<(char, usize)> = None;
+    for line in text.lines().take(start_line) {
+        let trimmed = line.trim_start();
+        if let Some((marker, width)) = super::super::page_embedding::fence_marker(trimmed) {
+            match fence {
+                None => fence = Some((marker, width)),
+                Some((open, open_width)) if open == marker && width >= open_width
+                    && trimmed.trim_end().chars().all(|ch| ch == marker) => fence = None,
+                Some(_) => {}
+            }
+            continue;
+        }
+        if fence.is_some() {
+            continue;
+        }
+        let hashes = trimmed.chars().take_while(|ch| *ch == '#').count();
+        if !(1..=6).contains(&hashes) || trimmed.chars().nth(hashes) != Some(' ') {
+            continue;
+        }
+        let title = trimmed[hashes + 1..].trim();
+        if title.is_empty() {
+            continue;
+        }
+        stack.retain(|(level, _)| *level < hashes);
+        stack.push((hashes, title.to_string()));
+    }
+    stack.into_iter().map(|(_, title)| title).collect()
+}
+
 /// 按相关段落展开并返回真实行号，旧向量片段无法在当前正文定位时不伪造版本。
 fn evidence_ranges(page: &Page, query: &str, quotes: &[String], remaining: usize, segments: &mut Vec<Value>) -> Vec<(usize, usize, String)> {
     let lines: Vec<&str> = page.text.lines().collect();
@@ -273,7 +328,7 @@ fn evidence_ranges(page: &Page, query: &str, quotes: &[String], remaining: usize
         segments.push(json!({"startLine":start+1,"endLine":end,"chars":text.chars().count(),"remainingChars":remaining,
             "accepted":!text.trim().is_empty() && text.chars().count() <= remaining}));
         (!text.trim().is_empty() && text.chars().count() <= remaining).then_some((start + 1, end, text))
-    }).take(5).collect()
+    }).take(MAX_RANGES_PER_PAGE).collect()
 }
 
 #[tauri::command]
@@ -395,7 +450,7 @@ async fn retrieve_with_trace(request: Request, embedding_config: Option<SearchEm
                         else if let Some(config) = embedding_config.as_ref() { tokio::time::timeout(deadline.saturating_duration_since(Instant::now()), fetch_embedding_with_retry(&target.text, config, 0)).await.map_err(|_| "向量召回达到时间预算".to_string()).and_then(|result| result) }
                         else { Err("Embedding 未配置".to_string()) };
                     match vector {
-                        Ok(vector) => match vectorstore::vector_search_chunks(request.project_path.clone(), vector, 8).await {
+                        Ok(vector) => match vectorstore::vector_search_chunks(request.project_path.clone(), vector, VECTOR_CANDIDATES).await {
                             Ok(chunks) => {
                                 let mut seen = BTreeSet::new();
                                 for chunk in chunks {
@@ -448,11 +503,7 @@ async fn retrieve_with_trace(request: Request, embedding_config: Option<SearchEm
         let available = candidate_limit.saturating_sub(candidate_count);
         if candidates.len() > available { candidates.truncate(available); reached.push("candidateLimit".into()); }
         candidate_count += candidates.len();
-        let mut scores = BTreeMap::<String, f64>::new();
-        let mut voted = BTreeSet::new();
-        for candidate in &candidates { if voted.insert((candidate.path.clone(), candidate.channel.clone())) { *scores.entry(candidate.path.clone()).or_default() += 1.0 / (RRF_K + candidate.rank as f64); } }
-        let mut ranked: Vec<_> = scores.into_iter().collect();
-        ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let ranked = fuse_candidates(&candidates);
         // 标题候选有独立名额，先展开完整正文；不能在融合后被普通片段的前八名再次淘汰。
         let title_paths: Vec<_> = candidates.iter().filter(|entry| entry.channel == "title").map(|entry| entry.path.clone()).collect();
         let expansion_paths: Vec<_> = title_paths.iter().cloned().chain(ranked.iter().filter(|(path, _)| !title_paths.contains(path)).map(|(path, _)| path.clone())).collect();
@@ -463,7 +514,7 @@ async fn retrieve_with_trace(request: Request, embedding_config: Option<SearchEm
         let mut ordinary_ids = 0;
         for path in expansion_paths {
             let is_title = title_paths.contains(&path);
-            if !is_title && ordinary_ids >= 8 { break; }
+            if !is_title && ordinary_ids >= MAX_EVIDENCE_CHUNKS { break; }
             if Instant::now() >= deadline { target_failed = true; reached.push("timeLimit".into()); break; }
             let Some(page) = pages.get(&path) else { continue; };
             let current = read_evidence_text(&Path::new(&request.project_path).join(&path), corpus)?.unwrap_or_default();
@@ -482,11 +533,24 @@ async fn retrieve_with_trace(request: Request, embedding_config: Option<SearchEm
                 "remainingChars":target_budget.saturating_sub(consumed),"segments":segments,"returnedRanges":ranges.len()})); }
             if ranges.is_empty() { warnings.push(format!("候选正文未能在本次预算内展开：{path}")); target_failed = true; }
             for (start, end, text) in ranges {
-                if !is_title && ordinary_ids >= 8 { break; }
-                consumed += text.chars().count();
+                if !is_title && ordinary_ids >= MAX_EVIDENCE_CHUNKS { break; }
+                let context_text = super::super::page_embedding::contextualize_wiki_chunk(&page.text, &text);
+                let context_chars = if context_text == text { 0 } else { context_text.chars().count() };
+                let cost = text.chars().count() + context_chars;
+                if cost > target_budget.saturating_sub(consumed) {
+                    warnings.push(format!("候选正文及结构上下文超出预算：{path}"));
+                    target_failed = true;
+                    continue;
+                }
+                consumed += cost;
                 let id = format!("{}:{start}:{end}", page.revision);
                 let id = format!("{}-{id}", path);
-                let source = candidates.iter().filter(|entry| entry.path == path).map(|entry| json!({"channel":entry.channel,"queryId":query_id,"rank":entry.rank})).collect::<Vec<_>>();
+                // 同页同通道同名词的多条候选只是不同 quote，来源只需一条，避免重复堆叠。
+                let mut source: Vec<Value> = Vec::new();
+                for entry in candidates.iter().filter(|entry| entry.path == path) {
+                    let item = json!({"channel":entry.channel,"queryId":query_id,"rank":entry.rank});
+                    if !source.contains(&item) { source.push(item); }
+                }
                 if let Some(existing) = evidence.iter_mut().find(|entry| entry["id"] == id) {
                     existing["targetIds"].as_array_mut().unwrap().push(json!(target.id));
                     existing["ranks"][&target.id] = json!(ids.len() + 1);
@@ -498,9 +562,12 @@ async fn retrieve_with_trace(request: Request, embedding_config: Option<SearchEm
                         returned_relations.insert(id.clone(), edge);
                         json!(id)
                     }).collect();
-                    let headings: Vec<_> = page.text.lines().take(start).filter(|line| line.starts_with('#')).map(|line| line.trim_start_matches('#').trim()).collect();
+                    let headings = heading_trail(&page.text, start);
                     evidence.push(json!({"id":id,"targetIds":[target.id],"path":path,"title":page.title,"revision":page.revision,"headingPath":headings,
                         "range":{"startLine":start,"endLine":end},"text":text,"ranks":{&target.id:ids.len()+1},"retrievalSources":source,"relationIds":relation_ids}));
+                    if context_text != text {
+                        evidence.last_mut().unwrap()["contextText"] = json!(context_text);
+                    }
                 }
                 ids.push(id);
                 if !is_title { ordinary_ids += 1; }
@@ -763,7 +830,7 @@ mod tests {
         assert_eq!(result["status"], "completed");
         for target in result["targetResults"].as_array().unwrap() {
             assert_eq!(target["status"], "matched");
-            assert!(target["evidenceIds"].as_array().unwrap().len() <= 8);
+            assert!(target["evidenceIds"].as_array().unwrap().len() <= MAX_EVIDENCE_CHUNKS);
         }
         for evidence in result["evidence"].as_array().unwrap() {
             let text = fs::read_to_string(root.join(evidence["path"].as_str().unwrap())).unwrap();
@@ -892,6 +959,89 @@ mod tests {
         assert!(traced["execution"]["trace"].as_array().unwrap().iter().any(|entry|
             entry["event"] == "evidence-expansion" && entry["segments"].as_array().is_some_and(|segments|
                 segments.iter().any(|segment| segment["accepted"] == false && segment["chars"].as_u64() > segment["remainingChars"].as_u64()))));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// 带语言的围栏结束后恢复标题解析；代码中的伪标题不得进入祖先链。
+    #[test]
+    fn heading_trail_resumes_after_language_fences() {
+        for (open, close) in [("```sql", "```"), ("~~~text", "~~~~"), ("````sql", "`````")] {
+            let text = format!("# Root\n{open}\n## Not a heading\n{close}\n## Second\nbody");
+            assert_eq!(heading_trail(&text, 6), vec!["Root", "Second"]);
+        }
+    }
+
+    /// 较短围栏、不同字符及带后缀的行都不能关闭当前代码块。
+    #[test]
+    fn heading_trail_ignores_invalid_fence_closers() {
+        for invalid in ["```", "~~~~", "````sql", "```` trailing"] {
+            let text = format!("# Root\n````sql\n{invalid}\n## Not a heading\n````\n## Second\nbody");
+            assert_eq!(heading_trail(&text, 4), vec!["Root"]);
+            assert_eq!(heading_trail(&text, 7), vec!["Root", "Second"]);
+        }
+    }
+
+    /// 单通道命中的页不应被多通道命中的页压掉：取最大值后，通道内第 1 仍排在前。
+    /// 旧求和规则下这个页会掉到第 3 位之后（多通道页各得两份票）。
+    #[test]
+    fn fusion_keeps_single_channel_top_hit_above_multi_channel_runner_up() {
+        let candidates = vec![
+            Candidate { path: "wiki/single.md".into(), rank: 1, channel: "vector".into(), quote: None },
+            Candidate { path: "wiki/multi.md".into(), rank: 2, channel: "keyword".into(), quote: None },
+            Candidate { path: "wiki/multi.md".into(), rank: 3, channel: "vector".into(), quote: None },
+        ];
+        let ranked = fuse_candidates(&candidates);
+        assert_eq!(ranked[0].0, "wiki/single.md");
+        // 同一通道重复出现的候选只投一票，不能靠堆重复条目抬高名次。
+        let duplicated = vec![
+            Candidate { path: "wiki/a.md".into(), rank: 5, channel: "vector".into(), quote: Some("x".into()) },
+            Candidate { path: "wiki/a.md".into(), rank: 5, channel: "vector".into(), quote: Some("y".into()) },
+            Candidate { path: "wiki/b.md".into(), rank: 5, channel: "keyword".into(), quote: None },
+        ];
+        assert_eq!(fuse_candidates(&duplicated).len(), 2);
+    }
+
+    /// 降权后导航通道的第 1 名不能压过内容通道的第 3 名，但票数在平分时仍作次级排序。
+    #[test]
+    fn fusion_respects_channel_weight_and_breaks_ties_by_votes() {
+        let weighted = vec![
+            Candidate { path: "wiki/nav.md".into(), rank: 1, channel: "indexPage".into(), quote: None },
+            Candidate { path: "wiki/content.md".into(), rank: 3, channel: "vector".into(), quote: None },
+        ];
+        assert_eq!(fuse_candidates(&weighted)[0].0, "wiki/content.md");
+        let tied = vec![
+            Candidate { path: "wiki/once.md".into(), rank: 2, channel: "keyword".into(), quote: None },
+            Candidate { path: "wiki/twice.md".into(), rank: 2, channel: "keyword".into(), quote: None },
+            Candidate { path: "wiki/twice.md".into(), rank: 9, channel: "graph".into(), quote: None },
+        ];
+        assert_eq!(fuse_candidates(&tied)[0].0, "wiki/twice.md");
+    }
+
+    #[tokio::test]
+    async fn code_fragment_context_preserves_raw_evidence_and_obeys_budget() {
+        let (root, mut request) = fixture();
+        let path = "wiki/concepts/cache-0.md";
+        let body = "# Cache\n```text\nname|type|tenant\nA|Integer|0\nB|String|0\n```\n";
+        let quote = "B|String|0";
+        fs::write(root.join(path), body).unwrap();
+        vectorstore::vector_upsert_chunks(root.to_string_lossy().into_owned(), vector_page_id(path).unwrap(), vec![vectorstore::ChunkUpsertInput {
+            chunk_index: 0, chunk_text: quote.into(), heading_path: "Cache".into(), embedding: vec![1.0, 0.0],
+        }]).await.unwrap();
+        request.channels = Some(BTreeMap::from([("title".into(), false), ("keyword".into(), false), ("indexPage".into(), false), ("graph".into(), false)]));
+        let config = SearchEmbeddingConfig { enabled: true, endpoint: "unused".into(), api_key: String::new(), model: "test".into(), output_dimensionality: None, extra_headers: None, max_chunk_chars: None, overlap_chunk_chars: None };
+        let result = retrieve(request.clone(), Some(config.clone()), Some(vec![1.0, 0.0])).await.unwrap();
+        let evidence = &result["evidence"][0];
+        assert_eq!(evidence["text"], quote);
+        assert_eq!(evidence["range"], json!({"startLine":5,"endLine":5}));
+        let context = evidence["contextText"].as_str().unwrap();
+        assert!(context.contains("name|type|tenant"));
+        assert_eq!(context.matches("```").count(), 2);
+        assert_eq!(result["execution"]["usage"]["contextChars"], quote.chars().count() + context.chars().count());
+        request.budget = Some(Budget { context_char_limit: Some(quote.chars().count()), ..Default::default() });
+        let limited = retrieve(request, Some(config), Some(vec![1.0, 0.0])).await.unwrap();
+        assert!(limited["evidence"].as_array().unwrap().is_empty());
+        assert_eq!(limited["execution"]["usage"]["contextChars"], 0);
+        assert!(limited["execution"]["warnings"].as_array().unwrap().iter().any(|warning| warning.as_str().unwrap().contains("结构上下文")));
         fs::remove_dir_all(root).unwrap();
     }
 

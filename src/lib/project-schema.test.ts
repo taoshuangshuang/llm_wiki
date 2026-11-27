@@ -100,12 +100,35 @@ describe("Schema 职责拆分", () => {
     expect(generation).not.toContain("MODULE_BOUNDARY")
   })
 
+  it("默认模板创建后直接使用自定义页面类型与业务模块树", async () => {
+    project = await createTempProject("metadata-preset")
+    const template = templates.find((item) => item.id === "general")!
+    await writeProjectSchema(project.path, template.schema)
+    const routing = await loadProjectWikiSchemaRouting(project.path)
+    expect(routing?.typeDirs).toMatchObject({
+      topic: "wiki/topics", "data-model": "wiki/data-models",
+      design: "wiki/designs", integration: "wiki/integrations",
+    })
+    expect(Object.keys(routing!.typeDirs)).toHaveLength(11)
+    for (const retiredType of ["concept", "implementation", "interface"]) {
+      expect(routing!.typeDirs).not.toHaveProperty(retiredType)
+    }
+    const catalog = parseModuleCatalog(await loadProjectSchema(project.path, "classification"))
+    expect(catalog?.roots.map((module) => module.id)).toEqual([
+      "metadata", "imeta", "feature", "framework", "development-guidelines", "platform-other", "unclassified",
+    ])
+    expect(catalog?.byId.get("imeta-query")?.children.map((module) => module.id)).toEqual([
+      "imeta-tree", "imeta-sql", "imeta-result",
+    ])
+    expect(await loadProjectSchema(project.path, "analysis")).not.toContain('"modules"')
+  })
+
   it.each(templates)("内置模板 $id 拆分后保留全部类型和写作规则", async (template) => {
     project = await createTempProject("schema-template")
     await writeProjectSchema(project.path, template.schema)
     const parts = splitProjectSchema(template.schema)
     expect(await loadProjectSchema(project.path, "analysis")).toBe(parts.core)
     expect(await loadProjectSchema(project.path, "generation")).toBe([parts.core, parts.rules].filter(Boolean).join("\n\n"))
-    expect(await loadProjectSchema(project.path, "classification")).toBe("")
+    expect((await loadProjectSchema(project.path, "classification")).trim()).toBe(parts.modules)
   })
 })

@@ -4,7 +4,7 @@
  * 跨目录同名时核对完整正文；同名、同标题或同来源都不能单独证明主题相同。
  */
 import { streamChat } from "@/lib/llm-client"
-import { computeContextBudget } from "@/lib/context-budget"
+import { requireRemainingOutputTokens } from "@/lib/context-budget"
 import { withLlmStage } from "@/lib/llm-observer"
 import type { LlmConfig } from "@/stores/wiki-store"
 
@@ -33,13 +33,9 @@ export async function selectIngestPageTarget(
   if (!candidates.length) return undefined
   if (candidates.length === 1 && candidates[0].content === incoming) return candidates[0].path
   const input = JSON.stringify({ incoming, candidates })
-  // 候选条数决定输出预算；正文容量不足时拒绝核对，不能裁掉证据后继续合并。
-  const maxTokens = Math.max(1_024, Math.ceil(JSON.stringify(candidates.map(({ path }) => ({ path, verdict: "uncertain" }))).length / 2 + candidates.length * 256))
-  const requiredContext = system.length + input.length + maxTokens * 4
-  const { maxCtx } = computeContextBudget(config.maxContextSize)
-  if (requiredContext > maxCtx) {
-    throw new PageTargetUncertainError("页面主题核对上下文容量不足，未截断正文或执行合并", comparisonDetails(candidates, "", [`所需容量：${requiredContext} 字符；可用容量：${maxCtx} 字符。未发起模型核对。`]))
-  }
+  // 按完整输入后的剩余容量分配输出，统一最多 16,384 tokens。
+  // 容量不足属于执行失败，不能作为主题不确定而另存新页。
+  const maxTokens = requireRemainingOutputTokens(config.maxContextSize, system.length + input.length)
   let output = ""
   let failure: Error | undefined
   await streamChat(withLlmStage(config, "page-reuse"), [

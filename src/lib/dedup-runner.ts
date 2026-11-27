@@ -18,17 +18,6 @@ import { normalizePath } from "@/lib/path-utils"
 import type { EmbeddingConfig, LlmConfig } from "@/stores/wiki-store"
 import type { FileNode } from "@/types/wiki"
 
-/**
- * Detection emits a bounded JSON list of duplicate groups — a few tens
- * of tokens per group — so a modest cap covers even a very duplicate-
- * heavy wiki. The cap's real job is a safety net: without it, a model
- * that ignores the reasoning-off lever (an unrecognized reasoning model
- * behind a custom endpoint, e.g. a vLLM Nemotron build) could stream
- * chain-of-thought unbounded until the 30-min backstop fires — which
- * surfaces to the user as a bare "request cancelled". Capping turns a
- * 30-min hang into a fast (truncated) response instead.
- */
-const DEDUP_DETECTION_MAX_TOKENS = 8_192
 // Conservative defaults: keep enough neighbors for recall while cutting the
 // LLM detector prompt into small candidate batches. The threshold is deliberately
 // below "near duplicate" territory because this tool must catch cross-language
@@ -40,15 +29,6 @@ const DEDUP_DETECTOR_BATCH_SUMMARIES = 80
 const DEDUP_FALLBACK_BATCH_OVERLAP = 8
 const DEDUP_EMPTY_PREFILTER_FULL_SCAN_LIMIT = 250
 
-/**
- * Merge rewrites a COMPLETE page that gets written to disk, so it needs
- * a generous cap that won't truncate the canonical content. 16K tokens
- * is ~64KB of text — far beyond any realistic merged entity/concept
- * page — while still bounding a runaway short of the 30-min backstop.
- * Kept local (not the ingest generation ladder) so this module doesn't
- * drag in the heavy ingest dependency graph.
- */
-const DEDUP_MERGE_MAX_TOKENS = 16_384
 import {
   detectDuplicateGroups,
   extractEntitySummary,
@@ -61,23 +41,14 @@ import {
 } from "./dedup"
 import { loadNotDuplicates } from "./dedup-storage"
 import { resolveIngestReasoning } from "@/lib/reasoning-capabilities"
+import { requireRemainingOutputTokens } from "@/lib/context-budget"
 
-/**
- * Wrap streamChat into the (system, user, signal) → string shape
- * the dedup module expects. Same pattern page-merge uses — keeps
- * the algorithm modules free of any LlmConfig knowledge.
- *
- * `maxTokens` is required, not defaulted: detection and merge have
- * very different output-size needs (a tiny JSON list vs. a complete
- * rewritten page), and silently sharing one cap risks truncating a
- * merged page on disk. Forcing each caller to state its budget makes
- * that choice explicit.
- */
+/** 去重检测和正文合并都按本次完整输入计算输出额度；截断不能进入落盘流程。 */
 export function buildDedupLlmCall(
   llmConfig: LlmConfig,
-  maxTokens: number,
 ): DedupLlmCall {
   return async (systemPrompt, userMessage, signal) => {
+    const maxTokens = requireRemainingOutputTokens(llmConfig.maxContextSize, systemPrompt.length + userMessage.length)
     let result = ""
     let streamError: Error | null = null
     await new Promise<void>((resolve) => {
@@ -91,16 +62,17 @@ export function buildDedupLlmCall(
           onToken: (t) => {
             result += t
           },
-          onDone: () => resolve(),
+          onDone: (completion) => {
+            if (completion?.truncated) streamError = new Error("Duplicate detection or merge output was truncated; no result was accepted.")
+            resolve()
+          },
           onError: (err) => {
             streamError = err
             resolve()
           },
         },
         signal,
-        // Dedup detection + merge want compact JSON. Keep the output capped;
-        // reasoning defaults off but remains configurable for models that
-        // require it.
+        // 思考和最终正文共用剩余输出空间，思考模式仍沿用入库偏好。
         { temperature: 0.1, reasoning: resolveIngestReasoning(llmConfig), max_tokens: maxTokens },
       ).catch((err) => {
         streamError = err instanceof Error ? err : new Error(String(err))
@@ -192,7 +164,7 @@ export async function runDuplicateDetection(
   const summaries = await loadAllEntitySummaries(projectPath)
   if (summaries.length < 2) return []
   const notDup = await loadNotDuplicates(projectPath)
-  const llm = buildDedupLlmCall(llmConfig, DEDUP_DETECTION_MAX_TOKENS)
+  const llm = buildDedupLlmCall(llmConfig)
   const embeddingConfig = await loadEmbeddingConfig()
 
   const embeddingEndpoint =
@@ -427,10 +399,8 @@ export async function executeMerge(
   const groupPaths = new Set(groupPages.map((p) => p.path))
   const otherPages = allPages.filter((p) => !groupPaths.has(p.path))
 
-  // Merge rewrites a COMPLETE page that gets written to disk, so it gets
-  // the generous merge budget — never the small detection cap, which
-  // would truncate the canonical content.
-  const llm = buildDedupLlmCall(llmConfig, DEDUP_MERGE_MAX_TOKENS)
+  // 完整合并正文按实际输入后的剩余容量生成，截断时在写入和删除前停止。
+  const llm = buildDedupLlmCall(llmConfig)
   const result = await mergeDuplicateGroup(
     {
       group: groupPages,

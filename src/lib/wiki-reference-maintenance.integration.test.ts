@@ -105,3 +105,13 @@ describe("入库后的全库引用维护", () => {
     expect((await loadIngestRun(project.path, run.runId)).repairAttempts ?? []).toHaveLength(0)
   })
 })
+
+describe("related 自引用", () => {
+  it("维护引用时删除指向本页自身的 related 条目", async () => {
+    const before = markdown("历史", "普通正文。", '["B", "历史"]')
+    await writeFileRaw(`${project.path}/${history}`, before)
+    expect(await maintainWikiReferences(project.path, [target, history], new Map([["A", target]]))).toEqual([history])
+    const after = await readFileRaw(`${project.path}/${history}`)
+    expect(after).toContain('related: ["B"]')
+  })
+})

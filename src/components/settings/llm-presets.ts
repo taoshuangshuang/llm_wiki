@@ -1,3 +1,4 @@
+import { DEFAULT_MAX_CTX } from "@/lib/context-budget"
 import type { AzureModelFamily, CustomLlmPreset } from "@/stores/wiki-store"
 
 /**
@@ -79,7 +80,7 @@ export const LLM_PRESETS: LlmPreset[] = [
       "claude-3-5-sonnet-20241022",
       "claude-3-5-haiku-20241022",
     ],
-    suggestedContextSize: 200000,
+    suggestedContextSize: DEFAULT_MAX_CTX,
   },
   {
     id: "claude-code-cli",
@@ -97,7 +98,7 @@ export const LLM_PRESETS: LlmPreset[] = [
       "claude-sonnet-4-5-20250929",
       "claude-haiku-4-5-20251001",
     ],
-    suggestedContextSize: 200000,
+    suggestedContextSize: DEFAULT_MAX_CTX,
   },
   {
     id: "codex-cli",
@@ -112,7 +113,7 @@ export const LLM_PRESETS: LlmPreset[] = [
       "gpt-5.3-codex-spark",
       "gpt-5.2",
     ],
-    suggestedContextSize: 200000,
+    suggestedContextSize: DEFAULT_MAX_CTX,
   },
   {
     id: "openai",
@@ -134,7 +135,7 @@ export const LLM_PRESETS: LlmPreset[] = [
       "o1-mini",
       "gpt-4-turbo",
     ],
-    suggestedContextSize: 128000,
+    suggestedContextSize: DEFAULT_MAX_CTX,
   },
   {
     id: "google",
@@ -152,7 +153,7 @@ export const LLM_PRESETS: LlmPreset[] = [
       "gemini-1.5-pro",
       "gemini-1.5-flash",
     ],
-    suggestedContextSize: 1000000,
+    suggestedContextSize: DEFAULT_MAX_CTX,
   },
   {
     id: "azure",
@@ -162,7 +163,7 @@ export const LLM_PRESETS: LlmPreset[] = [
     baseUrl: "https://your-resource.openai.azure.com",
     defaultModel: "your-deployment-name",
     azureApiVersion: "2024-10-21",
-    suggestedContextSize: 128000,
+    suggestedContextSize: DEFAULT_MAX_CTX,
   },
   {
     id: "deepseek",
@@ -182,7 +183,7 @@ export const LLM_PRESETS: LlmPreset[] = [
       "deepseek-chat",
       "deepseek-reasoner",
     ],
-    suggestedContextSize: 64000,
+    suggestedContextSize: DEFAULT_MAX_CTX,
   },
   {
     id: "atlascloud",
@@ -211,7 +212,7 @@ export const LLM_PRESETS: LlmPreset[] = [
       "openai/gpt-5.5",
       "google/gemini-3.5-flash",
     ],
-    suggestedContextSize: 128000,
+    suggestedContextSize: DEFAULT_MAX_CTX,
   },
   {
     id: "groq",
@@ -233,7 +234,7 @@ export const LLM_PRESETS: LlmPreset[] = [
       "openai/gpt-oss-20b",
       "qwen/qwen3-32b",
     ],
-    suggestedContextSize: 128000,
+    suggestedContextSize: DEFAULT_MAX_CTX,
   },
   {
     id: "xai",
@@ -253,7 +254,7 @@ export const LLM_PRESETS: LlmPreset[] = [
       "grok-code-fast-1",
       "grok-2-vision-1212",
     ],
-    suggestedContextSize: 131072,
+    suggestedContextSize: DEFAULT_MAX_CTX,
   },
   {
     id: "nvidia-nim",
@@ -290,7 +291,7 @@ export const LLM_PRESETS: LlmPreset[] = [
       "mistralai/mixtral-8x22b-instruct",
       "mistralai/mistral-large-2-instruct",
     ],
-    suggestedContextSize: 128000,
+    suggestedContextSize: DEFAULT_MAX_CTX,
   },
   {
     id: "kimi",
@@ -310,7 +311,7 @@ export const LLM_PRESETS: LlmPreset[] = [
       "kimi-k2-thinking",
       "kimi-for-coding",
     ],
-    suggestedContextSize: 256000,
+    suggestedContextSize: DEFAULT_MAX_CTX,
   },
   {
     id: "kimi-cn",
@@ -326,7 +327,7 @@ export const LLM_PRESETS: LlmPreset[] = [
       "kimi-k2-thinking",
       "kimi-for-coding",
     ],
-    suggestedContextSize: 256000,
+    suggestedContextSize: DEFAULT_MAX_CTX,
   },
   {
     id: "kimi-coding-plan",
@@ -342,7 +343,7 @@ export const LLM_PRESETS: LlmPreset[] = [
     // wires on the same base URL. The Anthropic wire requires Bearer
     // auth (see requiresBearerAuth in llm-providers.ts).
     suggestedModels: ["kimi-for-coding"],
-    suggestedContextSize: 256000,
+    suggestedContextSize: DEFAULT_MAX_CTX,
   },
   {
     id: "zhipu",
@@ -378,7 +379,7 @@ export const LLM_PRESETS: LlmPreset[] = [
       "glm-4v-plus",
       "glm-zero-preview",
     ],
-    suggestedContextSize: 128000,
+    suggestedContextSize: DEFAULT_MAX_CTX,
   },
   {
     id: "minimax-global",
@@ -393,7 +394,7 @@ export const LLM_PRESETS: LlmPreset[] = [
     // dropped — users who still need them can type the id into the
     // custom input.
     suggestedModels: ["MiniMax-M3", "MiniMax-M2.7"],
-    suggestedContextSize: 200000,
+    suggestedContextSize: DEFAULT_MAX_CTX,
   },
   {
     id: "minimax-cn",
@@ -404,7 +405,7 @@ export const LLM_PRESETS: LlmPreset[] = [
     defaultModel: "MiniMax-M3",
     apiMode: "anthropic_messages",
     suggestedModels: ["MiniMax-M3", "MiniMax-M2.7"],
-    suggestedContextSize: 200000,
+    suggestedContextSize: DEFAULT_MAX_CTX,
   },
   {
     id: "bailian-coding",
@@ -437,7 +438,7 @@ export const LLM_PRESETS: LlmPreset[] = [
       "qwen3-coder-next",
       "glm-4.7",
     ],
-    suggestedContextSize: 131072,
+    suggestedContextSize: DEFAULT_MAX_CTX,
   },
   {
     id: "xiaomi-mimo",
@@ -463,7 +464,7 @@ export const LLM_PRESETS: LlmPreset[] = [
       "mimo-v2-pro",
       "mimo-v2-omni",
     ],
-    suggestedContextSize: 1000000,
+    suggestedContextSize: DEFAULT_MAX_CTX,
   },
   {
     id: "volcengine-ark",
@@ -492,7 +493,7 @@ export const LLM_PRESETS: LlmPreset[] = [
       "GLM-4.7",
       "DeepSeek-V3",
     ],
-    suggestedContextSize: 128000,
+    suggestedContextSize: DEFAULT_MAX_CTX,
   },
   {
     id: "ollama-local",
@@ -502,7 +503,7 @@ export const LLM_PRESETS: LlmPreset[] = [
     baseUrl: "http://localhost:11434",
     // Intentionally no suggestedModels: local set depends on what the
     // user has actually pulled / loaded. Kept as free-text input.
-    suggestedContextSize: 32768,
+    suggestedContextSize: DEFAULT_MAX_CTX,
   },
   {
     id: "ollama-cloud",
@@ -519,7 +520,7 @@ export const LLM_PRESETS: LlmPreset[] = [
       "kimi-k2:1t",
       "deepseek-v3.1:671b",
     ],
-    suggestedContextSize: 128000,
+    suggestedContextSize: DEFAULT_MAX_CTX,
   },
   {
     id: "custom",

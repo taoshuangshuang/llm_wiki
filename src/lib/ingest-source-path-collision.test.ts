@@ -6,7 +6,7 @@ import { useActivityStore } from "@/stores/activity-store"
 import { useChatStore } from "@/stores/chat-store"
 import { useReviewStore } from "@/stores/review-store"
 import { useWikiStore } from "@/stores/wiki-store"
-import { listIngestDocuments, updateIngestDocument } from "./ingest-document"
+import { CURRENT_SPLIT_VERSION, listIngestDocuments, updateIngestDocument } from "./ingest-document"
 import { listIngestRuns, updateIngestRun } from "./ingest-run"
 import { parseFrontmatter } from "./frontmatter"
 import { sourceSummarySlugFromIdentity } from "./source-identity"
@@ -372,7 +372,8 @@ describe("autoIngest 来源身份、知识页与断点恢复", () => {
       reasoning: { mode: "max" }, ingestReasoning: { mode: "off" },
     })
     const call = mockStreamChat.mock.calls.find(([, messages]) => String(messages[0].content).startsWith("You are merging "))
-    expect(call?.[4]).toMatchObject({ reasoning: { mode: "off" }, max_tokens: 32_768 })
+    const mergeInputChars = call![1].reduce((sum, message) => sum + String(message.content).length, 0)
+    expect(call?.[4]).toMatchObject({ reasoning: { mode: "off" }, max_tokens: Math.min(16_384, Math.floor((1_000_000 - mergeInputChars - 1_024) / 4)) })
     const saved = await fs.readFile(sharedPath, "utf8")
     // 截断合并稿被拒绝；完整新稿按约定写入，旧证据保存在可靠快照。
     expect(saved).toContain("New evidence.")
@@ -654,13 +655,13 @@ describe("autoIngest 来源身份、知识页与断点恢复", () => {
   })
 
   it.each([
-    { reasoning: { mode: "off" as const }, expectedMaxTokens: 32_768 },
-    { reasoning: { mode: "max" as const }, expectedMaxTokens: 32_768 },
-    { reasoning: { mode: "custom" as const, budgetTokens: 32_768 }, expectedMaxTokens: 32_768 },
-  ])("大上下文的整篇分析与分块恢复使用扩大的输出预算（$reasoning.mode）", async ({ reasoning, expectedMaxTokens }) => {
+    { reasoning: { mode: "off" as const } },
+    { reasoning: { mode: "max" as const } },
+    { reasoning: { mode: "custom" as const, budgetTokens: 32_768 } },
+  ])("大上下文的整篇分析与分块恢复使用动态输出预算（$reasoning.mode）", async ({ reasoning }) => {
     if (!tmp) throw new Error("missing temp project")
     // 从公开入库入口触发整篇截断及分块恢复，验证预算实际传给两类 LLM 请求。
-    // 自定义思考预算仍限制在 8K，避免提高正文上限时连带放大思考开销。
+    // 思考与最终正文共用剩余额度，不再施加单独的 32K 输出上限。
     sourceMarkers = ["expanded analysis budget"]
     truncateAnalysisOnce = true
     const sourcePath = `${tmp.path}/raw/sources/project-a/output-budget-report.md`
@@ -677,7 +678,8 @@ describe("autoIngest 来源身份、知识页与断点恢复", () => {
     )
     expect(chunkCalls.length).toBeGreaterThan(1)
     for (const call of [mockStreamChat.mock.calls[0], ...chunkCalls]) {
-      expect(call[4]?.max_tokens).toBe(expectedMaxTokens)
+      const inputChars = call[1].reduce((sum, message) => sum + String(message.content).length, 0)
+      expect(call[4]?.max_tokens).toBe(Math.min(16_384, Math.floor((1_000_000 - inputChars - 1_024) / 4)))
     }
     const summary = `wiki/concepts/${sourceSummarySlugFromIdentity("project-a/output-budget-report.md")}.md`
     expect(await fs.readFile(path.join(tmp.path, summary), "utf8")).toContain("expanded analysis budget")
@@ -1006,7 +1008,7 @@ describe("autoIngest 来源身份、知识页与断点恢复", () => {
     )
     if (change === "source") expect(String(generationCall?.[1]?.[0]?.content)).not.toContain("## Resume checkpoint")
     else expect(String(generationCall?.[1]?.[0]?.content)).toContain("## Resume checkpoint")
-    expect((await listIngestDocuments(tmp.path)).every((document) => document.splitVersion === "semantic-v2")).toBe(true)
+    expect((await listIngestDocuments(tmp.path)).every((document) => document.splitVersion === CURRENT_SPLIT_VERSION)).toBe(true)
   })
 
   it("长文重试只对尚未写入的子块使用新分析策略，保留已完成块", async () => {

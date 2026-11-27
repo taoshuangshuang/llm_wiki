@@ -126,6 +126,139 @@ export function chunkMarkdown(
   return chunks
 }
 
+/**
+ * 标题划分小节，桶达到目标后不再加入下一节，但已经加入的小节必须写完。
+ * 只有桶超过 5,000 字符时才按围栏/表格边界拆分，超长单块按行兜底。
+ */
+export function chunkWikiMarkdown(content: string, userOptions?: Partial<ChunkingOptions>): Chunk[] {
+  const requested = userOptions?.targetChars ?? 1000
+  const target = Math.max(1, Math.min(5000, Number.isFinite(requested) ? Math.floor(requested) : 1000))
+  const { body, bodyOffset } = stripFrontmatter(content)
+  const buckets: Chunk[] = []
+  for (const section of splitIntoSections(body, bodyOffset, 6, true)) {
+    const text = section.text.trim()
+    if (!text) continue
+    const start = section.bodyStart + section.text.indexOf(text)
+    const end = start + text.length
+    const previous = buckets[buckets.length - 1]
+    if (previous && Array.from(previous.text).length < target) {
+      previous.text = content.slice(previous.charStart, end)
+      previous.charEnd = end
+      previous.headingPath = commonHeadingPath(previous.headingPath, section.headingPath)
+    } else {
+      buckets.push({ index: 0, text, headingPath: section.headingPath, charStart: start, charEnd: end, oversized: false })
+    }
+  }
+  return buckets.flatMap((bucket) => {
+    if (Array.from(bucket.text).length <= 5000) return [bucket]
+    return splitLargeWikiBucket(bucket.text).map(([start, end]) => ({ ...bucket,
+      text: bucket.text.slice(start, end), charStart: bucket.charStart + start, charEnd: bucket.charStart + end }))
+  }).map((chunk, index) => ({ ...chunk, index }))
+}
+
+interface WikiBlock { start: number; end: number; kind: "text" | "code" | "table" }
+
+/** 只识别结构，不改写原文；围栏内部的管道表由上下文补充阶段识别。 */
+function wikiBlocks(text: string): WikiBlock[] {
+  const lines = text.match(/[^\n]*\n|[^\n]+$/g) ?? []
+  const offsets: number[] = []
+  let cursor = 0
+  for (const line of lines) { offsets.push(cursor); cursor += line.length }
+  const blocks: WikiBlock[] = []
+  let i = 0
+  while (i < lines.length) {
+    const start = i
+    const fence = lines[i].trimStart().match(/^(`{3,}|~{3,})/)
+    let kind: WikiBlock["kind"] = "text"
+    if (fence) {
+      kind = "code"
+      i++
+      while (i < lines.length) {
+        const marker = lines[i].trim()
+        i++
+        if (marker.length >= fence[1].length && [...marker].every((c) => c === fence[1][0])) break
+      }
+    } else if (lines[i].trimStart().startsWith("|")) {
+      kind = "table"
+      while (i < lines.length && lines[i].trimStart().startsWith("|")) i++
+    } else {
+      i++
+      while (i < lines.length && !/^\s*(`{3,}|~{3,}|\|)/.test(lines[i])) i++
+    }
+    blocks.push({ start: offsets[start], end: i < lines.length ? offsets[i] : text.length, kind })
+  }
+  return blocks
+}
+
+/** 超长单块优先按行截取，只有单行过长才按 Unicode 字符切分。 */
+function wikiLineRanges(text: string, limit: number): Array<[number, number]> {
+  const ranges: Array<[number, number]> = []
+  let start = 0
+  while (start < text.length) {
+    const remaining = Array.from(text.slice(start))
+    let end = start + remaining.slice(0, limit).join("").length
+    if (end < text.length) {
+      const newline = text.lastIndexOf("\n", end - 1)
+      if (newline >= start) end = newline + 1
+    }
+    ranges.push([start, end])
+    start = end
+  }
+  return ranges
+}
+
+function splitLargeWikiBucket(text: string): Array<[number, number]> {
+  const ranges: Array<[number, number]> = []
+  for (const block of wikiBlocks(text)) {
+    const value = text.slice(block.start, block.end)
+    const pieces: Array<[number, number]> = Array.from(value).length > 5000
+      ? wikiLineRanges(value, 4500).map(([start, end]) => [block.start + start, block.start + end])
+      : [[block.start, block.end]]
+    for (const piece of pieces) {
+      const previous = ranges[ranges.length - 1]
+      if (previous && Array.from(text.slice(previous[0], piece[1])).length <= 5000) previous[1] = piece[1]
+      else ranges.push(piece)
+    }
+  }
+  return ranges
+}
+
+/** 原始片段保持连续；仅 embedding/证据展示补充围栏和被省略的表头。 */
+export function contextualizeWikiChunk(content: string, start: number, end: number): string {
+  const prefix: string[] = []
+  const suffix: string[] = []
+  for (const block of wikiBlocks(content)) {
+    if (block.end <= start || block.start >= end || block.kind === "text") continue
+    const raw = content.slice(block.start, block.end)
+    const lines = raw.split("\n")
+    if (block.kind === "code") {
+      if (start > block.start) prefix.push(lines[0].trim())
+      const marker = lines[0].trim().match(/^(`{3,}|~{3,})/)![1]
+      if (end < block.end && !content.slice(start, end).trimEnd().endsWith(marker)) suffix.unshift(marker)
+    }
+    const headerIndex = block.kind === "code" ? 1 : 0
+    const header = lines[headerIndex]
+    if (header && header.split("|").length >= 3) {
+      const headerStart = block.start + (block.kind === "code" ? lines[0].length + 1 : 0)
+      if (start > headerStart) {
+        prefix.push(header.trimEnd())
+        const separator = lines[headerIndex + 1]
+        if (separator && /^[\s|:-]+$/.test(separator) && separator.includes("-")) prefix.push(separator.trimEnd())
+      }
+    }
+  }
+  return [...prefix, content.slice(start, end), ...suffix].join("\n")
+}
+
+/** 合并不同小节时仅保留公共父标题，避免把其他小节误标成第一节。 */
+function commonHeadingPath(left: string, right: string): string {
+  const a = left.split(" > ")
+  const b = right.split(" > ")
+  const common: string[] = []
+  for (let i = 0; i < Math.min(a.length, b.length) && a[i] === b[i]; i++) common.push(a[i])
+  return common.join(" > ")
+}
+
 // ── Frontmatter handling ──────────────────────────────────────────────────
 
 /**
@@ -165,7 +298,7 @@ interface Section {
   headingPath: string
 }
 
-function splitIntoSections(body: string, bodyOffset: number): Section[] {
+function splitIntoSections(body: string, bodyOffset: number, headingDepth = 6, mergeHeadingOnly = false): Section[] {
   const lines = body.split("\n")
   const sections: Section[] = []
 
@@ -197,12 +330,13 @@ function splitIntoSections(body: string, bodyOffset: number): Section[] {
     const lineLen = line.length + (i < lines.length - 1 ? 1 : 0) // +1 for the \n we split on
 
     // Track fenced code state first — inside a fence, nothing else matters.
-    const fenceMatch = line.match(/^(`{3,}|~{3,})/)
+    const fenceMatch = line.match(/^\s*(`{3,}|~{3,})/)
     if (fenceMatch) {
       if (!inFence) {
         inFence = true
         fenceMarker = fenceMatch[1][0].repeat(fenceMatch[1].length)
-      } else if (line.startsWith(fenceMarker) && line.trim() === fenceMarker) {
+      } else if (fenceMatch[1][0] === fenceMarker[0]
+        && fenceMatch[1].length >= fenceMarker.length && line.trim() === fenceMatch[1]) {
         inFence = false
       }
       current.lines.push(line)
@@ -212,8 +346,9 @@ function splitIntoSections(body: string, bodyOffset: number): Section[] {
 
     // Heading detection only outside fences.
     const hMatch = !inFence ? line.match(/^(#{1,6})\s+(.+?)\s*$/) : null
-    if (hMatch) {
-      flush()
+    if (hMatch && hMatch[1].length <= headingDepth) {
+      const carry = mergeHeadingOnly && current.lines.every((line) => !line.trim() || /^#{1,6}\s+/.test(line))
+      if (!carry) flush()
       const level = hMatch[1].length
       const title = hMatch[2].trim()
       headings[level] = title
@@ -226,8 +361,8 @@ function splitIntoSections(body: string, bodyOffset: number): Section[] {
       }
 
       current = {
-        lines: [line],
-        start: charCursor,
+        lines: [...(carry ? current.lines : []), line],
+        start: carry ? current.start : charCursor,
         headingPath: pathParts.join(" > "),
       }
       charCursor += lineLen
@@ -303,7 +438,7 @@ function tokenizeAtoms(text: string): Atom[] {
     const line = lines[i]
 
     // Fenced code block.
-    const fenceMatch = line.match(/^(`{3,}|~{3,})/)
+    const fenceMatch = line.match(/^\s*(`{3,}|~{3,})/)
     if (fenceMatch) {
       const marker = fenceMatch[1]
       const start = cursor

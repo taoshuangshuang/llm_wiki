@@ -45,7 +45,7 @@ import {
   stripMarkdownImageReferences,
 } from "@/lib/image-caption-pipeline"
 import type { MultimodalConfig } from "@/stores/wiki-store"
-import { computeContextBudget } from "@/lib/context-budget"
+import { computeContextBudget, requireRemainingOutputTokens } from "@/lib/context-budget"
 import { loadProjectSchema, splitProjectSchema } from "@/lib/project-schema"
 import { refreshProjectFileTree } from "@/lib/project-file-tree-refresh"
 import { persistParsedMarkdown } from "@/lib/parsed-source-output"
@@ -70,15 +70,6 @@ const LONG_SOURCE_CHUNK_MAX = 60_000
 const LONG_SOURCE_DIGEST_MAX = 15_000
 const ANALYSIS_RECOVERY_MIN_CHARS = 1_000
 const ANALYSIS_RECOVERY_MAX_DEPTH = 4
-const INGEST_GENERATION_TOKENS_DEFAULT = 8_192
-const INGEST_GENERATION_TOKENS_128K = 16_384
-const INGEST_GENERATION_TOKENS_256K = 24_576
-const INGEST_GENERATION_TOKENS_512K = 32_768
-const INGEST_ANALYSIS_TOKENS_MIN = 4_096
-// 长文分析同时输出当前片段与累计摘要，单次总输出预算最多为 32K。
-const INGEST_ANALYSIS_TOKENS_MAX = 32_768
-const INGEST_ANALYSIS_REASONING_TOKENS_MAX = 8_192
-const CONSERVATIVE_CHARS_PER_OUTPUT_TOKEN = 4
 const AGGREGATE_WIKI_PATHS = ["wiki/index.md", "wiki/overview.md", "wiki/log.md"] as const
 
 export class NonRetryableIngestError extends Error {
@@ -100,33 +91,14 @@ function appendSavedImageRefsForCaption(content: string, images: SavedImage[]): 
   return `${content}\n\n## Referenced Local Images\n\n${refs.join("\n")}\n`
 }
 
-function ingestAnalysisRequest(config: LlmConfig): {
+/** 分析与其他文本阶段共用剩余容量；该额度包含思考与最终正文。 */
+function ingestAnalysisRequest(config: LlmConfig, inputChars: number): {
   maxTokens: number
   reasoning: ReasoningConfig
 } {
-  const contentTokens = computeIngestAnalysisMaxTokens(config.maxContextSize)
-  const requested = resolveIngestReasoning(config)
-  const reasoning = requested.mode === "custom"
-    ? {
-        ...requested,
-        budgetTokens: Math.max(
-          1_024,
-          Math.min(requested.budgetTokens ?? 0, INGEST_ANALYSIS_REASONING_TOKENS_MAX),
-        ),
-      }
-    : requested
-  const reasoningTokens = reasoning.mode === "low"
-    ? 1_024
-    : reasoning.mode === "medium"
-      ? 4_096
-      : reasoning.mode === "high" || reasoning.mode === "max"
-        ? 8_192
-        : reasoning.mode === "custom"
-          ? reasoning.budgetTokens ?? 0
-          : 0
   return {
-    maxTokens: Math.min(contentTokens + reasoningTokens, INGEST_ANALYSIS_TOKENS_MAX),
-    reasoning,
+    maxTokens: requireRemainingOutputTokens(config.maxContextSize, inputChars),
+    reasoning: resolveIngestReasoning(config),
   }
 }
 
@@ -396,6 +368,18 @@ export interface ParseFileBlocksResult {
 // item (`- ---END FILE---`) won't register.
 const OPENER_LINE = /^---\s*FILE:\s*(.+?)\s*---\s*$/i
 const CLOSER_LINE = /^---\s*END\s+FILE\s*---\s*$/i
+/**
+ * H7：模型偶尔把 opener 的收尾 `---` 单独写成一行，紧跟着的 frontmatter
+ * `---` 看起来就像 opener 的一部分：
+ *
+ *     ---FILE: wiki/x.md
+ *     ---
+ *     type: implementation
+ *
+ * `OPENER_LINE` 要求同行收尾，于是整块被跳过，后面的 `---END FILE---`
+ * 成了无主行 —— 页面悄然消失且没有任何告警。这里识别这种跨行 opener。
+ */
+const OPENER_LINE_PARTIAL = /^---\s*FILE:\s*(.+?)\s*$/i
 
 /**
  * Reject FILE block paths that try to escape the project's `wiki/`
@@ -513,14 +497,23 @@ export function parseFileBlocks(text: string): ParseFileBlocksResult {
   let i = 0
   while (i < lines.length) {
     const openerMatch = OPENER_LINE.exec(lines[i])
-    if (!openerMatch) {
+    // H7：opener 的收尾 `---` 被单独写成一行时，按跨行 opener 处理；
+    // 那一行 `---` 属于正文的 frontmatter 起点，要原样保留。
+    const partialOpener = openerMatch ? null : OPENER_LINE_PARTIAL.exec(lines[i])
+    const openerPath = openerMatch?.[1] ?? partialOpener?.[1]
+    if (!openerPath) {
       i++
       continue
     }
-    const path = normalizeIngestPagePath(openerMatch[1].trim())
+    const path = normalizeIngestPagePath(openerPath.trim())
     i++ // consume opener
 
     const contentLines: string[] = []
+    if (partialOpener) {
+      const msg = `FILE block "${path}" used a wrapped opener (path line without trailing \`---\`); parsed anyway.`
+      console.warn(`[ingest] ${msg}`)
+      warnings.push(msg)
+    }
     let fenceMarker: string | null = null // tracks whether we're inside ``` or ~~~
     let fenceLen = 0
     let closed = false
@@ -620,7 +613,7 @@ export interface AutoIngestOptions {
   runCommit?: IngestCommitRunner
   /** 本次任务的诊断记录；由 autoIngest 建立，不写入持久化配置。 */
   diagnostics?: IngestDiagnostics
-  runState?: { run?: IngestRun }
+  runState?: { run?: IngestRun; activityId?: string }
   pipelineLease?: symbol
   /** 将队列项绑定到这次固定来源运行，避免同名历史导入被误标为当前任务。 */
   onDocumentPlanned?: (documentRunId: string) => Promise<void> | void
@@ -643,7 +636,7 @@ export async function autoIngest(
     `ingest-source\0${pp}\0${sp}`,
     async () => {
       const diagnostics = new IngestDiagnostics(pp, sp, llmConfig)
-      const runState: { run?: IngestRun } = {}
+      const runState: { run?: IngestRun; activityId?: string } = {}
       try {
         return await diagnostics.run(signal, () => autoIngestImpl(
           projectPath, sourcePath, diagnostics.config, signal, folderContext,
@@ -651,6 +644,11 @@ export async function autoIngest(
           { ...options, diagnostics, runState, pipelineLease: lease },
         ))
       } catch (error) {
+        // 早期分析尚未建立持久运行，也必须结束本次活动；重试会创建新的活动记录。
+        if (runState.activityId) useActivityStore.getState().updateItem(runState.activityId, {
+          status: "error",
+          detail: signal?.aborted ? "Ingest cancelled" : `Ingest failed: ${error instanceof Error ? error.message : String(error)}`,
+        })
         if (runState.run) await updateIngestRun(pp, runState.run.runId, (run) => {
           run.error = error instanceof Error ? error.message : String(error)
           // 完整写入是阶段边界；缓存、索引等后续异常保留为待审阅，不能降级已成功的页面提交。
@@ -711,6 +709,57 @@ export function formatIngestWarningLogEntry(
   ].join("\n")
 }
 
+/**
+ * 日志条目以 `## ` 标题切分。同一来源被切成多块入库时，每块都会生成
+ * `## [date] ingest | 标题`，直接追加会得到若干只有标题、彼此重复的空条目。
+ */
+function splitLogEntries(text: string): { heading: string; body: string }[] {
+  const entries: { heading: string; body: string }[] = []
+  for (const line of text.replace(/\r\n/g, "\n").split("\n")) {
+    if (/^##\s+/.test(line)) entries.push({ heading: line.trim(), body: "" })
+    else if (entries.length) entries[entries.length - 1].body += `${line}\n`
+  }
+  return entries.map((entry) => ({ heading: entry.heading, body: entry.body.trim() }))
+}
+
+/** 追加日志：同标题合并完整正文贡献，空条目补全，重复贡献不再追加。 */
+export function mergeIngestLogEntries(existing: string, incoming: string): string {
+  const normalized = `${existing.replace(/\r\n/g, "\n").trimEnd()}\n`
+  const parsed = splitLogEntries(normalized)
+  // 没有 `## ` 条目的历史日志不能被重排成只剩标题；保持原文再追加。
+  if (!parsed.length) {
+    const incomingEntries = splitLogEntries(incoming)
+    const body = incomingEntries
+      .map((entry) => (entry.body ? `${entry.heading}\n${entry.body}` : entry.heading))
+      .join("\n\n")
+    if (!body) return normalized
+    return `${normalized.trimEnd()}\n\n${body}\n`
+  }
+  const preamble = normalized.split(/^##\s+/m)[0].trim()
+  // 历史日志里已经堆积了同标题的重复条目（早期每块都追加一条）。
+  // 这里顺带收敛：同标题只保留一个位置，正文按出现顺序去重合并，不丢信息。
+  const merged: { heading: string; body: string }[] = []
+  const index = new Map<string, number>()
+  for (const entry of [...parsed, ...splitLogEntries(incoming)]) {
+    const position = index.get(entry.heading)
+    if (position === undefined) {
+      index.set(entry.heading, merged.length)
+      merged.push(entry)
+      continue
+    }
+    const current = merged[position]
+    // 按完整正文及空行边界识别重复，不能把正文的任意子串当成已收录贡献。
+    if (entry.body && !`\n\n${current.body}\n\n`.includes(`\n\n${entry.body}\n\n`)) {
+      merged[position] = { heading: current.heading, body: current.body ? `${current.body}\n\n${entry.body}` : entry.body }
+    }
+  }
+  const body = merged
+    .map((entry) => (entry.body ? `${entry.heading}\n${entry.body}` : entry.heading))
+    .join("\n\n")
+  const head = preamble || "# Wiki Log"
+  return body ? `${head}\n\n${body}\n` : `${head}\n`
+}
+
 export function buildDeterministicIngestLog(
   existing: string,
   sourceIdentity: string,
@@ -718,7 +767,7 @@ export function buildDeterministicIngestLog(
 ): string {
   const entry = `## [${date}] ingest | ${sourceIdentity}`
   return existing.trim()
-    ? `${existing.trimEnd()}\n\n${entry}\n`
+    ? mergeIngestLogEntries(existing, entry)
     : `# Wiki Log\n\n${entry}\n`
 }
 
@@ -779,6 +828,7 @@ async function autoIngestImpl(
     detail: "Reading source...",
     filesWritten: [],
   })
+  if (options?.runState) options.runState.activityId = activityId
 
   // ── MinerU preprocessing for PDF files ──
   const lowerExt = fileName.includes(".") ? fileName.split(".").pop()?.toLowerCase() : ""
@@ -880,7 +930,8 @@ async function autoIngestImpl(
   // knowledge pages on the current pipeline's contract regardless
   // of when the file was first ingested.
   // 旧版验收缓存不能复用；审阅规则修改后，下次入库重新检查。
-  const acceptanceContract = JSON.stringify({ version: 9, schema, purpose, analysis: promptPolicies.analysis,
+  // version 10：分块改为按小节边界切分（不再把表格切成两半），旧结果必须重跑。
+  const acceptanceContract = JSON.stringify({ version: 10, schema, purpose, analysis: promptPolicies.analysis,
     analysisTemplate: promptPolicies.analysisTemplate, chunkAnalysisTemplate: promptPolicies.chunkAnalysisTemplate,
     generation: promptPolicies.generation, generationTemplate: promptPolicies.generationTemplate })
   const cachedFiles = await checkIngestCache(pp, sourceIdentity, sourceContent, acceptanceContract)
@@ -1166,14 +1217,15 @@ async function autoIngestImpl(
 
   /** 普通来源保留原分析协议；只有输出截断才进入块内恢复。 */
   async function analyzeOrdinarySource(content: string): Promise<{ analysis: string; truncated: boolean }> {
-    const request = ingestAnalysisRequest(llmConfig)
+    const messages = [
+      { role: "system" as const, content: buildAnalysisPrompt(purpose, "", content, schema, promptPolicies.analysis, promptPolicies.analysisTemplate) },
+      { role: "user" as const, content: JSON.stringify({ source_identity: sourceIdentity, folder_context: folderContext, source: content }) },
+    ]
+    const request = ingestAnalysisRequest(llmConfig, messages.reduce((sum, message) => sum + message.content.length, 0))
     let analysis = ""
     let truncated = false
     let failure: Error | undefined
-    await streamChat(withLlmStage(llmConfig, "analysis"), [
-      { role: "system", content: buildAnalysisPrompt(purpose, "", content, schema, promptPolicies.analysis, promptPolicies.analysisTemplate) },
-      { role: "user", content: JSON.stringify({ source_identity: sourceIdentity, folder_context: folderContext, source: content }) },
-    ], { onToken: (token) => { analysis += token }, onDone: (completion) => { truncated = completion?.truncated === true }, onError: (error) => { failure = error } }, signal,
+    await streamChat(withLlmStage(llmConfig, "analysis"), messages, { onToken: (token) => { analysis += token }, onDone: (completion) => { truncated = completion?.truncated === true }, onError: (error) => { failure = error } }, signal,
     { temperature: 0.1, reasoning: request.reasoning, max_tokens: request.maxTokens })
     throwIfIngestAborted(signal, activityId)
     if (failure) throw failure
@@ -1192,6 +1244,8 @@ async function autoIngestImpl(
   await options?.onDocumentPlanned?.(document.documentRunId)
   if (document.cancelled) document = await updateIngestDocument(pp, document.documentRunId, (state) => { state.cancelled = false })
   const runs = await ensureDocumentRuns(pp, document)
+  // 同一文档的全部子块 run；后一块判断"旧页"时必须把它们已写的页面算进来。
+  const documentRunIds = new Set(runs.map((run) => run.runId))
   const allWritten = new Set<string>()
   for (const [index, chunk] of document.chunks.entries()) {
     throwIfIngestAborted(signal, activityId)
@@ -1240,8 +1294,12 @@ async function autoIngestImpl(
   await runCommit(() => saveIngestCache(pp, sourceIdentity, sourceContent, [...allWritten], acceptanceContract))
   return [...allWritten]
 
-  /** 每块复用相同的生成与可靠写入链路；正文、断点及生成指纹按 run 隔离。 */
+  /**
+   * 每块复用相同的生成与可靠写入链路；正文、断点及生成指纹按 run 隔离。
+   */
   async function writeSourceUnit(run: IngestRun, sourceContent: string, sourceContext: string, analysis: string): Promise<string[]> {
+    // 同一文档其他子块已写入的页面；它们要作为旧页参与合并，而不是被覆盖。
+    const siblingPaths = await previouslyWrittenSiblingPaths(pp, documentRunIds)
     const unitCheckpointSlug = `${sourceSummarySlugFromIdentity(sourceIdentity)}-${run.runId}`
     const { apiKey: _analysisApiKey, ...analysisConfig } = llmConfig
     const cachedAnalysis = Boolean(run.generation)
@@ -1263,6 +1321,8 @@ async function autoIngestImpl(
       generationFingerprint,
       pp,
     ) : null
+    // 续传判定只认本 run 自己的已完成页；同一文档其他子块的产物不能算进来，
+    // 否则会被当成"本次已全部完成"而跳过生成。兄弟页只用于旧页合并候选。
     const previouslyCompletedPaths = [...new Set([...Object.keys(run.pages), ...(generationCheckpoint?.completedPaths ?? [])])]
       .filter((path) => !isSourceSummaryPage(path))
     let generation = ""
@@ -1275,17 +1335,15 @@ async function autoIngestImpl(
     }))
     const previousGeneration = run.generation?.inputFingerprint === generationInputFingerprint ? run.generation : undefined
 
+    const generationMessages = [
+      { role: "system" as const, content: buildGenerationPrompt(schema, purpose, "", sourceIdentity, "", sourceContext, promptPolicies.generation, promptPolicies.generationTemplate, previouslyCompletedPaths) },
+      { role: "user" as const, content: JSON.stringify({ source_identity: sourceIdentity, completed_paths: previouslyCompletedPaths, analysis, source: sourceContext }) },
+    ]
     try {
       if (previousGeneration && !previousGeneration.incomplete) generation = previousGeneration.raw
       else await streamChat(
         withLlmStage(llmConfig, "generation"),
-        [
-          { role: "system", content: buildGenerationPrompt(schema, purpose, "", sourceIdentity, "", sourceContext, promptPolicies.generation, promptPolicies.generationTemplate, previouslyCompletedPaths) },
-          {
-            role: "user",
-            content: JSON.stringify({ source_identity: sourceIdentity, completed_paths: previouslyCompletedPaths, analysis, source: sourceContext }),
-          },
-        ],
+        generationMessages,
         {
           onToken: (token) => { generation += token },
           onDone: (completion) => { generationTruncated = completion?.truncated === true },
@@ -1295,7 +1353,7 @@ async function autoIngestImpl(
         {
           temperature: 0.1,
           reasoning: resolveIngestReasoning(llmConfig),
-          max_tokens: computeIngestGenerationMaxTokens(llmConfig.maxContextSize),
+          max_tokens: computeIngestGenerationMaxTokens(llmConfig.maxContextSize, generationMessages.reduce((sum, message) => sum + message.content.length, 0)),
         },
       )
     } catch (err) {
@@ -1349,6 +1407,7 @@ async function autoIngestImpl(
     await runCommit(() => initializeProjectIngestPrompts(pp))
     const pageReuse = createIngestPageReuseContext(pp, signal, diagnostics?.process)
     pageReuse.runId = run.runId
+    for (const path of siblingPaths) if (await fileExists(`${pp}/${path}`)) pageReuse.siblingPaths.add(path)
     for (const path of previouslyCompletedPaths) {
       const content = await tryReadFile(`${pp}/${path}`)
       if (content) pageReuse.semantic.remember(path, content)
@@ -1416,10 +1475,8 @@ async function autoIngestImpl(
           {
             temperature: 0.1,
             reasoning: resolveIngestReasoning(llmConfig),
-            // A repair must regenerate the complete FILE body. Reusing the
-            // smaller review budget can immediately truncate the same long page
-            // that exhausted the original response.
-            max_tokens: computeIngestGenerationMaxTokens(llmConfig.maxContextSize),
+            // 修复也按完整提示词后的剩余空间生成，不复用固定的小额度。
+            max_tokens: computeIngestGenerationMaxTokens(llmConfig.maxContextSize, repairPrompt.system.length + repairPrompt.user.length),
           },
         )
         throwIfIngestAborted(signal, activityId)
@@ -1802,14 +1859,21 @@ export function rewriteIngestPathFromTitleForTargetLanguage(
   return isSafeIngestPath(nextPath) ? nextPath : relativePath
 }
 
+/**
+ * 索引必须能自愈：只追加"本次写入页"会让任何一次漏写永久留在索引外
+ * （读取失败、进程中断、并发冲突都会造成永久缺页，之后再也不会有机会补）。
+ * 因此这里对账全库：凡是磁盘上存在、索引里没有入口的知识页都补进去。
+ */
 async function updateWikiIndexDeterministically(
   projectPath: string,
   writtenPaths: string[],
 ): Promise<boolean> {
-  const candidates = Array.from(new Set(writtenPaths.map(normalizePath))).filter((path) =>
+  const written = new Set(Array.from(new Set(writtenPaths.map(normalizePath))))
+  const candidates = (await projectWikiPaths(projectPath)).filter((path) =>
     path.startsWith("wiki/")
       && path.endsWith(".md")
-      && !AGGREGATE_WIKI_PATHS.includes(path as (typeof AGGREGATE_WIKI_PATHS)[number]),
+      && !AGGREGATE_WIKI_PATHS.includes(path as (typeof AGGREGATE_WIKI_PATHS)[number])
+      && isIngestKnowledgePath(path),
   )
   if (candidates.length === 0) return false
 
@@ -1821,20 +1885,45 @@ async function updateWikiIndexDeterministically(
     Array.from(index.matchAll(/\[\[([^\]|\n]+)(?:\|[^\]]+)?\]\]/g))
       .map((match) => normalizeIndexTarget(match[1])),
   )
+
+  // 未收录页优先按标题排序，让新增条目顺序稳定；本次写入的页排在前面。
+  const missing = candidates
+    .filter((path) => !knownTargets.has(normalizeIndexTarget(getFileName(path).replace(/\.md$/i, ""))))
+    .sort((a, b) => Number(written.has(b)) - Number(written.has(a)) || a.localeCompare(b))
+
   const additions: string[] = []
-  for (const path of candidates) {
+  const failedReads: string[] = []
+  for (const path of missing) {
     const target = getFileName(path).replace(/\.md$/i, "")
-    if (knownTargets.has(normalizeIndexTarget(target))) continue
-    const content = await readFile(`${projectPath}/${path}`).catch(() => "")
+    // 读不到正文时也要建入口，用文件名兜底；缺标题不能变成缺索引。
+    const content = await tryReadFile(`${projectPath}/${path}`)
+    if (!content) failedReads.push(path)
     const parsed = parseFrontmatter(content)
-    const title = typeof parsed.frontmatter?.title === "string"
+    const title = typeof parsed.frontmatter?.title === "string" && parsed.frontmatter.title.trim()
       ? parsed.frontmatter.title.trim()
-      : getFileName(path).replace(/\.md$/i, "")
+      : target
     additions.push(`- [[${target}]] — ${title}`)
   }
-  if (additions.length === 0 && index === previousIndex) return false
 
-  await writeFile(indexPath, additions.length ? updateBoundedRecentIndexSection(index, additions) : index)
+  if (failedReads.length) {
+    console.warn(`[ingest] index rebuild read ${failedReads.length} page(s) without content; used file names as titles: ${failedReads.slice(0, 3).join(", ")}`)
+  }
+  // 页面改名、合并或删除后，旧条目会永远指向不存在的目标。
+  // 索引同时负责收录和清理：目标已不存在就删掉条目；页面仍在的条目由上面的对账补回。
+  // 只有全库扫描结果足够覆盖既有条目时才删条目——扫描异常（目录读失败、深度截断）
+  // 会让 liveTargets 缺页，无脑清理等于把索引清空。
+  const liveTargets = new Set(candidates.map((path) => normalizeIndexTarget(getFileName(path).replace(/\.md$/i, ""))))
+  const entryCount = new Set(
+    Array.from(index.matchAll(/\[\[([^\]|\n]+)(?:\|[^\]]+)?\]\]/g)).map((match) => normalizeIndexTarget(match[1])),
+  ).size
+  const scanCoversIndex = entryCount === 0 || liveTargets.size * 2 >= entryCount
+  if (!scanCoversIndex) {
+    console.warn(`[ingest] index rebuild skipped pruning: only ${liveTargets.size} page(s) enumerated for ${entryCount} index entries`)
+  }
+  const nextIndex = updateBoundedRecentIndexSection(index, additions, scanCoversIndex ? liveTargets : undefined)
+  if (nextIndex === previousIndex) return false
+
+  await writeFile(indexPath, nextIndex)
   return true
 }
 
@@ -1851,12 +1940,36 @@ async function projectWikiPaths(projectPath: string): Promise<string[]> {
   return paths
 }
 
+/**
+ * 索引重建曾用 `Promise.all` 一次读全库（800+ 页），触发
+ * `Too many open files (os error 24)`，整个索引更新被丢弃，此后页面永久缺失入口。
+ * 这里改为分批读取：并发上限固定，读失败只退化为文件名兜底，不中断索引维护。
+ */
+const WIKI_SCAN_CONCURRENCY = 16
+
+async function mapWithConcurrency<T, R>(items: readonly T[], limit: number, worker: (item: T) => Promise<R>): Promise<R[]> {
+  const results = new Array<R>(items.length)
+  let cursor = 0
+  const runners = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (true) {
+      const index = cursor++
+      if (index >= items.length) return
+      results[index] = await worker(items[index])
+    }
+  })
+  await Promise.all(runners)
+  return results
+}
+
 /** 使用真实文件树消歧；历史标题引用仅在标题能唯一对应文件时转换。 */
 async function projectWikiTargets(projectPath: string): Promise<{ paths: string[]; titles: Map<string, string> }> {
   const paths = await projectWikiPaths(projectPath)
   const titles = new Map<string, string>()
   const ambiguous = new Set<string>()
-  const pages = await Promise.all(paths.map(async (path) => ({ path, content: await readFile(`${projectPath}/${path}`) })))
+  // 读不到正文的页面不参与标题消歧，但仍是合法路径（不能因此从索引里消失）。
+  const pages = await mapWithConcurrency(paths, WIKI_SCAN_CONCURRENCY, async (path) => ({
+    path, content: await tryReadFile(`${projectPath}/${path}`),
+  }))
   for (const { path, content } of pages) {
     const title = parseFrontmatter(content).frontmatter?.title
     if (typeof title !== "string" || !title.trim()) continue
@@ -1880,11 +1993,48 @@ function normalizeIndexTarget(target: string): string {
     .toLowerCase()
 }
 
-export function updateBoundedRecentIndexSection(index: string, additions: string[]): string {
+/** 索引开头不应残留模板占位或大片空行；两者都只增不减，会永久留在文件里。 */
+const STALE_INDEX_PLACEHOLDERS = ["暂无已入库内容。", "(none yet)", "No content ingested yet."] as const
+
+/** 折叠连续空行、去掉模板占位句，避免每次写入都把历史垃圾原样带下去。 */
+function normalizeIndexPreamble(lines: string[]): string[] {
+  const kept = lines.filter((line) => {
+    const trimmed = line.trim()
+    return !STALE_INDEX_PLACEHOLDERS.some((placeholder) => trimmed === placeholder)
+  })
+  const out: string[] = []
+  for (const line of kept) {
+    if (line.trim() === "" && out.length > 0 && out[out.length - 1].trim() === "") continue
+    out.push(line)
+  }
+  while (out.length > 0 && out[out.length - 1].trim() === "") out.pop()
+  return out
+}
+
+/** 最近更新列表上限；超出的条目移入 Earlier Pages，而不是直接消失。 */
+const RECENT_INDEX_LIMIT = 200
+const EARLIER_INDEX_SECTION = "## Earlier Pages"
+
+/**
+ * 条目目标是否仍然存在。传入 liveTargets 时丢弃指向已删除/已改名页面的旧条目；
+ * 不传（历史调用与单元测试）时保持原有"只追加"行为。
+ */
+function isLiveIndexEntry(line: string, liveTargets?: ReadonlySet<string>): boolean {
+  if (!liveTargets) return true
+  const target = /\[\[([^\]|\n]+)/.exec(line)?.[1]
+  if (!target) return true
+  return liveTargets.has(normalizeIndexTarget(target))
+}
+
+export function updateBoundedRecentIndexSection(
+  index: string,
+  additions: string[],
+  liveTargets?: ReadonlySet<string>,
+): string {
   const section = "## Recently Updated"
   const lines = index.trimEnd().split("\n")
   const start = lines.findIndex((line) => line.trim() === section)
-  const prefix = start >= 0 ? lines.slice(0, start) : lines
+  const prefix = normalizeIndexPreamble(start >= 0 ? lines.slice(0, start) : lines)
   const sectionEnd = start >= 0
     ? lines.findIndex((line, position) => position > start && /^##\s+/.test(line))
     : -1
@@ -1892,8 +2042,37 @@ export function updateBoundedRecentIndexSection(index: string, additions: string
     ? lines.slice(start + 1, sectionEnd >= 0 ? sectionEnd : undefined).filter((line) => /^-\s+/.test(line))
     : []
   const suffix = sectionEnd >= 0 ? lines.slice(sectionEnd) : []
-  const recent = Array.from(new Set([...additions, ...existing])).slice(0, 200)
-  return [...prefix, "", section, ...recent, ...(suffix.length ? ["", ...suffix] : []), ""].join("\n")
+
+  // 拆出 Earlier Pages 段，其余分类段原样保留。
+  const earlierStart = suffix.findIndex((line) => line.trim() === EARLIER_INDEX_SECTION)
+  const earlierEnd = earlierStart >= 0
+    ? suffix.findIndex((line, position) => position > earlierStart && /^##\s+/.test(line))
+    : -1
+  const earlierExisting = earlierStart >= 0
+    ? suffix.slice(earlierStart + 1, earlierEnd >= 0 ? earlierEnd : undefined).filter((line) => /^-\s+/.test(line))
+    : []
+  const tail = earlierStart >= 0
+    ? [...suffix.slice(0, earlierStart), ...(earlierEnd >= 0 ? suffix.slice(earlierEnd) : [])]
+    : suffix
+
+  const merged = Array.from(new Set([...additions, ...existing])).filter((line) => isLiveIndexEntry(line, liveTargets))
+  const recent = merged.slice(0, RECENT_INDEX_LIMIT)
+  // 被挤出的条目不能丢，否则这些页面在索引里彻底消失（检索也找不到入口）。
+  const overflow = merged.slice(RECENT_INDEX_LIMIT)
+  const earlier = Array.from(new Set([...overflow, ...earlierExisting]))
+    .filter((line) => !recent.includes(line))
+    .filter((line) => isLiveIndexEntry(line, liveTargets))
+
+  const earlierBlock = earlier.length ? [EARLIER_INDEX_SECTION, ...earlier] : []
+  return [
+    ...prefix,
+    "",
+    section,
+    ...recent,
+    ...(earlierBlock.length ? ["", ...earlierBlock] : []),
+    ...(tail.length ? ["", ...tail] : []),
+    "",
+  ].join("\n")
 }
 
 function isValidSourceReference(source: string, activeSourceIdentity: string): boolean {
@@ -1979,6 +2158,12 @@ interface IngestPageReuseContext {
   semantic: IngestSemanticRecall
   redirects: Map<string, string>
   writtenPaths: Set<string>
+  /**
+   * 本来源其他子块已写入的页面。同一份长文档被切成多块时，后一块必须把
+   * 前一块的产物当作"旧页"参与召回与合并；只依赖磁盘列举会漏，导致后一块
+   * 把刚建好的主题页当成新页整页覆盖（丢失前一块写入的关系与正文）。
+   */
+  siblingPaths: Set<string>
   warnings: string[]
   runId?: string
   processLog?: import("./ingest-process-log").IngestProcessLog
@@ -1990,8 +2175,18 @@ function createIngestPageReuseContext(projectPath: string, signal?: AbortSignal,
   return {
     semantic: new IngestSemanticRecall(projectPath, useWikiStore.getState().embeddingConfig,
       (message) => { warnings.push(message); processLog?.record("warning", { message }, "page-reuse") }, signal, processLog),
-    redirects: new Map(), writtenPaths: new Set(), warnings, processLog,
+    redirects: new Map(), writtenPaths: new Set(), siblingPaths: new Set(), warnings, processLog,
   }
+}
+
+/** 同一文档其它子块（已写入）产出的知识页；用于把它们当旧页合并而非覆盖。 */
+async function previouslyWrittenSiblingPaths(projectPath: string, documentRunIds: ReadonlySet<string>): Promise<string[]> {
+  const paths: string[] = []
+  for (const record of await listIngestRuns(projectPath)) {
+    if (!documentRunIds.has(record.runId) || record.writeStatus !== "complete") continue
+    for (const path of Object.keys(record.pages)) if (!isSourceSummaryPage(path)) paths.push(path)
+  }
+  return [...new Set(paths)]
 }
 
 /** 初次写入及补写共用最终收尾；历史引用更新同时进入审阅与向量构建范围。 */
@@ -2187,6 +2382,9 @@ async function writeFileBlocks(
       // 类型目录变化不能绕过页面复用；本批次新写入的路径也加入查重范围。
       if (!isLogPath(relativePath) && !isListingPath(relativePath)) {
         wikiPaths = await projectWikiPaths(projectPath)
+        // 同一文档其他子块刚写的页面可能还没被目录列举（或名字与本次不同），
+        // 它们必须进入候选，否则后一块会把它们当新页覆盖掉。
+        for (const sibling of pageReuse.siblingPaths) if (!wikiPaths.includes(sibling)) wikiPaths.push(sibling)
         sameNamePaths = wikiPaths.filter((path) => isIngestNameCandidate(path, requestedPath))
         if (sameNamePaths.some((path) => !isSemanticKnowledgePath(path))) {
           throw new Error("同名目标是应用维护页，不能作为知识页合并目标")
@@ -2232,7 +2430,7 @@ async function writeFileBlocks(
           onBeforeWrite?.(relativePath, latest ?? "")
           onObserveBeforeWrite?.(relativePath, latest ?? "")
           reportProgress("写入文件")
-          await writeFile(fullPath, latest ? `${latest}\n\n${content.trim()}` : content.trim())
+          await writeFile(fullPath, latest ? mergeIngestLogEntries(latest, content.trim()) : content.trim())
           onFileWritten?.(relativePath)
         })
       } else if (
@@ -2318,7 +2516,13 @@ async function writeFileBlocks(
           }
           if (mergeFailure) {
             const previousPath = relativePath
-            relativePath = allocateIndependentIngestPath(relativePath, await projectWikiPaths(projectPath))
+            // 合并失败要保留的是"这份新稿"。路径必须从模型自己请求的标题派生，
+            // 不能从合并目标页派生——否则会得到「旧页路径-2.md 却装着另一个标题」的错位文件。
+            const knownPaths = await projectWikiPaths(projectPath)
+            const fallbackBase = requestedPath !== previousPath && !knownPaths.some((path) => comparableIngestName(getFileName(path)) === comparableIngestName(getFileName(requestedPath)))
+              ? requestedPath
+              : previousPath
+            relativePath = allocateIndependentIngestPath(fallbackBase, knownPaths)
             fullPath = `${projectPath}/${relativePath}`
             existing = null
             snapshots.set(relativePath, null)
@@ -2709,28 +2913,17 @@ export function computeIngestSourceBudget(
   return clampNumber(Math.floor(available), LONG_SOURCE_MIN_BUDGET, upper)
 }
 
-export function computeIngestGenerationMaxTokens(maxContextSize: number | undefined): number {
-  const { maxCtx } = computeContextBudget(maxContextSize)
-  if (maxCtx >= 512_000) return INGEST_GENERATION_TOKENS_512K
-  if (maxCtx >= 256_000) return INGEST_GENERATION_TOKENS_256K
-  if (maxCtx >= 128_000) return INGEST_GENERATION_TOKENS_128K
-  return INGEST_GENERATION_TOKENS_DEFAULT
+/** 输出统一最多 16,384 tokens，剩余上下文不足时缩减。 */
+export function computeIngestGenerationMaxTokens(maxContextSize: number | undefined, inputChars = 0): number {
+  return requireRemainingOutputTokens(maxContextSize, inputChars)
 }
 
-export function computeIngestAnalysisMaxTokens(maxContextSize: number | undefined): number {
-  const { responseReserve } = computeContextBudget(maxContextSize)
-  const reservedOutputTokens = Math.floor(
-    responseReserve / CONSERVATIVE_CHARS_PER_OUTPUT_TOKEN,
-  )
-  return clampNumber(
-    reservedOutputTokens,
-    INGEST_ANALYSIS_TOKENS_MIN,
-    INGEST_ANALYSIS_TOKENS_MAX,
-  )
+export function computeIngestAnalysisMaxTokens(maxContextSize: number | undefined, inputChars = 0): number {
+  return requireRemainingOutputTokens(maxContextSize, inputChars)
 }
 
-export function computeIngestReviewMaxTokens(maxContextSize: number | undefined): number {
-  return Math.min(8_192, Math.max(4_096, Math.floor(computeIngestGenerationMaxTokens(maxContextSize) / 2)))
+export function computeIngestReviewMaxTokens(maxContextSize: number | undefined, inputChars = 0): number {
+  return requireRemainingOutputTokens(maxContextSize, inputChars)
 }
 
 /** 优先沿句末切分超长文本，保留连续标点；单句过长时按字符数兜底。 */
@@ -2758,18 +2951,44 @@ function splitOversizedBlock(block: string, targetChars: number): string[] {
   return out
 }
 
-function semanticBlocks(content: string, targetChars: number): Array<{ text: string; headingPath: string }> {
-  const blocks: Array<{ text: string; headingPath: string }> = []
+/**
+ * PDF 提取器会为每页插入 `## Page N` 之类的伪标题。它们标记的是物理分页，
+ * 不是语义小节；若当作小节边界，同一张表/同一条小节会被切成两半。
+ */
+const PSEUDO_PAGE_HEADING = /^#{1,6}\s*Page\s+\d+\s*$/i
+
+/**
+ * PDF/Word 提取出的正文常把编号小节写成普通行（`8.2.8 查询方案条件项（QueryCondition）`），
+ * 没有 `#` 前缀。这类行同样是小节边界，否则整章会被当成一个大段落，
+ * 只能按字符数硬切，正好切在表格中间。要求至少两级编号（`1.` 之类列表项不算）。
+ */
+const NUMBERED_SECTION_HEADING = /^(\d+(?:\.\d+)+)[.、]?\s+\S/
+
+function numberedHeadingDepth(line: string): number | null {
+  const trimmed = line.trim()
+  if (trimmed.length > 80 || /[。；;]$/.test(trimmed)) return null
+  const match = NUMBERED_SECTION_HEADING.exec(trimmed)
+  return match ? match[1].split(".").length : null
+}
+
+/**
+ * 切块的最小单元带 sectionId：同一小节（标题 + 其后内容）共享一个 id。
+ * 分块时优先在小节边界断开，只有单个小节超过目标长度时才会在内部拆开。
+ */
+function semanticBlocks(content: string, targetChars: number): Array<{ text: string; headingPath: string; sectionId: number }> {
+  const blocks: Array<{ text: string; headingPath: string; sectionId: number }> = []
   const headingStack: string[] = []
   let paragraph: string[] = []
   let paragraphHeading = ""
+  let paragraphSectionId = 0
+  let sectionId = 0
 
   const currentHeadingPath = () => headingStack.filter(Boolean).join(" > ")
   const flushParagraph = () => {
     const text = paragraph.join("\n").trim()
     if (text) {
       for (const piece of splitOversizedBlock(text, targetChars)) {
-        blocks.push({ text: piece, headingPath: paragraphHeading })
+        blocks.push({ text: piece, headingPath: paragraphHeading, sectionId: paragraphSectionId })
       }
     }
     paragraph = []
@@ -2779,24 +2998,47 @@ function semanticBlocks(content: string, targetChars: number): Array<{ text: str
     const heading = /^(#{1,6})\s+(.+?)\s*$/.exec(line)
     if (heading) {
       flushParagraph()
-      const depth = heading[1].length
-      headingStack.length = depth - 1
-      headingStack[depth - 1] = heading[2].trim()
+      const isPseudoPage = PSEUDO_PAGE_HEADING.test(line)
+      if (!isPseudoPage) {
+        const depth = heading[1].length
+        headingStack.length = depth - 1
+        headingStack[depth - 1] = heading[2].trim()
+        sectionId++
+      }
       // 标题也可能是 PDF 提取出的超长行，沿用正文的长度兜底，避免无法细分。
       for (const piece of splitOversizedBlock(line.trim(), targetChars)) {
-        blocks.push({ text: piece, headingPath: currentHeadingPath() })
+        blocks.push({ text: piece, headingPath: currentHeadingPath(), sectionId })
       }
       paragraphHeading = currentHeadingPath()
+      paragraphSectionId = sectionId
       continue
     }
 
     if (line.trim() === "") {
       flushParagraph()
       paragraphHeading = currentHeadingPath()
+      paragraphSectionId = sectionId
       continue
     }
 
-    if (paragraph.length === 0) paragraphHeading = currentHeadingPath()
+    // 编号小节行开启新小节：这一行独立成块，其后内容归入新小节。
+    // 必须在段落中途也生效——PDF 抽出的文本经常没有空行分隔，等段落结束就晚了。
+    const numberedDepth = numberedHeadingDepth(line)
+    if (numberedDepth !== null) {
+      flushParagraph()
+      sectionId++
+      for (const piece of splitOversizedBlock(line.trim(), targetChars)) {
+        blocks.push({ text: piece, headingPath: currentHeadingPath(), sectionId })
+      }
+      paragraphHeading = currentHeadingPath()
+      paragraphSectionId = sectionId
+      continue
+    }
+
+    if (paragraph.length === 0) {
+      paragraphHeading = currentHeadingPath()
+      paragraphSectionId = sectionId
+    }
     paragraph.push(line)
   }
   flushParagraph()
@@ -2842,6 +3084,12 @@ export function splitSourceIntoSemanticChunks(
   let sourceRanges: NonNullable<SourceChunk["sourceRanges"]> = []
   let currentLength = 0
   let currentHeading = blocks[0]?.headingPath ?? ""
+  let currentSectionId = locatedBlocks[0]?.sectionId ?? 0
+
+  // 同一小节允许溢出到 1.4 倍目标长度，换取"不把小节内部的表格/字段清单劈成两半"。
+  const sectionOverflowLimit = Math.floor(target * 1.4)
+  // 换小节时若已填充过半，就在小节边界断开；否则继续累积，避免产生大量碎块。
+  const sectionBreakThreshold = Math.floor(target * 0.5)
 
   const flush = () => {
     const main = current.join("\n\n").trim()
@@ -2853,10 +3101,22 @@ export function splitSourceIntoSemanticChunks(
 
   for (const block of locatedBlocks) {
     const nextLength = currentLength + block.text.length + (current.length > 0 ? 2 : 0)
-    if (current.length > 0 && nextLength > target) {
-      flush()
+    if (current.length > 0) {
+      const sameSection = block.sectionId === currentSectionId
+      if (sameSection) {
+        // 小节内部：只在超过溢出上限时才切，避免把一张表拆到两块。
+        if (nextLength > sectionOverflowLimit) flush()
+      } else if (nextLength > target && currentLength >= sectionBreakThreshold) {
+        // 跨小节：优先在小节边界断开。
+        flush()
+      } else if (nextLength > sectionOverflowLimit) {
+        flush()
+      }
     }
-    if (current.length === 0) currentHeading = block.headingPath
+    if (current.length === 0) {
+      currentHeading = block.headingPath
+      currentSectionId = block.sectionId
+    }
     current.push(block.text)
     sourceRanges.push(block.range)
     currentLength += block.text.length + (current.length > 1 ? 2 : 0)
@@ -3012,13 +3272,14 @@ async function analyzeChunkWithRecovery(
   activity.updateItem(activityId, {
     detail: `Analyzing source chunk ${chunk.index}/${chunk.total}${depth ? ` (subdivision ${depth})` : ""}...`,
   })
-  const request = ingestAnalysisRequest(llmConfig)
+  const userPrompt = buildChunkAnalysisUserPrompt(sourceIdentity, folderContext, chunk, trimLongText(globalDigest, LONG_SOURCE_DIGEST_MAX))
+  const request = ingestAnalysisRequest(llmConfig, systemPrompt.length + userPrompt.length)
   let raw = ""
   let hadError = false
   let truncated = false
   await streamChat(withLlmStage(llmConfig, `chunk-analysis:${chunk.id}:depth-${depth}`), [
     { role: "system", content: systemPrompt },
-    { role: "user", content: buildChunkAnalysisUserPrompt(sourceIdentity, folderContext, chunk, trimLongText(globalDigest, LONG_SOURCE_DIGEST_MAX)) },
+    { role: "user", content: userPrompt },
   ], {
     onToken: (token) => { raw += token },
     onDone: (completion) => { truncated = completion?.truncated === true },
@@ -3113,7 +3374,7 @@ function buildPageMerger(
           },
         },
         signal,
-        { temperature: 0.1, reasoning: resolveIngestReasoning(llmConfig), max_tokens: computeIngestGenerationMaxTokens(llmConfig.maxContextSize) },
+        { temperature: 0.1, reasoning: resolveIngestReasoning(llmConfig), max_tokens: computeIngestGenerationMaxTokens(llmConfig.maxContextSize, systemPrompt.length + userMessage.length) },
       ).catch((err) => {
         // Defensive: streamChat returns a Promise<void>; if it rejects
         // (instead of going through onError), surface that too.
@@ -3208,7 +3469,15 @@ async function reembedIngestPage(
   }
 }
 
-/** 配图按来源附到实际知识页，不创建或改写历史来源摘要。 */
+/**
+ * 配图按来源附到实际知识页，不创建或改写历史来源摘要。
+ *
+ * 两个关键点：
+ * 1. 目标页按"正文引用了图片所在页码"打分选择，而不是按路径字典序取第一个——
+ *    否则同一来源的 35 张图会全挂到字母序最靠前、与图片毫无关系的那一页。
+ * 2. marker 区间必须从**所有**携带该来源的页面清除，只在目标页重建。
+ *    只清目标页会让同一批图在多个页面各存一份。
+ */
 async function attachIngestImages(
   projectPath: string,
   sourceIdentity: string,
@@ -3228,22 +3497,67 @@ async function attachIngestImages(
     if (!parseSources(content).some((source) => sourceReferenceIdentity(source) === sourceReferenceIdentity(sourceIdentity))) continue
     pages.push({ path, content })
   }
-  pages.sort((a, b) => Number(b.content.includes(marker)) - Number(a.content.includes(marker)) || a.path.localeCompare(b.path))
-  const target = pages[0]
-  if (!target) return []
   const escapedMarker = marker.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
   const stripSection = (content: string) => content.replace(new RegExp(`\\n*${escapedMarker}[\\s\\S]*?${escapedMarker}\\n*`, "g"), "")
+  // 图片按 sha256 去重：PDF 里同一张图可能在多页重复出现，逐张保留只会制造噪声。
+  const uniqueImages: SavedImage[] = []
+  const seen = new Set<string>()
+  for (const image of images) {
+    const key = image.sha256 || image.relPath
+    if (seen.has(key)) continue
+    seen.add(key)
+    uniqueImages.push(image)
+  }
   const referenced = pages.map((page) => stripSection(page.content)).join("\n")
-  const unreferenced = images.filter((image) => !referenced.includes(image.relPath) && !referenced.includes(`../${image.relPath.replace(/^\.\//, "")}`))
+  const unreferenced = uniqueImages.filter((image) => !referenced.includes(image.relPath) && !referenced.includes(`../${image.relPath.replace(/^\.\//, "")}`))
+  const discarded = images.length - uniqueImages.length
+
   const captions = await loadCaptionCache(projectPath, outputLanguage)
+  const changed: string[] = []
+
+  /** 目标页打分：正文提到 "Page N" 与图片所在页重合越多，相关性越高。 */
+  const imagePages = new Set(unreferenced.map((image) => image.page).filter((page): page is number => typeof page === "number"))
+  const scorePage = (page: { path: string; content: string }): number => {
+    const body = stripSection(page.content)
+    let score = 0
+    for (const pageNumber of imagePages) {
+      // 只统计 "Page 24" / "第 24 页" 这类显式页码引用。
+      const pattern = new RegExp(`(?:Page|第)\\s*${pageNumber}(?:\\s*页|\\b)`, "g")
+      score += body.match(pattern)?.length ?? 0
+    }
+    // 已有 marker 的页面说明上一轮就是它的，保持稳定。
+    if (page.content.includes(marker)) score += 1_000
+    return score
+  }
+  const target = pages.length
+    ? [...pages].sort((a, b) => scorePage(b) - scorePage(a) || b.content.length - a.content.length || a.path.localeCompare(b.path))[0]
+    : undefined
+
+  // 先清除所有页面上的旧配图区，避免同一批图在多页重复堆积。
+  for (const page of pages) {
+    const stripped = stripSection(page.content).trimEnd()
+    if (stripped === page.content.trimEnd()) continue
+    const next = `${stripped}\n`
+    if (runId) await commitIngestPage(projectPath, runId, page.path, page.content, next, `maintenance-images-clear-${(await contentRevision(next)).slice(7)}`, "maintenance")
+    else await writeFile(`${projectPath}/${page.path}`, next)
+    changed.push(page.path)
+  }
+
+  if (!target) return changed
   const relativePrefix = "../".repeat(target.path.split("/").length - 2)
   const section = buildImageMarkdownSection(unreferenced.map((image) => ({ ...image, relPath: `${relativePrefix}${image.relPath}` })), captions)
     .replace("## Embedded Images", `## 来源配图：${sourceIdentity}`)
-  const content = stripSection(target.content).trimEnd() + (section.trim() ? `\n\n${marker}\n${section.trim()}\n${marker}\n` : "\n")
-  if (content === target.content) return []
-  if (runId) await commitIngestPage(projectPath, runId, target.path, target.content, content, `maintenance-images-${(await contentRevision(content)).slice(7)}`, "maintenance")
+  if (discarded > 0) {
+    console.log(`[ingest:images] dropped ${discarded} duplicate image(s) for ${sourceIdentity}`)
+  }
+  if (!section.trim()) return changed
+  const current = await readFile(`${projectPath}/${target.path}`)
+  const content = `${stripSection(current).trimEnd()}\n\n${marker}\n${section.trim()}\n${marker}\n`
+  if (content === current) return changed
+  if (runId) await commitIngestPage(projectPath, runId, target.path, current, content, `maintenance-images-${(await contentRevision(content)).slice(7)}`, "maintenance")
   else await writeFile(`${projectPath}/${target.path}`, content)
-  return [target.path]
+  if (!changed.includes(target.path)) changed.push(target.path)
+  return changed
 }
 
 export async function startIngest(

@@ -26,6 +26,7 @@ import {
   buildAnalysisPrompt,
   buildGenerationPrompt,
   buildDeterministicIngestLog,
+  mergeIngestLogEntries,
   rewriteIngestPathFromTitleForTargetLanguage,
   canonicalizeSourcesField,
   isAppManagedAggregatePath,
@@ -191,6 +192,47 @@ describe("deterministic ingest log", () => {
     )
   })
 
+  it("does not repeat an entry with the same heading", () => {
+    // 同一来源被切成多块入库时，每块都会产出同名标题；重复标题只能出现一次。
+    const first = buildDeterministicIngestLog("", "查询方案", "2026-11-25")
+    const second = buildDeterministicIngestLog(first, "查询方案", "2026-11-25")
+    expect(second.match(/## \[2026-11-25\] ingest \| 查询方案/g)).toHaveLength(1)
+    expect(second.startsWith("# Wiki Log\n\n## [2026-11-25]")).toBe(true)
+  })
+
+  it("fills a heading-only entry instead of appending a blank duplicate", () => {
+    const existing = "# Wiki Log\n\n## [2026-11-25] ingest | 查询方案\n"
+    const withBody = mergeIngestLogEntries(existing, "## [2026-11-25] ingest | 查询方案\n新增页面：wiki/topics/查询方案.md")
+    expect(withBody).toContain("新增页面：wiki/topics/查询方案.md")
+    expect(withBody.match(/## \[2026-11-25\] ingest \| 查询方案/g)).toHaveLength(1)
+  })
+
+  it("keeps distinct headings in arrival order", () => {
+    const merged = mergeIngestLogEntries(
+      "# Wiki Log\n\n## [2026-11-25] ingest | A\n正文 A\n",
+      "## [2026-11-25] ingest | B\n正文 B",
+    )
+    expect(merged.indexOf("ingest | A")).toBeLessThan(merged.indexOf("ingest | B"))
+    expect(merged).toContain("正文 A")
+    expect(merged).toContain("正文 B")
+  })
+
+  it("同标题的后续分块正文全部保留，重复提交不重复追加", () => {
+    const heading = "## [2026-11-25] ingest | source.pdf"
+    const first = `# Wiki Log\n\n${heading}\nImported A.\n`
+    const incoming = `${heading}\nImported B.\n`
+    const merged = mergeIngestLogEntries(first, incoming)
+    expect(merged).toBe(`# Wiki Log\n\n${heading}\nImported A.\n\nImported B.\n`)
+    expect(mergeIngestLogEntries(merged, incoming)).toBe(merged)
+    expect(mergeIngestLogEntries(merged, `${heading}\nImported A.`)).toBe(merged)
+  })
+
+  it("日志正文的子串不视为重复，历史和新增条目采用相同合并规则", () => {
+    const heading = "## [2026-11-25] ingest | source.pdf"
+    const first = `# Wiki Log\n\n${heading}\nImported A. Extra details.\n\n${heading}\nImported A.\n`
+    const merged = mergeIngestLogEntries(first, `${heading}\nImported B.`)
+    expect(merged).toBe(`# Wiki Log\n\n${heading}\nImported A. Extra details.\n\nImported A.\n\nImported B.\n`)
+  })
 })
 
 // ── H1: CRLF normalization ─────────────────────────────────────────
@@ -443,6 +485,52 @@ describe("parseFileBlocks — H6: empty-path blocks", () => {
     // in the path capture group via `(.+?)`, so " " technically
     // captures the space and trims to empty → empty-path warning.
     // In either case, the block must NOT produce a silent write.
+    expect(blocks).toHaveLength(0)
+    expect(warnings.length).toBeGreaterThan(0)
+  })
+})
+
+// ── H7: opener whose trailing `---` wrapped onto the next line ──────
+//
+// 真实事故：模型把 `---FILE: wiki/x.md` 的收尾 `---` 单独写成一行，
+// 紧跟着 frontmatter 的 `---`。OPENER_LINE 要求同行收尾，整块被跳过，
+// 页面无声消失（19 个生成块只写入 18 个），且没有任何告警。
+describe("parseFileBlocks — H7: wrapped opener", () => {
+  it("recovers a block whose opener ends `---` on the following line", () => {
+    const text = [
+      "---FILE: wiki/concepts/before.md---",
+      "---",
+      "type: concept",
+      "title: Before",
+      "---",
+      "# Before",
+      "---END FILE---",
+      "",
+      "---FILE: wiki/implementations/实体 CRUD 执行流程.md",
+      "---",
+      "type: implementation",
+      "title: 实体 CRUD 执行流程",
+      "---",
+      "# 实体 CRUD 执行流程",
+      "正文。",
+      "---END FILE---",
+    ].join("\n")
+
+    const { blocks, warnings } = parseFileBlocks(text)
+    expect(blocks.map((block) => block.path)).toEqual([
+      "wiki/concepts/before.md",
+      "wiki/implementations/实体 CRUD 执行流程.md",
+    ])
+    const crud = blocks[1].content
+    expect(crud.startsWith("---\ntype: implementation")).toBe(true)
+    expect(crud).toContain("正文。")
+    // 恢复是有记录的，不再是静默丢失
+    expect(warnings.some((warning) => warning.includes("wrapped opener"))).toBe(true)
+  })
+
+  it("still rejects a wrapped opener that points outside wiki/", () => {
+    const text = ["---FILE: ../../etc/passwd.md", "---", "type: concept", "---", "body", "---END FILE---"].join("\n")
+    const { blocks, warnings } = parseFileBlocks(text)
     expect(blocks).toHaveLength(0)
     expect(warnings.length).toBeGreaterThan(0)
   })
@@ -849,9 +937,129 @@ describe("application-managed aggregate boundaries", () => {
       "Keep me",
     ].join("\n")
     const result = updateBoundedRecentIndexSection(existing, ["- [[new]] — New"])
-    const recent = result.split("## Recently Updated")[1].split("## Other")[0]
+    const recent = result.split("## Recently Updated")[1].split("## Earlier Pages")[0].split("## Other")[0]
     expect(recent.match(/^- \[\[/gm)).toHaveLength(200)
     expect(recent).toContain("[[new]]")
+    // 被挤出最近列表的条目必须留在 Earlier Pages，不能在索引里消失。
+    const earlier = result.split("## Earlier Pages")[1].split("## Other")[0]
+    expect(earlier.match(/^- \[\[/gm)).toHaveLength(6)
+    expect(earlier).toContain("[[old-200]]")
     expect(result).toContain("## Other\nKeep me")
+  })
+
+  it("drops stale template placeholders and collapses blank runs when rewriting the index", () => {
+    const existing = [
+      "# 知识库索引",
+      "",
+      "暂无已入库内容。",
+      "",
+      "",
+      "",
+      "## Recently Updated",
+      "- [[a]] — A",
+    ].join("\n")
+    const result = updateBoundedRecentIndexSection(existing, ["- [[b]] — B"])
+    expect(result).not.toContain("暂无已入库内容。")
+    expect(result).not.toMatch(/\n\n\n/)
+    expect(result.startsWith("# 知识库索引\n\n## Recently Updated")).toBe(true)
+  })
+})
+
+// ── 索引自愈：全库对账，不能让任何页面永久缺失入口 ──────────────────
+describe("index rebuild heals missing entries", () => {
+  it("keeps entries for pages that were written but never indexed", () => {
+    // 历史上索引只追加"本次写入页"，一次读取失败就永久漏页；
+    // 现在改为全库对账，只要磁盘上有页面就必须有入口。
+    const existing = [
+      "# 知识库索引",
+      "",
+      "## Recently Updated",
+      "- [[已存在页]] — 已存在页",
+    ].join("\n")
+    const result = updateBoundedRecentIndexSection(existing, ["- [[漏掉的页]] — 漏掉的页"])
+    expect(result).toContain("[[漏掉的页]]")
+    expect(result).toContain("[[已存在页]]")
+    expect(result).not.toContain("暂无已入库内容。")
+  })
+})
+
+// ── 索引死链：页面改名/删除后旧条目不能留在索引里 ──────────────────
+describe("index rebuild prunes dead entries", () => {
+  it("drops entries whose target page no longer exists", () => {
+    const existing = [
+      "# 知识库索引",
+      "",
+      "## Recently Updated",
+      "- [[还在的页]] — 还在的页",
+      "- [[已删除的页]] — 已删除的页",
+    ].join("\n")
+    const result = updateBoundedRecentIndexSection(existing, [], new Set(["还在的页".toLowerCase()]))
+    expect(result).toContain("[[还在的页]]")
+    expect(result).not.toContain("[[已删除的页]]")
+  })
+
+  it("prunes dead entries from the Earlier Pages bucket too", () => {
+    const existing = [
+      "# 知识库索引",
+      "",
+      "## Recently Updated",
+      "- [[新的页]] — 新的页",
+      "",
+      "## Earlier Pages",
+      "- [[旧但仍在]] — 旧但仍在",
+      "- [[旧且已删]] — 旧且已删",
+    ].join("\n")
+    const live = new Set(["新的页", "旧但仍在"].map((name) => name.toLowerCase()))
+    const result = updateBoundedRecentIndexSection(existing, [], live)
+    expect(result).toContain("[[旧但仍在]]")
+    expect(result).not.toContain("[[旧且已删]]")
+  })
+
+  it("keeps every entry when no live target set is supplied", () => {
+    const existing = [
+      "# 知识库索引",
+      "",
+      "## Recently Updated",
+      "- [[任意页]] — 任意页",
+    ].join("\n")
+    const result = updateBoundedRecentIndexSection(existing, [])
+    expect(result).toContain("[[任意页]]")
+  })
+})
+
+// ── 日志去重：历史重复条目也要在下次写入时收敛 ────────────────────
+describe("mergeIngestLogEntries — 收敛历史重复条目", () => {
+  it("同一标题的多条历史条目合并为一条，正文按顺序合并", () => {
+    const existing = [
+      "# Wiki Log",
+      "",
+      "## [2026-10-27] ingest | 特征服务",
+      "第一段正文。",
+      "",
+      "## [2026-10-27] ingest | 特征服务",
+      "第二段正文。",
+      "",
+      "## [2026-10-27] ingest | 特征服务",
+    ].join("\n")
+    const result = mergeIngestLogEntries(existing, "## [2026-11-26] ingest | 新来源")
+    const headings = result.split("\n").filter((line) => line.startsWith("## "))
+    expect(headings.filter((line) => line.includes("特征服务"))).toHaveLength(1)
+    expect(result).toContain("第一段正文。")
+    expect(result).toContain("第二段正文。")
+    expect(result).toContain("## [2026-11-26] ingest | 新来源")
+  })
+
+  it("相同正文不因去重而重复写入", () => {
+    const existing = [
+      "# Wiki Log",
+      "",
+      "## [2026-10-27] ingest | 同源",
+      "唯一正文。",
+      "",
+      "## [2026-10-27] ingest | 同源",
+      "唯一正文。",
+    ].join("\n")
+    const result = mergeIngestLogEntries(existing, "")
+    expect(result.match(/唯一正文。/g)).toHaveLength(1)
   })
 })

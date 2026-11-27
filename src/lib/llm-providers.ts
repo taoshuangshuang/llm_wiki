@@ -1,5 +1,5 @@
 import type { LlmConfig, ReasoningConfig } from "@/stores/wiki-store"
-import { computeContextBudget } from "@/lib/context-budget"
+import { computeContextBudget, requireRemainingOutputTokens } from "@/lib/context-budget"
 import {
   AZURE_OPENAI_API_VERSION,
   buildAzureOpenAiUrl,
@@ -631,7 +631,12 @@ function buildAnthropicBodyWithReasoning(
 ): Record<string, unknown> {
   const body = buildAnthropicBody(messages, overrides, streaming)
   const reasoning = effectiveReasoning(config, overrides)
-  if (reasoning.mode === "auto" || reasoning.mode === "off") return body
+  if (reasoning.mode === "auto") return body
+  if (reasoning.mode === "off") {
+    // 省略 thinking 会沿用服务端默认值，兼容网关可能继续思考并耗尽结构化输出预算。
+    body.thinking = { type: "disabled" }
+    return body
+  }
 
   if (isAdaptiveAnthropicModel(config)) {
     body.thinking = { type: "adaptive" }
@@ -657,7 +662,7 @@ function buildAnthropicBodyWithReasoning(
         : 8192
   const budgetTokens = Math.max(1024, budget)
   if ((body.max_tokens as number) <= budgetTokens) {
-    body.max_tokens = budgetTokens + 1
+    throw new Error("Thinking budget leaves no guaranteed space for the answer; reduce thinking or input, or increase the context budget.")
   }
   body.thinking = { type: "enabled", budget_tokens: budgetTokens }
   delete body.temperature
@@ -905,28 +910,24 @@ function buildGoogleBody(
   }
 }
 
-/**
- * Convert the character-based response reserve into an Anthropic output-token
- * limit. The lower bound is defensive: settings UI enforces a useful context
- * size, but migrated or hand-edited persisted configuration must never produce
- * the protocol-invalid `max_tokens: 0` value.
- */
-export function deriveAnthropicMaxTokens(maxContextSize: number | undefined): number {
-  const { responseReserve } = computeContextBudget(maxContextSize)
-  return Math.max(1, Math.min(16_384, Math.floor(responseReserve / 3)))
+/** 未指定输入时沿用回答预留区；有完整文本输入时使用实际剩余容量，统一最多 16,384 tokens。 */
+export function deriveAnthropicMaxTokens(maxContextSize: number | undefined, inputChars?: number): number {
+  const { maxCtx, responseReserve } = computeContextBudget(maxContextSize)
+  return requireRemainingOutputTokens(maxContextSize, inputChars ?? maxCtx - responseReserve)
 }
 
 export function getProviderConfig(config: LlmConfig): ProviderConfig {
   const { provider, apiKey, model, ollamaUrl, customEndpoint } = config
   const streaming = config.streamingEnabled !== false
 
-  // Default max_tokens for Anthropic-wire providers, derived from the
-  // configured context window rather than a hardcoded 4096. Converts the
-  // character-based responseReserve to tokens at ~3 chars/token and caps
-  // at 16 384 to stay within typical per-request limits. Explicit
-  // overrides from callers (e.g. max_tokens: 300 for routing decisions)
-  // always take precedence because they are spread after this value.
-  const anthropicBudgetTokens = deriveAnthropicMaxTokens(config.maxContextSize)
+  const anthropicOverrides = (messages: ChatMessage[], overrides?: RequestOverrides): RequestOverrides => {
+    if (overrides?.max_tokens !== undefined) return overrides
+    // 图片的 token 成本不能由 Base64 字符数代替，暂沿用回答预留区；纯文本使用实际输入。
+    const inputChars = hasImageContent(messages) ? undefined : messages.reduce((sum, message) =>
+      sum + (typeof message.content === "string" ? message.content.length : message.content.reduce((total, block) =>
+        total + (block.type === "text" ? block.text.length : 0), 0)), 0)
+    return { ...overrides, max_tokens: deriveAnthropicMaxTokens(config.maxContextSize, inputChars) }
+  }
 
   switch (provider) {
     case "openai":
@@ -953,7 +954,7 @@ export function getProviderConfig(config: LlmConfig): ProviderConfig {
         buildBody: (messages, overrides) => {
           assertMiniMaxImageSupport(url, model, messages)
           return {
-            ...buildAnthropicBodyWithReasoning(config, messages, { max_tokens: anthropicBudgetTokens, ...overrides }, streaming),
+            ...buildAnthropicBodyWithReasoning(config, messages, anthropicOverrides(messages, overrides), streaming),
             model,
           }
         },
@@ -1046,7 +1047,7 @@ export function getProviderConfig(config: LlmConfig): ProviderConfig {
         buildBody: (messages, overrides) => {
           assertMiniMaxImageSupport(url, model, messages)
           return {
-            ...buildAnthropicBodyWithReasoning(config, messages, { max_tokens: anthropicBudgetTokens, ...overrides }, streaming),
+            ...buildAnthropicBodyWithReasoning(config, messages, anthropicOverrides(messages, overrides), streaming),
             model,
           }
         },
@@ -1080,7 +1081,7 @@ export function getProviderConfig(config: LlmConfig): ProviderConfig {
           buildBody: (messages, overrides) => {
             assertMiniMaxImageSupport(url, model, messages)
             return {
-              ...buildAnthropicBodyWithReasoning(config, messages, { max_tokens: anthropicBudgetTokens, ...overrides }, streaming),
+              ...buildAnthropicBodyWithReasoning(config, messages, anthropicOverrides(messages, overrides), streaming),
               model,
             }
           },

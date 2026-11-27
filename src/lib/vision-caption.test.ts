@@ -110,7 +110,7 @@ describe("captionImage", () => {
     })
   })
 
-  it("uses defaults (temp=0, max_tokens=4096) when no options passed", async () => {
+  it("默认输出按上下文预留区分配，不再固定为 4096", async () => {
     mockStreamChat.mockImplementation(async (_c, _m, cb) => {
       cb.onDone()
     })
@@ -120,9 +120,24 @@ describe("captionImage", () => {
     const overrides = mockStreamChat.mock.calls[0][4]
     expect(overrides).toEqual({
       temperature: 0,
-      max_tokens: 4096,
+      max_tokens: Math.min(16_384, Math.floor((Math.floor(cfg.maxContextSize * 0.4) - 1024) / 4)),
       reasoning: { mode: "off" },
     })
+  })
+
+  it.each([128_000, 524_288])("上下文 %i 的图片描述输出遵守统一上限", async (maxContextSize) => {
+    mockStreamChat.mockImplementation(async (_c, _m, cb) => cb.onDone())
+    await captionImage(TINY_B64, "image/png", { ...cfg, maxContextSize })
+    expect(mockStreamChat.mock.lastCall?.[4].max_tokens)
+      .toBe(Math.min(16_384, Math.floor((Math.floor(maxContextSize * 0.4) - 1024) / 4)))
+  })
+
+  it("截断图片描述不返回给缓存调用方", async () => {
+    mockStreamChat.mockImplementation(async (_c, _m, cb) => {
+      cb.onToken("尚未完整的图片描述")
+      cb.onDone({ truncated: true, finishReason: "max_tokens" })
+    })
+    await expect(captionImage(TINY_B64, "image/png", cfg)).rejects.toThrow("truncated")
   })
 
   it("forces reasoning off so main reasoning models produce captions instead of thinking-only streams", async () => {

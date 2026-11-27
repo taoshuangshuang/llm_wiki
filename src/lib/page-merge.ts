@@ -23,7 +23,7 @@
  * 交给入库队列重试，不以新稿正文回退覆盖。单来源修订替换仍可备份。
  */
 import { parseFrontmatter } from "./frontmatter"
-import { mergeArrayFieldsIntoContent } from "./sources-merge"
+import { mergeArrayFieldsIntoContent, parseFrontmatterArray, writeFrontmatterArray } from "./sources-merge"
 import { normalizeMalformedWikilinks } from "./ingest-sanitize"
 
 /** Frontmatter array fields unioned across re-ingests. */
@@ -109,7 +109,7 @@ export async function mergePageContent(
   opts: MergePageOptions,
 ): Promise<string> {
   // Fast path 1: brand-new page.
-  if (!existingContent) return normalizeMalformedWikilinks(newContent)
+  if (!existingContent) return normalizeMalformedWikilinks(dropSelfReferences(newContent, opts.pagePath))
 
   // Fast path 2: byte-identical — re-ingest of the same source file
   // with no actual change. Stable reference helps callers.
@@ -136,11 +136,11 @@ export async function mergePageContent(
         replacement = setFrontmatterScalar(replacement, field, existingValue)
       }
     }
-    return normalizeMalformedWikilinks(setFrontmatterScalar(
+    return normalizeMalformedWikilinks(dropSelfReferences(setFrontmatterScalar(
       replacement,
       "updated",
       (opts.today ?? defaultToday)(),
-    ))
+    ), opts.pagePath))
   }
   if (oldParsed.body.trim() === arrayMergedParsed.body.trim()) {
     let identicalBody = arrayMerged
@@ -150,7 +150,7 @@ export async function mergePageContent(
         identicalBody = setFrontmatterScalar(identicalBody, field, existingValue)
       }
     }
-    return normalizeMalformedWikilinks(identicalBody)
+    return normalizeMalformedWikilinks(dropSelfReferences(identicalBody, opts.pagePath))
   }
 
   // Step 2 — ask the merger to produce a unified body.
@@ -212,10 +212,23 @@ export async function mergePageContent(
   final = setFrontmatterScalar(final, "updated", todayFn())
 
   return normalizeMalformedWikilinks(
-    stripBodyWikilinkPathPrefixes(
+    dropSelfReferences(stripBodyWikilinkPathPrefixes(
       stripMergeScaffolding(final, [existingContent, arrayMerged]),
-    ),
+    ), opts.pagePath),
   )
+}
+
+/**
+ * `related:` 里出现本页自己的文件名是无效自引用（模型合并时常把承载页原样抄回）。
+ * 只看文件名不比较目录，大小写不敏感——模型常改写首字母大小写。
+ */
+function dropSelfReferences(content: string, pagePath: string): string {
+  if (!pagePath) return content
+  const own = pagePath.slice(pagePath.lastIndexOf("/") + 1).replace(/\.md$/i, "").toLowerCase()
+  if (!own) return content
+  const related = parseFrontmatterArray(content, "related")
+  if (!related.some((entry) => entry.trim().toLowerCase() === own)) return content
+  return writeFrontmatterArray(content, "related", related.filter((entry) => entry.trim().toLowerCase() !== own))
 }
 
 interface ReservedUrlMatch {

@@ -37,11 +37,17 @@ import {
   clearFileHistory,
   getFileHistorySettings,
   getFileHistoryStats,
+  getIngestArtifactStats,
+  getIngestRetentionSettings,
   openProject,
   setFileHistorySettings,
+  setIngestRetentionSettings,
   type FileHistorySettings,
   type FileHistoryStats,
+  type IngestArtifactStats,
+  type IngestRetentionSettings,
 } from "@/commands/fs"
+import { pruneIngestArtifactsNow } from "@/lib/ingest-artifact-retention"
 import { addToRecentProjects } from "@/lib/project-store"
 
 interface GroupUiEntry {
@@ -77,6 +83,11 @@ export function MaintenanceSection() {
   const [historySettings, setHistorySettingsState] = useState<FileHistorySettings | null>(null)
   const [historyBusy, setHistoryBusy] = useState(false)
   const [historyError, setHistoryError] = useState<string | null>(null)
+  const [artifactStats, setArtifactStats] = useState<IngestArtifactStats | null>(null)
+  const [retentionSettings, setRetentionSettingsState] = useState<IngestRetentionSettings | null>(null)
+  const [retentionBusy, setRetentionBusy] = useState(false)
+  const [retentionError, setRetentionError] = useState<string | null>(null)
+  const [retentionMessage, setRetentionMessage] = useState<string | null>(null)
 
   const refreshHistoryStats = useCallback(async () => {
     if (!project) {
@@ -117,6 +128,91 @@ export function MaintenanceSection() {
       })
     return () => { active = false }
   }, [project])
+
+  const refreshArtifactUsage = useCallback(async () => {
+    if (!project) {
+      setArtifactStats(null)
+      return
+    }
+    const projectPath = project.path
+    try {
+      const stats = await getIngestArtifactStats(projectPath)
+      if (useWikiStore.getState().project?.path === projectPath) setArtifactStats(stats)
+    } catch (error) {
+      if (useWikiStore.getState().project?.path !== projectPath) return
+      console.warn("[Maintenance] failed to load ingest artifact stats:", error)
+      setRetentionError(String(error))
+      setArtifactStats(null)
+    }
+  }, [project])
+
+  useEffect(() => {
+    let active = true
+    setRetentionSettingsState(null)
+    setRetentionBusy(false)
+    setRetentionError(null)
+    setRetentionMessage(null)
+    setArtifactStats(null)
+    if (!project) return () => { active = false }
+    void getIngestRetentionSettings(project.path)
+      .then((settings) => {
+        if (active) setRetentionSettingsState(settings)
+      })
+      .catch((error) => {
+        if (active) setRetentionError(String(error))
+      })
+    return () => { active = false }
+  }, [project])
+
+  useEffect(() => {
+    void refreshArtifactUsage()
+  }, [refreshArtifactUsage])
+
+  const updateRetentionSettings = useCallback(async (next: IngestRetentionSettings) => {
+    if (!project) return
+    const projectPath = project.path
+    setRetentionBusy(true)
+    try {
+      setRetentionError(null)
+      const saved = await setIngestRetentionSettings(projectPath, next)
+      if (useWikiStore.getState().project?.path !== projectPath) return
+      setRetentionSettingsState(saved)
+      setArtifactStats(await getIngestArtifactStats(projectPath))
+    } catch (error) {
+      if (useWikiStore.getState().project?.path !== projectPath) return
+      setRetentionError(String(error))
+    } finally {
+      if (useWikiStore.getState().project?.path === projectPath) setRetentionBusy(false)
+    }
+  }, [project])
+
+  const handlePruneArtifactsNow = useCallback(async () => {
+    if (!project) return
+    const projectPath = project.path
+    setRetentionBusy(true)
+    try {
+      setRetentionError(null)
+      setRetentionMessage(null)
+      const result = await pruneIngestArtifactsNow(projectPath)
+      if (useWikiStore.getState().project?.path !== projectPath) return
+      setRetentionMessage(t("settings.sections.maintenance.retention.pruned", {
+        files: result.removedFiles,
+        runs: result.removedDirectories,
+        size: formatBytes(result.freedBytes),
+      }))
+      setArtifactStats(await getIngestArtifactStats(projectPath))
+    } catch (error) {
+      if (useWikiStore.getState().project?.path !== projectPath) return
+      setRetentionError(String(error))
+    } finally {
+      if (useWikiStore.getState().project?.path === projectPath) setRetentionBusy(false)
+    }
+  }, [project, t])
+
+  const commitRetentionDays = useCallback(async (value: number) => {
+    if (!retentionSettings) return
+    await updateRetentionSettings({ ...retentionSettings, retentionDays: value })
+  }, [retentionSettings, updateRetentionSettings])
 
   const updateHistorySettings = useCallback(async (next: FileHistorySettings) => {
     if (!project) return
@@ -498,6 +594,102 @@ export function MaintenanceSection() {
         >
           {historyBusy ? <Loader2 className="h-4 w-4 animate-spin" /> : <Trash2 className="h-4 w-4" />}
           {t("settings.sections.maintenance.history.clear")}
+        </Button>
+      </div>
+
+      <div className="space-y-3 rounded-lg border border-border/60 bg-muted/20 p-4">
+        <div className="flex items-center gap-2">
+          <Clock className="h-4 w-4 text-muted-foreground" />
+          <h3 className="text-sm font-semibold">
+            {t("settings.sections.maintenance.retention.title")}
+          </h3>
+        </div>
+        <p className="text-xs text-muted-foreground">
+          {t("settings.sections.maintenance.retention.description")}
+        </p>
+        {retentionSettings && (
+          <div className="space-y-3 rounded-md border border-border/60 bg-background/60 p-3">
+            <div className="flex items-center justify-between gap-4">
+              <div>
+                <Label htmlFor="artifact-retention-enabled">
+                  {t("settings.sections.maintenance.retention.enabled")}
+                </Label>
+                <p className="mt-1 text-xs text-muted-foreground">
+                  {t("settings.sections.maintenance.retention.enabledHint")}
+                </p>
+              </div>
+              <button
+                id="artifact-retention-enabled"
+                type="button"
+                role="switch"
+                aria-checked={retentionSettings.enabled}
+                disabled={!project || retentionBusy}
+                onClick={() => void updateRetentionSettings({
+                  ...retentionSettings,
+                  enabled: !retentionSettings.enabled,
+                })}
+                className={`relative h-6 w-11 shrink-0 rounded-full border transition-colors disabled:opacity-50 ${retentionSettings.enabled ? "border-primary bg-primary" : "border-border bg-muted"}`}
+              >
+                <span className={`absolute top-0.5 h-[18px] w-[18px] rounded-full bg-background shadow-sm transition-transform ${retentionSettings.enabled ? "left-[22px]" : "left-0.5"}`} />
+              </button>
+            </div>
+            <div className="space-y-2">
+              <div className="flex items-center justify-between gap-3">
+                <Label htmlFor="artifact-retention-days">
+                  {t("settings.sections.maintenance.retention.retention")}
+                </Label>
+                <span className="text-xs font-medium tabular-nums">
+                  {t("settings.sections.maintenance.retention.retentionValue", {
+                    count: retentionSettings.retentionDays,
+                  })}
+                </span>
+              </div>
+              <input
+                id="artifact-retention-days"
+                type="range"
+                min={1}
+                max={90}
+                step={1}
+                value={retentionSettings.retentionDays}
+                disabled={!project || retentionBusy || !retentionSettings.enabled}
+                onChange={(event) => setRetentionSettingsState({
+                  ...retentionSettings,
+                  retentionDays: Number(event.target.value),
+                })}
+                onPointerUp={(event) => void commitRetentionDays(Number(event.currentTarget.value))}
+                onKeyUp={(event) => {
+                  if (["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End"].includes(event.key)) {
+                    void commitRetentionDays(Number(event.currentTarget.value))
+                  }
+                }}
+                className="h-2 w-full cursor-pointer appearance-none rounded-lg bg-muted accent-primary disabled:cursor-not-allowed disabled:opacity-50"
+              />
+              <p className="text-xs text-muted-foreground">
+                {t("settings.sections.maintenance.retention.retentionHint")}
+              </p>
+            </div>
+          </div>
+        )}
+        {artifactStats && (
+          <p className="text-xs text-muted-foreground">
+            {t("settings.sections.maintenance.retention.usage", {
+              logs: artifactStats.logFiles,
+              logSize: formatBytes(artifactStats.logBytes),
+              runs: artifactStats.diagnosticRuns,
+              runSize: formatBytes(artifactStats.diagnosticBytes),
+              expired: formatBytes(artifactStats.expiredBytes),
+            })}
+          </p>
+        )}
+        {retentionError && <p className="text-xs text-destructive">{retentionError}</p>}
+        {retentionMessage && <p className="text-xs text-muted-foreground">{retentionMessage}</p>}
+        <Button
+          variant="outline"
+          onClick={() => void handlePruneArtifactsNow()}
+          disabled={!project || retentionBusy || !artifactStats || artifactStats.expiredFiles === 0}
+        >
+          {retentionBusy ? <Loader2 className="h-4 w-4 animate-spin" /> : <Trash2 className="h-4 w-4" />}
+          {t("settings.sections.maintenance.retention.prune")}
         </Button>
       </div>
 

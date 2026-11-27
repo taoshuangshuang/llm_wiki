@@ -64,11 +64,11 @@ beforeEach(async () => {
     let response = "QuerySchema 查询模型分析。"
     if (system.startsWith("核对新知识页和候选页")) {
       response = JSON.stringify({ decisions: JSON.parse(String(messages[1].content)).candidates.map((page: { path: string }) => ({ path: page.path, verdict: "same" })) })
-    } else if (system.includes("generate wiki files")) response = generation
-    else if (system.startsWith("You are merging")) response = `${oldPage}\n\npager 定义分页参数，conditions 定义查询条件。`
+    } else if ((system.includes("generate wiki files") || system.includes("根据来源分析生成符合项目规范的完整知识新稿"))) response = generation
+    else if (system.includes("你正在将同一知识库页面")) response = `${oldPage}\n\npager 定义分页参数，conditions 定义查询条件。`
     else if (system.includes("业务模块分类器")) response = '{"moduleIds":["query"]}'
-    else if (system.includes("identifying high-value follow-up")) response = ""
-    else if (system.includes("analyzing a long source")) response = "## Chunk Analysis\n查询模型证据。\n## Updated Global Digest\n查询模型整体分析。"
+    else if (system.includes("识别高价值")) response = ""
+    else if ((system.includes("analyzing a long source") || system.includes("你正在为个人知识库分析一份较长的来源文档"))) response = "## Chunk Analysis\n查询模型证据。\n## Updated Global Digest\n查询模型整体分析。"
     callbacks.onToken(response)
     callbacks.onDone()
   })
@@ -165,7 +165,7 @@ describe("提示词可配置且默认入库行为保持不变", () => {
   it("自定义上下文标题生效，模型请求不再携带代码追加的提示文字", async () => {
     await writeFileRaw(`${project.path}/wiki/index.md`, "- [[QuerySchema模型]]")
     await writeFileRaw(`${project.path}/prompts/01-01-来源文档分析.md`, DEFAULT_INGEST_PROMPTS.analysisTemplate.replace(
-      "## Project Schema (page types available — map source content to schema-defined types when it fits)", "## CUSTOM_SCHEMA_LABEL",
+      "## 项目页面规范", "## CUSTOM_SCHEMA_LABEL",
     ))
     await writeFileRaw(`${project.path}/prompts/02-01-Wiki页面生成.md`, DEFAULT_INGEST_PROMPTS.generationTemplate.replace(
       /^- 正文笔记链接[^\n]+/m, "CUSTOM_LINK_RULE",
@@ -185,8 +185,8 @@ describe("提示词可配置且默认入库行为保持不变", () => {
     if (format === "split") await writeProjectSchema(project.path, schema)
     else await writeFileRaw(`${project.path}/schema.md`, schema)
     await ingest()
-    const analysis = prompts.find((prompt) => prompt.includes("## Key Entities"))!
-    const generation = prompts.find((prompt) => prompt.includes("generate wiki files"))!
+    const analysis = prompts.find((prompt) => prompt.includes("## 候选知识页面"))!
+    const generation = prompts.find((prompt) => prompt.includes("根据来源分析生成符合项目规范的完整知识新稿"))!
     const classification = prompts.find((prompt) => prompt.includes("业务模块分类器"))!
     expect(analysis).toContain("KEEP_CUSTOM_CONSTRAINT")
     expect(analysis).not.toContain("KEEP_REQUIRED_FIELD")
@@ -275,7 +275,7 @@ describe("提示词可配置且默认入库行为保持不变", () => {
     generation = `---FILE: ${oldPath}---\n${incoming.replace(/QuerySchema模型说明/g, "QuerySchema模型")}\n---END FILE---`
     await writeFileRaw(`${project.path}/prompts/04-02-页面内容合并规则.md`, "CUSTOM_MERGE_POLICY")
     await writeFileRaw(`${project.path}/prompts/04-01-页面合并任务.md`, DEFAULT_INGEST_PROMPTS.mergeTemplate.replace(
-      "You are merging source-backed material", "You are merging CUSTOM_MERGE_TEMPLATE",
+      "你正在将同一知识库页面", "你正在将同一知识库页面 CUSTOM_MERGE_TEMPLATE",
     ))
     await ingest()
     expect(prompts).toHaveLength(4)

@@ -210,7 +210,7 @@
     },
     "general": {
       "name": "通用",
-      "description": "最小化初始结构，适合从空白开始"
+      "description": "默认使用元数据知识库的页面类型、业务分类和收录规则"
     }
   },
   "sources": {
@@ -747,8 +747,8 @@
         "extraHeaders": "自定义请求头",
         "extraHeadersHint": "可选。每行一条，格式 `Header-Name: value`。用于需要按请求头路由的网关，例如 mify 需要 `X-Model-Provider-Id: siliconflow`。Authorization、Content-Type、Host、Content-Length、x-goog-api-key 由系统管理，会被忽略。",
         "chunking": "切分参数",
-        "maxChunkChars": "每块最大字符数",
-        "maxChunkCharsHint": "单个 chunk 的目标长度。endpoint 上下文较小时（llama.cpp n_ctx=512、mxbai-embed-large 等）调低（如 500）。",
+        "maxChunkChars": "装桶目标字符数",
+        "maxChunkCharsHint": "按完整小节顺序装桶，达到目标后封桶；已加入的小节写完。默认 1,000 字符，只有超过 5,000 字符才按结构拆分，不追加重叠正文。",
         "overlapChunkChars": "重叠字符数",
         "overlapChunkCharsHint": "相邻 chunk 之间的重叠字符数，避免语义在边界被切断。",
         "concurrency": "并发请求数",
@@ -1038,6 +1038,18 @@
           "usage": "{{files}} 个历史文件、{{entries}} 个版本，共占用 {{size}}",
           "clear": "清空版本历史",
           "confirm": "确定清空此项目的全部回滚快照吗？当前项目文件不会被删除。"
+        },
+        "retention": {
+          "title": "导入诊断留证",
+          "description": "导入过程日志与诊断现场只用于事后导出和排查，不参与写入、审阅或检索判定。开启后每天自动淘汰一次，不会影响页面内容。",
+          "enabled": "自动清理",
+          "enabledHint": "默认开启。项目打开期间每天执行一次；关闭后所有留证都会保留。",
+          "retention": "留证保留天数",
+          "retentionValue": "{{count}} 天",
+          "retentionHint": "可设置为 1–90 天。超过天数的文件会被删除；仍在写入的当次现场始终保留。",
+          "usage": "过程日志：{{logs}} 个文件（{{logSize}}）。诊断现场：{{runs}} 次（{{runSize}}）。其中 {{expired}} 已超过保留期。",
+          "prune": "立即清理",
+          "pruned": "已删除 {{files}} 个日志文件、{{runs}} 次诊断现场，释放 {{size}}。"
         },
         "dedup": {
           "title": "检测重复实体 / 概念",

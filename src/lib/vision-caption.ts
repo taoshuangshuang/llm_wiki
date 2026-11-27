@@ -40,6 +40,7 @@
 import type { LlmConfig } from "@/stores/wiki-store"
 import { streamChat, type ChatMessage } from "./llm-client"
 import { resolveIngestReasoning } from "@/lib/reasoning-capabilities"
+import { computeContextBudget, requireRemainingOutputTokens } from "@/lib/context-budget"
 
 /**
  * The "no surrounding text" prompt — same factual / verbatim /
@@ -200,13 +201,20 @@ export async function captionImage(
 
   const tokens: string[] = []
   let streamError: Error | null = null
+  const { maxCtx, responseReserve } = computeContextBudget(llmConfig.maxContextSize)
+  // 图片消耗不能按 Base64 长度计算；输出按预留区估算，最多 16,384 tokens。
+  const maxTokens = options?.maxTokens ?? requireRemainingOutputTokens(
+    llmConfig.maxContextSize, Math.max(promptText.length, maxCtx - responseReserve),
+  )
 
   await streamChat(
     llmConfig,
     messages,
     {
       onToken: (t) => tokens.push(t),
-      onDone: () => {},
+      onDone: (completion) => {
+        if (completion?.truncated) streamError = new Error("Image caption output was truncated; the incomplete caption was not accepted.")
+      },
       onError: (e) => {
         streamError = e
       },
@@ -214,7 +222,7 @@ export async function captionImage(
     signal,
     {
       temperature: options?.temperature ?? 0,
-      max_tokens: options?.maxTokens ?? 4096,
+      max_tokens: maxTokens,
       // Captioning is a short factual vision task, so reasoning defaults off.
       // The ingest preference can enable it for models that require thinking.
       reasoning: resolveIngestReasoning(llmConfig),

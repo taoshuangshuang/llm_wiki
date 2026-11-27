@@ -14,6 +14,43 @@ beforeEach(async () => { project = await createTempProject("ingest-run") })
 afterEach(async () => { vi.restoreAllMocks(); await project.cleanup() })
 
 describe("可靠入库记录", () => {
+  it.each([
+    ["create", "maintenance", "create"],
+    ["create", "merge", "create"],
+    ["independent", "maintenance", "independent"],
+    ["independent", "merge", "independent"],
+  ] as const)("新页面的 %s 不被后续 %s 覆盖", async (initial, next, expected) => {
+    const run = await beginIngestRun(project.path, "project", "raw/sources/a.md", "a.md", "来源")
+    await commitIngestPage(project.path, run.runId, target, null, "初稿", "unit-a", initial)
+    await commitIngestPage(project.path, run.runId, target, "初稿", "最终稿", "unit-b", next)
+    const saved = await loadIngestRun(project.path, run.runId)
+    expect(saved.pages[target]).toMatchObject({ before: null, after: "最终稿", mode: expected })
+  })
+
+  it.each(["merge", "replace"] as const)("已有页面的 %s 不被后续维护覆盖，崩溃恢复沿用相同规则", async (mode) => {
+    await writeFileRaw(`${project.path}/${target}`, "旧知识")
+    const run = await beginIngestRun(project.path, "project", "raw/sources/a.md", "a.md", "来源")
+    await commitIngestPage(project.path, run.runId, target, "旧知识", "新稿", "unit-a", mode)
+    await updateIngestRun(project.path, run.runId, (state) => {
+      state.pending = { path: target, before: "新稿", after: "维护后", unitId: "unit-b", mode: "maintenance" }
+    })
+    await writeFileRaw(`${project.path}/${target}`, "维护后")
+    const saved = await recoverIngestRun(project.path, run.runId)
+    expect(saved.pages[target]).toMatchObject({ before: "旧知识", after: "维护后", mode })
+    expect(saved.pending).toBeUndefined()
+  })
+
+  it("读取历史记录时根据首次快照恢复新建类型，不改写文件", async () => {
+    const run = await beginIngestRun(project.path, "project", "raw/sources/a.md", "a.md", "来源")
+    await updateIngestRun(project.path, run.runId, (state) => {
+      state.pages[target] = { path: target, before: null, after: "新稿", revision: "legacy", unitIds: [], mode: "maintenance" }
+    })
+    const manifest = `${project.path}/.llm-wiki/ingest-runs/${run.runId}/manifest.json`
+    const before = await readFileRaw(manifest)
+    expect((await loadIngestRun(project.path, run.runId)).pages[target].mode).toBe("create")
+    expect(await readFileRaw(manifest)).toBe(before)
+  })
+
   it("原始文件大小与时间戳相同，实际字节变化仍使来源版本失效", async () => {
     const source = `${project.path}/raw/sources/binary.pdf`
     await writeFileRaw(source, "binary A")

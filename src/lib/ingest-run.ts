@@ -160,6 +160,10 @@ export async function loadIngestRun(projectPath: string, runId: string): Promise
   if (run.version !== 1 || run.runId !== runId || !run.pages || !run.completedUnits) throw new Error(`入库记录损坏：${runId}`)
   const validPath = (path: string) => path.startsWith("wiki/") && path.endsWith(".md") && !/[\\\x00-\x1f:]/.test(path) && path.split("/").every((part) => part && part !== "." && part !== "..")
   if (Object.keys(run.pages).some((path) => !validPath(path)) || (run.pending && !validPath(run.pending.path))) throw new Error(`入库记录包含无效页面路径：${runId}`)
+  // 兼容旧记录：后续合并或维护曾覆盖新建类型，但首次快照仍能证明页面为本轮新建。
+  for (const page of Object.values(run.pages)) {
+    if (page.before === null && page.mode !== "independent") page.mode = "create"
+  }
   return run
 }
 
@@ -221,9 +225,14 @@ export async function readIngestRunSource(projectPath: string, runId: string): P
 
 async function registerCommit(run: IngestRun, pending: NonNullable<IngestRun["pending"]>): Promise<void> {
   const previous = run.pages[pending.path]
+  const before = previous ? previous.before : pending.before
+  // 类型与首次快照采用相同的本轮口径；后续维护不能覆盖已有的内容写入类型。
+  let mode = pending.mode
+  if (before === null) mode = (previous?.mode ?? pending.mode) === "independent" ? "independent" : "create"
+  else if (pending.mode === "maintenance" && previous) mode = previous.mode
   run.pages[pending.path] = {
-    path: pending.path, before: previous ? previous.before : pending.before, after: pending.after,
-    revision: await contentRevision(pending.after), mode: pending.mode,
+    path: pending.path, before, after: pending.after,
+    revision: await contentRevision(pending.after), mode,
     unitIds: [...new Set([...(previous?.unitIds ?? []), pending.unitId])],
   }
   run.completedUnits[pending.unitId] = pending.path

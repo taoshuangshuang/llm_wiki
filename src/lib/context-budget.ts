@@ -17,7 +17,7 @@
  *   │              maxCtx (100%)                          │
  *   ├──────┬───────────────┬──────────────────┬───────────┤
  *   │ idx  │   pages       │  history + sys   │  resp     │
- *   │  5%  │    50%        │    ~30%          │   15%     │
+ *   │  5%  │    50%        │     ~5%          │   40%     │
  *   └──────┴───────────────┴──────────────────┴───────────┘
  *
  * `historyAndSystem` isn't returned because it's not enforced as a
@@ -28,8 +28,8 @@
  * The response reserve does double duty: we refuse to fill above
  * (maxCtx - responseReserve) so the LLM has room to answer, and
  * getProviderConfig() derives the default Anthropic `max_tokens` from
- * it (~responseReserve / 3 tokens, capped) so the wire request actually
- * reserves that room instead of defaulting to 4096.
+ * actual text input (or this reserve for images) so the wire request
+ * stays within the shared 16,384-token output limit.
  */
 
 /** Result of `computeContextBudget`. All values are character counts. */
@@ -52,31 +52,40 @@ export interface ContextBudget {
   maxPageSize: number
 }
 
-const DEFAULT_MAX_CTX = 204_800
-const RESPONSE_RESERVE_FRAC = 0.15
+export const DEFAULT_MAX_CTX = 524_288
+/** 各阶段共用的输出上限，包含思考与最终正文。 */
+export const MAX_OUTPUT_TOKENS = 16_384
+const RESPONSE_RESERVE_FRAC = 0.4
 const INDEX_BUDGET_FRAC = 0.05
 const PAGE_BUDGET_FRAC = 0.5
 const PER_PAGE_FRAC = 0.3
 const PER_PAGE_FLOOR = 5_000
 
 /**
- * 审阅按已组装的完整输入计算剩余输出空间，不复用聊天的固定回答比例。
+ * 文本任务按已组装的完整输入计算剩余输出空间，不复用聊天的固定回答比例。
  * 现有配置仍以字符计量；每 token 按 4 字符换算仅是预算估算，并非模型分词计数。
- * 固定保留 1K 字符容纳消息封装等开销；容量不足时返回 0，不挤掉输入或强塞最低额度。
+ * 输出最多 16,384 tokens，并固定保留 1K 字符容纳消息封装等开销。
+ * 容量不足时返回 0，不挤掉输入或强塞最低额度。
  */
 export function computeRemainingOutputBudget(maxContextSize: number | undefined, inputChars: number) {
   if (!Number.isFinite(inputChars) || inputChars < 0) throw new Error("输入字符数必须是非负有限数值")
   const maxCtx = computeContextBudget(Number.isFinite(maxContextSize) ? maxContextSize : undefined).maxCtx
   const safetyChars = 1_024
-  const outputTokens = Math.max(0, Math.floor((maxCtx - inputChars - safetyChars) / 4))
+  const outputTokens = Math.min(MAX_OUTPUT_TOKENS, Math.max(0, Math.floor((maxCtx - inputChars - safetyChars) / 4)))
   return { maxCtx, safetyChars, outputTokens }
+}
+
+/** 空间不足时停止请求，不通过强塞最低额度或裁剪正文掩盖容量不足。 */
+export function requireRemainingOutputTokens(maxContextSize: number | undefined, inputChars: number): number {
+  const { outputTokens } = computeRemainingOutputBudget(maxContextSize, inputChars)
+  if (outputTokens < 1) throw new Error("Insufficient context capacity for output; reduce the input or increase the context budget.")
+  return outputTokens
 }
 
 /**
  * Compute character budgets from the LLM's max context window.
  *
- * Falsy `maxContextSize` (0 / NaN / undefined) falls back to the
- * pre-Phase-1 default of 200K chars so existing configs don't break.
+ * 未配置有效的上下文容量时，使用软件默认的 512K 字符档位。
  */
 export function computeContextBudget(
   maxContextSize: number | undefined,

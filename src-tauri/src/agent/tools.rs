@@ -472,7 +472,7 @@ pub fn builtin_tool_specs() -> Vec<ToolSpec> {
                 "type": "object",
                 "properties": {
                     "query": { "type": "string" },
-                    "topK": { "type": "integer", "minimum": 1, "maximum": 10 }
+                    "topK": { "type": "integer", "minimum": 1, "maximum": 16 }
                 },
                 "required": ["query"]
             })),
@@ -514,7 +514,7 @@ pub fn builtin_tool_specs() -> Vec<ToolSpec> {
                 "type": "object",
                 "properties": {
                     "query": { "type": "string" },
-                    "topK": { "type": "integer", "minimum": 1, "maximum": 10 }
+                    "topK": { "type": "integer", "minimum": 1, "maximum": 16 }
                 },
                 "required": ["query"]
             })),
@@ -528,7 +528,7 @@ pub fn builtin_tool_specs() -> Vec<ToolSpec> {
                 "type": "object",
                 "properties": {
                     "query": { "type": "string" },
-                    "topK": { "type": "integer", "minimum": 1, "maximum": 10 }
+                    "topK": { "type": "integer", "minimum": 1, "maximum": 16 }
                 },
                 "required": ["query"]
             })),
@@ -542,7 +542,7 @@ pub fn builtin_tool_specs() -> Vec<ToolSpec> {
                 "type": "object",
                 "properties": {
                     "query": { "type": "string" },
-                    "topK": { "type": "integer", "minimum": 1, "maximum": 10 }
+                    "topK": { "type": "integer", "minimum": 1, "maximum": 16 }
                 },
                 "required": ["query"]
             })),
@@ -555,7 +555,7 @@ pub fn builtin_tool_specs() -> Vec<ToolSpec> {
                 "type": "object",
                 "properties": {
                     "query": { "type": "string" },
-                    "topK": { "type": "integer", "minimum": 1, "maximum": 10 }
+                    "topK": { "type": "integer", "minimum": 1, "maximum": 16 }
                 },
                 "required": ["query"]
             })),
@@ -731,7 +731,8 @@ fn tool_top_k(input: &Value) -> usize {
         .and_then(Value::as_u64)
         .map(|value| value as usize)
         .unwrap_or(5)
-        .clamp(1, 10)
+        // 上限与 MAX_EVIDENCE_CHUNKS 对齐：显式传 16 的调用方不应被工具层再截回 10。
+        .clamp(1, 16)
 }
 
 #[cfg(test)]

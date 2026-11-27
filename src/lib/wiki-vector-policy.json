@@ -1,0 +1,26 @@
+{
+  "excludedPageNames": [
+    "index",
+    "log",
+    "overview",
+    "purpose",
+    "schema",
+    "page-rules",
+    "business-modules",
+    "business_modules",
+    "ingest_prompts",
+    "agents",
+    "claude",
+    "skill",
+    "readme",
+    "config",
+    "settings"
+  ],
+  "excludedDirectories": [
+    "schema",
+    "prompts",
+    "media",
+    "agent-workspace",
+    "node_modules"
+  ]
+}

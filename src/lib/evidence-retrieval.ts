@@ -13,6 +13,8 @@ export interface RetrievalEvidence {
   headingPath: string[]
   range: { startLine: number; endLine: number }
   text: string
+  /** 补齐围栏/表头的展示文本；引用范围和版本校验仍使用 text。 */
+  contextText?: string
   ranks: Record<string, number>
   retrievalSources: { channel: RetrievalChannel; queryId: string; rank: number }[]
   relationIds: string[]

@@ -28,8 +28,48 @@ import {
 } from "./llm-providers"
 import type { LlmConfig } from "@/stores/wiki-store"
 
+it.each([128_000, 524_288, 1_000_000])("Anthropic 默认输出按上下文 %i 和实际输入动态计算", (maxContextSize) => {
+  const provider = getProviderConfig(mkConfig({ provider: "custom", model: "deepseek-v4.1-flash",
+    customEndpoint: "https://example.invalid/v1", apiMode: "anthropic_messages", maxContextSize }))
+  let previous = Infinity
+  for (const count of [2_000, 40_000]) {
+    const body = provider.buildBody([{ role: "system", content: "规则" }, { role: "user", content: "甲".repeat(count) }]) as { max_tokens: number }
+    expect(body.max_tokens).toBe(Math.min(16_384, Math.floor((maxContextSize - count - 2 - 1024) / 4)))
+    expect(body.max_tokens).toBeLessThanOrEqual(16_384)
+    expect(body.max_tokens).toBeLessThanOrEqual(previous)
+    previous = body.max_tokens
+  }
+})
+
+it("思考预算占满输出空间时不再自动强塞 budget + 1", () => {
+  const provider = getProviderConfig(mkConfig({ provider: "anthropic", model: "claude-sonnet-4-5" }))
+  expect(() => provider.buildBody([{ role: "user", content: "输入" }], {
+    max_tokens: 4096, reasoning: { mode: "custom", budgetTokens: 4096 },
+  })).toThrow("Thinking budget")
+})
+
 const TINY_PNG_B64 =
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYGBgAAAABQABXvMqOgAAAABJRU5ErkJggg=="
+
+it.each([
+  { provider: "custom" as const, model: "deepseek-v4.1-flash" },
+  { provider: "custom" as const, model: "deepseek-v4-pro" },
+  { provider: "anthropic" as const, model: "claude-sonnet-4-5-20250929" },
+])(
+  "Anthropic Messages 的 $provider/$model 在核对调用中显式关闭思考，auto 沿用服务端默认值",
+  ({ provider: providerName, model }) => {
+    const provider = getProviderConfig(mkConfig({
+      provider: providerName, model, apiMode: "anthropic_messages",
+      customEndpoint: "https://example.invalid/v1", reasoning: { mode: "high" },
+    }))
+    const messages: ChatMessage[] = [{ role: "user", content: "核对页面主题" }]
+    const body = provider.buildBody(messages, { reasoning: { mode: "off" }, max_tokens: 8192 }) as Record<string, unknown>
+    expect(body.thinking).toEqual({ type: "disabled" })
+    expect(body.max_tokens).toBe(8192)
+    const automatic = provider.buildBody(messages, { reasoning: { mode: "auto" } }) as Record<string, unknown>
+    expect(automatic.thinking).toBeUndefined()
+  },
+)
 
 function mkConfig(over: Partial<LlmConfig>): LlmConfig {
   return {

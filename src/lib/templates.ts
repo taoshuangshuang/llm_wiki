@@ -1,3 +1,8 @@
+import { parseWikiSchemaRouting } from "./wiki-schema"
+import defaultSchema from "./templates/default/schema.md?raw"
+import defaultPurpose from "./templates/default/purpose.md?raw"
+import defaultModules from "./templates/default/business-modules.md?raw"
+
 export interface WikiTemplate {
   id: string
   name: string
@@ -559,72 +564,15 @@ ${BASE_CONTRADICTION}
 `,
 }
 
+/** 默认采用主库自定义配置；不包含本机源码绑定或知识内容。 */
 const generalTemplate: WikiTemplate = {
   id: "general",
   name: "General",
-  description: "Minimal setup — a blank slate for any purpose",
+  description: "默认使用当前知识库的页面类型、业务分类和收录规则",
   icon: "📄",
-  extraDirs: [],
-  schema: `# Wiki Schema
-
-## Page Types
-
-| Type | Directory | Purpose |
-|------|-----------|---------|
-${BASE_SCHEMA_TYPES}
-
-## Naming Conventions
-
-${BASE_NAMING}
-
-## Frontmatter
-
-${BASE_FRONTMATTER}
-
-## Index Format
-
-${BASE_INDEX_FORMAT}
-
-## Log Format
-
-${BASE_LOG_FORMAT}
-
-## Cross-referencing Rules
-
-${BASE_CROSSREF}
-
-## Contradiction Handling
-
-${BASE_CONTRADICTION}
-`,
-  purpose: `# Project Purpose
-
-## Goal
-
-<!-- What are you trying to understand or build? -->
-
-## Key Questions
-
-<!-- List the primary questions driving this project -->
-
-1.
-2.
-3.
-
-## Scope
-
-**In scope:**
--
-
-**Out of scope:**
--
-
-## Thesis
-
-<!-- Your current working hypothesis or conclusion (update as the project progresses) -->
-
-> TBD
-`,
+  schema: `${defaultSchema.trimEnd()}\n\n${defaultModules}`,
+  purpose: defaultPurpose,
+  extraDirs: Object.values(parseWikiSchemaRouting(defaultSchema).typeDirs),
 }
 
 export const templates: WikiTemplate[] = [

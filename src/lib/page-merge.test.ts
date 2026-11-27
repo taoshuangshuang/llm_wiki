@@ -508,3 +508,40 @@ describe("mergePageContent — 合并失败保护", () => {
     expect(merger).not.toHaveBeenCalled()
   })
 })
+
+// ──────────────────────────────────────────────────────────────────
+// related 自引用：合并时模型常把承载页自身抄进 related
+// ──────────────────────────────────────────────────────────────────
+describe("mergePageContent — related 自引用", () => {
+  it("新页把自身文件名写进 related 时被删除", async () => {
+    const merger = vi.fn()
+    const out = await mergePageContent(
+      PAGE('type: legacy\ntitle: Foo\nrelated: ["Bar", "foo"]', "body"),
+      null,
+      merger,
+      { ...baseOpts, pagePath: "wiki/legacy/foo.md" },
+    )
+    expect(out).toContain('related: ["Bar"]')
+    expect(merger).not.toHaveBeenCalled()
+  })
+
+  it("合并结果保留他页引用，仅去掉自身", async () => {
+    const existing = PAGE('type: legacy\ntitle: Foo\nrelated: ["Bar"]', "old body")
+    const incoming = PAGE('type: legacy\ntitle: Foo\nrelated: ["Bar", "Foo"]', "new body content")
+    const merger = vi.fn().mockResolvedValue(
+      PAGE('type: legacy\ntitle: Foo\nrelated: ["Bar", "Foo"]', "old body\n\nnew body content"),
+    )
+    const out = await mergePageContent(incoming, existing, merger, baseOpts)
+    expect(out).toContain('"Bar"')
+    expect(out).not.toContain('"Foo"')
+  })
+
+  it("正文相同的快速路径同样清理自身引用", async () => {
+    const merger = vi.fn()
+    const existing = PAGE('type: legacy\ntitle: Foo\nrelated: ["Bar"]', "same body")
+    const incoming = PAGE('type: legacy\ntitle: Foo\nrelated: ["Bar", "Foo"]', "same body")
+    const out = await mergePageContent(incoming, existing, merger, baseOpts)
+    expect(out).not.toContain('"Foo"')
+    expect(merger).not.toHaveBeenCalled()
+  })
+})

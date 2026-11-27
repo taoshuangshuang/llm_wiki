@@ -1,3 +1,4 @@
+import { DEFAULT_MAX_CTX } from "@/lib/context-budget"
 import type { LlmConfig } from "@/stores/wiki-store"
 import type { ProviderOverride } from "@/stores/wiki-store"
 import { AZURE_OPENAI_API_VERSION } from "@/lib/azure-openai"
@@ -33,7 +34,7 @@ export function resolveConfig(
   const apiKey = ov.apiKey ?? ""
   const model = ov.model ?? preset.defaultModel ?? ""
   const maxContextSize =
-    ov.maxContextSize ?? preset.suggestedContextSize ?? fallback.maxContextSize
+    ov.maxContextSize ?? preset.suggestedContextSize ?? DEFAULT_MAX_CTX
   const reasoning = ov.reasoning ?? { mode: "auto" as const }
   // Carried alongside `reasoning`: without it the ingest selector would save a
   // value the resolved config drops, and ingest would keep using the default.

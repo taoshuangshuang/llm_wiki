@@ -19,6 +19,7 @@ vi.mock("@/commands/fs", () => ({
 }))
 vi.mock("@tauri-apps/api/core", () => ({ invoke: state.invoke }))
 import { embedAllPages, embedPage, getEmbeddingReindexState } from "./embedding"
+import { isWikiVectorPageId } from "./wiki-vector-policy"
 import { listDirectory } from "@/commands/fs"
 
 const cfg: EmbeddingConfig = {
@@ -39,7 +40,7 @@ beforeEach(() => {
     }
     if (command === "vector_delete_page") state.pages.delete(args.pageId)
     if (command === "vector_prune_missing_pages") {
-      const removed = args.pageIds.filter((id: string) => !state.files.has(id))
+      const removed = args.pageIds.filter((id: string) => !state.files.has(id) || !isWikiVectorPageId(id))
       for (const id of removed) state.pages.delete(id)
       return removed.length
     }
@@ -48,6 +49,34 @@ beforeEach(() => {
 const embeddingRequests = () => state.invoke.mock.calls.filter(([command]) => command === "embedding_fetch")
 
 describe("增量索引完整同步契约", () => {
+  it("索引同步跳过配置、索引和隐藏目录，清理历史向量并保留源文件", async () => {
+    const excluded = ["index", "nested/INDEX", "schema", "page-rules", "INGEST_PROMPTS",
+      "prompts/generate", ".llm-wiki/cache", "media/caption"]
+    for (const id of excluded) {
+      state.files.set(id, "配置或索引正文")
+      state.pages.set(id, { fingerprint: null, chunks: 1 })
+      await expect(embedPage("/project", id, id, "配置正文", cfg)).resolves.toBe(false)
+    }
+    expect(embeddingRequests()).toHaveLength(0)
+    state.files.set("concepts/领域schema公共配置", "应当索引的知识正文")
+    await expect(embedAllPages("/project", cfg)).resolves.toBe(1)
+    expect([...state.pages.keys()]).toEqual(["concepts/领域schema公共配置"])
+    expect(embeddingRequests()).toHaveLength(1)
+    for (const id of excluded) expect(state.files.has(id)).toBe(true)
+    state.invoke.mockClear()
+    await expect(embedAllPages("/project", cfg)).resolves.toBe(0)
+    expect(embeddingRequests()).toHaveLength(0)
+  })
+
+  it("全量重建只有被排除的文件时也清理其历史向量", async () => {
+    state.files.set("schema", "配置正文")
+    state.pages.set("schema", { fingerprint: null, chunks: 1 })
+    await expect(embedAllPages("/project", cfg, undefined, { clearExisting: true })).resolves.toBe(0)
+    expect(state.pages.size).toBe(0)
+    expect(embeddingRequests()).toHaveLength(0)
+    expect(state.files.has("schema")).toBe(true)
+  })
+
   it("正文未修改也替换旧切片算法索引，写入的片段必须能在正文中定位", async () => {
     const content = "# 缓存\n\n" + Array.from({ length: 20 }, (_, index) =>
       `第${index}段：` + "缓存更新需要保留段落间的空行。".repeat(8),
@@ -56,9 +85,9 @@ describe("增量索引完整同步契约", () => {
       const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text))
       return `sha256:${Array.from(new Uint8Array(digest), (v) => v.toString(16).padStart(2, "0")).join("")}`
     }
-    // 模拟已经持久化的 v1 指纹；页面和模型完全相同，只改变切片算法版本。
+    // 模拟已经持久化的连续原文 v2 指纹；仅改变切片算法版本。
     const oldConfig = `ts-v1:${await hash(JSON.stringify({
-      pipeline: "wiki-ts-chunks-v1", endpoint: cfg.endpoint, model: cfg.model,
+      pipeline: "wiki-ts-chunks-v2-source-spans", endpoint: cfg.endpoint, model: cfg.model,
       outputDimensionality: null, maxChunkChars: 1000, overlapChunkChars: 200, extraHeaders: [],
     }))}`
     const oldFingerprint = `${oldConfig}:${await hash(JSON.stringify({ title: "page", content }))}`
@@ -100,11 +129,11 @@ describe("增量索引完整同步契约", () => {
     state.files.set("page", "正文")
     await embedAllPages("/project", cfg)
     state.invoke.mockClear()
-    await embedAllPages("/project", { ...cfg, apiKey: "rotated", concurrency: 3, batchSize: 2 })
+    await embedAllPages("/project", { ...cfg, apiKey: "rotated", concurrency: 3, batchSize: 2, overlapChunkChars: 0 })
     expect(embeddingRequests()).toHaveLength(0)
     for (const config of [
       { ...cfg, model: "other" }, { ...cfg, outputDimensionality: 128 },
-      { ...cfg, maxChunkChars: 500 }, { ...cfg, overlapChunkChars: 0 },
+      { ...cfg, maxChunkChars: 500 },
     ]) {
       state.invoke.mockClear()
       await expect(embedAllPages("/project", config)).resolves.toBe(1)

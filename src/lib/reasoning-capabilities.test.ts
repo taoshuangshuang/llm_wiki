@@ -32,6 +32,14 @@ describe("reasoning capabilities", () => {
     expect(normalizeReasoningForProvider(cfg, { mode: "custom", budgetTokens: 8192 })).toEqual({ mode: "max" })
   })
 
+  it("DeepSeek V4 的 Anthropic 协议保留 off，其它自定义协议不推断关闭能力", () => {
+    const cfg = { ...config("custom", "deepseek-v4.1-flash"), apiMode: "anthropic_messages" as const }
+    expect(resolveReasoningCapabilities(cfg).modes).toEqual(["auto", "off"])
+    expect(normalizeReasoningForProvider(cfg, { mode: "off" })).toEqual({ mode: "off" })
+    expect(normalizeReasoningForProvider({ ...cfg, apiMode: "chat_completions" }, { mode: "off" }))
+      .toEqual({ mode: "auto" })
+  })
+
   it("does not infer vendor-private controls from a custom gateway model name", () => {
     const cfg = config("custom", "Qwen3-thinking-only")
     expect(resolveReasoningCapabilities(cfg).modes).toEqual(["auto"])

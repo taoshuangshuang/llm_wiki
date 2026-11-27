@@ -44,6 +44,15 @@ function App() {
     }).catch((error) => console.error("Failed to start wiki index sync:", error))
     return () => { disposed = true; stop?.() }
   }, [project?.path, embeddingConfig])
+  // 导入留证按天淘汰；Rust 侧持久化 last_pruned_at，重启不会绕过间隔。
+  useEffect(() => {
+    if (!project) return
+    let stop: (() => void) | undefined
+    import("@/lib/ingest-artifact-retention").then(({ startIngestArtifactRetention }) => {
+      stop = startIngestArtifactRetention(project.path)
+    }).catch((error) => console.warn("[startup] failed to start ingest artifact retention:", error))
+    return () => stop?.()
+  }, [project?.path])
   const setProject = useWikiStore((s) => s.setProject)
   const setFileTree = useWikiStore((s) => s.setFileTree)
   const setSelectedFile = useWikiStore((s) => s.setSelectedFile)

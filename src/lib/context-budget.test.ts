@@ -14,16 +14,17 @@ import { describe, it, expect } from "vitest"
 import { computeContextBudget, computeRemainingOutputBudget } from "./context-budget"
 
 describe("审阅剩余输出额度", () => {
-  it("按实际输入扣除安全余量，短输入不再被固定 15% 或 8K 限制", () => {
+  it("输出上限统一为 16,384 tokens，剩余空间不足时缩减", () => {
     const budget = computeRemainingOutputBudget(128_000, 12_000)
-    expect(budget).toEqual({ maxCtx: 128_000, safetyChars: 1_024, outputTokens: 28_744 })
-    expect(computeRemainingOutputBudget(128_000, 40_000).outputTokens).toBe(21_744)
+    expect(budget).toEqual({ maxCtx: 128_000, safetyChars: 1_024, outputTokens: 16_384 })
+    expect(computeRemainingOutputBudget(128_000, 80_000).outputTokens).toBe(11_744)
   })
 
   it("输入增加时缩小输出额度，保持输入和估算输出不超过字符预算", () => {
     for (const inputChars of [0, 1, 10_000, 120_000, 126_976, 128_000, 200_000]) {
       const budget = computeRemainingOutputBudget(128_000, inputChars)
       expect(budget.outputTokens).toBeGreaterThanOrEqual(0)
+      expect(budget.outputTokens).toBeLessThanOrEqual(16_384)
       if (budget.outputTokens > 0) expect(inputChars + budget.safetyChars + budget.outputTokens * 4).toBeLessThanOrEqual(budget.maxCtx)
     }
     expect(computeRemainingOutputBudget(128_000, 126_977).outputTokens).toBe(0)
@@ -31,17 +32,18 @@ describe("审阅剩余输出额度", () => {
 
   it("无效配置沿用默认容量；不足空间不强行分配最低输出额度", () => {
     for (const context of [undefined, 0, NaN, Infinity, -1]) {
-      expect(computeRemainingOutputBudget(context, 0).maxCtx).toBe(204_800)
+      expect(computeRemainingOutputBudget(context, 0).maxCtx).toBe(524_288)
     }
     expect(computeRemainingOutputBudget(1_000, 500).outputTokens).toBe(0)
   })
 })
 
 describe("computeContextBudget", () => {
-  it("falls back to 204,800 chars when input is undefined / 0 / NaN", () => {
-    expect(computeContextBudget(undefined).maxCtx).toBe(204_800)
-    expect(computeContextBudget(0).maxCtx).toBe(204_800)
-    expect(computeContextBudget(NaN).maxCtx).toBe(204_800)
+  it("falls back to 524,288 chars when input is undefined / 0 / NaN", () => {
+    expect(computeContextBudget(undefined).maxCtx).toBe(524_288)
+    expect(computeContextBudget(0).maxCtx).toBe(524_288)
+    expect(computeContextBudget(NaN).maxCtx).toBe(524_288)
+    expect(computeContextBudget(undefined).responseReserve).toBe(209_715)
   })
 
   it("8K-class small model: per-page cap clamps to pageBudget so one page can fully use the budget", () => {
@@ -52,7 +54,7 @@ describe("computeContextBudget", () => {
     // for being > 4K total budget — net result: page never makes it.
     expect(b.pageBudget).toBe(4_096)
     expect(b.maxPageSize).toBe(4_096)
-    expect(b.responseReserve).toBe(1_228)
+    expect(b.responseReserve).toBe(3_276)
     expect(b.indexBudget).toBe(409)
   })
 
@@ -76,7 +78,7 @@ describe("computeContextBudget", () => {
     const b = computeContextBudget(204_800)
     expect(b.pageBudget).toBe(102_400)
     expect(b.maxPageSize).toBe(30_720) // proportional, not capped at 30K
-    expect(b.responseReserve).toBe(30_720)
+    expect(b.responseReserve).toBe(81_920)
     expect(b.indexBudget).toBe(10_240)
   })
 
@@ -86,7 +88,7 @@ describe("computeContextBudget", () => {
     // 500_000 * 0.3 = 150_000. Old code would have returned min(150K, 30K) = 30K
     // and never allowed a long page through.
     expect(b.maxPageSize).toBe(150_000)
-    expect(b.responseReserve).toBe(150_000)
+    expect(b.responseReserve).toBe(400_000)
     expect(b.indexBudget).toBe(50_000)
   })
 
@@ -98,19 +100,19 @@ describe("computeContextBudget", () => {
       const b = computeContextBudget(maxCtx)
       const sum = b.indexBudget + b.pageBudget + b.responseReserve
       expect(sum, `maxCtx=${maxCtx}: index+pages+response=${sum} > ${maxCtx}`).toBeLessThanOrEqual(maxCtx)
-      // And we should leave a meaningful chunk (≥20%) for history +
-      // system prompt. 100% - 5% - 50% - 15% = 30% remaining.
+      // And we should leave a meaningful chunk (≥5%) for history +
+      // system prompt. 100% - 5% - 50% - 40% = 5% remaining.
       expect(maxCtx - sum, `maxCtx=${maxCtx}: only ${maxCtx - sum} left for history/prompt`).toBeGreaterThanOrEqual(
-        Math.floor(maxCtx * 0.2),
+        Math.floor(maxCtx * 0.05),
       )
     }
   })
 
-  it("response reserve is exactly 15% (regression guard for the new behavior)", () => {
+  it("response reserve is exactly 40% (regression guard for the new behavior)", () => {
     // If someone bumps RESPONSE_RESERVE_FRAC, EVERY ratio elsewhere
     // shifts. Pin it at the boundary.
-    expect(computeContextBudget(100_000).responseReserve).toBe(15_000)
-    expect(computeContextBudget(1_000_000).responseReserve).toBe(150_000)
+    expect(computeContextBudget(100_000).responseReserve).toBe(40_000)
+    expect(computeContextBudget(1_000_000).responseReserve).toBe(400_000)
   })
 
   it("maxPageSize never exceeds pageBudget (a single page can't outgrow the entire page budget)", () => {

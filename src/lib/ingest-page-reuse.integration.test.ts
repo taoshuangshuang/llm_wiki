@@ -4,6 +4,7 @@ import { retrieveEvidence } from "./evidence-retrieval"
 /** 从自动入库入口验证三种候选来源的统一契约，使用真实临时文件系统，仅模拟模型和向量服务。 */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { createTempProject, fileExists, readFileRaw, realFs, writeFileRaw } from "@/test-helpers/fs-temp"
+import { ingestStage } from "@/test-helpers/ingest-stage"
 
 vi.mock("@/commands/fs", () => realFs)
 vi.mock("./evidence-retrieval", () => ({ retrieveEvidence: vi.fn() }))
@@ -72,9 +73,10 @@ beforeEach(async () => {
   vi.mocked(vectorSearchChunks).mockResolvedValue([])
   vi.mocked(streamChat).mockImplementation(async (_config, messages, callbacks) => {
     const system = String(messages[0].content)
+    const stage = ingestStage(system)
     let response = "Source analysis."
-    if (system.includes("generate wiki files")) response = generation
-    else if (system.startsWith("核对新知识页和候选页")) {
+    if (stage === "generation") response = generation
+    else if (stage === "page-match") {
       const input = JSON.parse(String(messages[1].content))
       compareInputs.push(input)
       if (rewriteSource) await writeFileRaw(`${project.path}/${target}`, `${original}\nConcurrent edit.`)
@@ -82,14 +84,14 @@ beforeEach(async () => {
       response = responseOverride ?? JSON.stringify({ decisions: input.candidates.map((page: { path: string }) => ({
         path: page.path, verdict: decisionsByPath[page.path] ?? verdict,
       })) })
-    } else if (system.startsWith("You are merging ")) {
+    } else if (stage === "merge") {
       mergeCalls++
       // 合并 Mock 保留双方完整正文，使测试只判断目标选择、来源和写入契约。
       const input = JSON.parse(String(messages[1].content))
       response = `${input.previously_collected_material.content}\n${input.additional_material.content}`
     }
     callbacks.onToken(response)
-    callbacks.onDone({ truncated: truncated && system.startsWith("核对新知识页和候选页") })
+    callbacks.onDone({ truncated: truncated && stage === "page-match" })
   })
 })
 

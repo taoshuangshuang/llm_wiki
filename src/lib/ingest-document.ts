@@ -15,6 +15,10 @@ export interface SourceChunkPlan {
   /** 规范化原文中的 UTF-16 范围；每段分别定位，不能用整个 main 猜测位置。 */
   sourceRanges?: { start: number; end: number; startLine: number; endLine: number }[]
 }
+/** 切分算法版本。改切分规则必须同时改这个值，否则旧计划会被原样复用。 */
+export const CURRENT_SPLIT_VERSION = "semantic-v3"
+export type SplitVersion = typeof CURRENT_SPLIT_VERSION
+
 export interface IngestDocument {
   version: 1
   documentRunId: string
@@ -23,7 +27,7 @@ export interface IngestDocument {
   sourceIdentity: string
   sourceRevision: string
   originalRevision: string
-  splitVersion: "semantic-v2"
+  splitVersion: SplitVersion
   createdAt: number
   archived?: boolean
   cancelled?: boolean
@@ -53,11 +57,16 @@ export async function updateIngestDocument(path: string, id: string, update: (do
   })
 }
 
-/** 只恢复同一固定来源的未完成计划；配置变化不重排已经保存的逻辑子块。 */
+/** 只恢复同一固定来源的未完成计划；切分版本变化后旧计划作废，按新规则重排。 */
 export async function findIncompleteIngestDocument(path: string, identity: string, source: string, originalRevision: string): Promise<IngestDocument | undefined> {
   const revision = await contentRevision(source.replace(/\r\n/g, "\n"))
   const runs = await listIngestRuns(path)
-  return (await listIngestDocuments(path)).find((document) => !document.archived && document.sourceIdentity === identity && document.sourceRevision === revision && document.originalRevision === originalRevision && document.chunks.some((chunk) => !runs.some((run) => run.documentRunId === document.documentRunId && run.chunk?.id === chunk.id && run.writeStatus === "complete")))
+  return (await listIngestDocuments(path)).find((document) => !document.archived
+    && document.splitVersion === CURRENT_SPLIT_VERSION
+    && document.sourceIdentity === identity
+    && document.sourceRevision === revision
+    && document.originalRevision === originalRevision
+    && document.chunks.some((chunk) => !runs.some((run) => run.documentRunId === document.documentRunId && run.chunk?.id === chunk.id && run.writeStatus === "complete")))
 }
 
 /** 先保存全部子块身份，再幂等创建运行记录；中断不会改变任务数。 */
@@ -65,7 +74,7 @@ export async function createIngestDocument(path: string, projectId: string, sour
   const content = source.replace(/\r\n/g, "\n")
   const document: IngestDocument = {
     version: 1, documentRunId: crypto.randomUUID(), projectId, sourcePath, sourceIdentity: identity,
-    sourceRevision: await contentRevision(content), originalRevision, splitVersion: "semantic-v2", createdAt: Date.now(),
+    sourceRevision: await contentRevision(content), originalRevision, splitVersion: CURRENT_SPLIT_VERSION, createdAt: Date.now(),
     chunks: chunks.map((chunk) => ({ ...chunk, runId: crypto.randomUUID() })),
   }
   await createDirectory(directory(path, document.documentRunId))

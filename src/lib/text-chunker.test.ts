@@ -9,6 +9,8 @@
 import { describe, it, expect } from "vitest"
 import {
   chunkMarkdown,
+  chunkWikiMarkdown,
+  contextualizeWikiChunk,
   stripFrontmatter,
   type Chunk,
 } from "./text-chunker"
@@ -632,5 +634,75 @@ describe("Chunk shape contract", () => {
       expect(typeof c.oversized).toBe("boolean")
       expect(c.charEnd).toBeGreaterThanOrEqual(c.charStart)
     }
+  })
+})
+
+
+describe("Wiki 完整小节装桶与结构拆分", () => {
+  it("900 字符的桶继续加入完整 800 字符小节，达到目标后封桶", () => {
+    const first = "## A\n" + "甲".repeat(895)
+    const second = "## B\n" + "乙".repeat(795)
+    const content = first + "\n" + second + "\n## C\n短结论"
+    const chunks = chunkWikiMarkdown(content)
+    expect(chunks).toHaveLength(2)
+    expect(chunks[0].text).toContain(second)
+    expect([...chunks[0].text].length).toBe(1701)
+    expect(chunks[1].text).toContain("## C")
+  })
+
+  it.each([1001, 2001, 5000])("单个小节 %i 字符不在内部切开", (size) => {
+    const content = "## A\n" + "字".repeat(size - 5)
+    expect(chunkWikiMarkdown(content).map((chunk) => chunk.text)).toEqual([content])
+  })
+
+  it("围栏内的标题不算小节，小于 5000 的围栏保持完整", () => {
+    const content = "## 示例\n```json\n# 这不是标题\n" + "字".repeat(2200) + "\n```\n## 结论\n完成"
+    const chunks = chunkWikiMarkdown(content)
+    expect(chunks).toHaveLength(2)
+    expect(chunks[0].text).toContain("# 这不是标题")
+    expect(chunks[0].text.match(/```/g)).toHaveLength(2)
+  })
+
+  it("超过 5000 的桶在完整围栏边界拆开", () => {
+    const a = "```json\n" + "甲".repeat(2800) + "\n```"
+    const b = "```sql\n" + "乙".repeat(2800) + "\n```"
+    const content = "## 示例\n说明\n" + a + "\n" + b
+    const chunks = chunkWikiMarkdown(content)
+    expect(chunks.length).toBeGreaterThan(1)
+    expect(chunks.some((chunk) => chunk.text.includes(a))).toBe(true)
+    expect(chunks.some((chunk) => chunk.text.includes(b))).toBe(true)
+    for (const chunk of chunks) expect(content.slice(chunk.charStart, chunk.charEnd)).toBe(chunk.text)
+  })
+
+  it("单个超长围栏按行拆，补齐围栏和表头但原始片段仍能定位", () => {
+    const content = "## 表格\n```text\nname|type|tenant\n" + Array.from({ length: 100 }, (_, i) => `item${i}|${"甲".repeat(100)}|0`).join("\n") + "\n```"
+    const chunks = chunkWikiMarkdown(content)
+    expect(chunks.length).toBeGreaterThan(1)
+    for (const chunk of chunks) {
+      expect([...chunk.text].length).toBeLessThanOrEqual(5000)
+      expect(content.slice(chunk.charStart, chunk.charEnd)).toBe(chunk.text)
+      const enriched = contextualizeWikiChunk(content, chunk.charStart, chunk.charEnd)
+      expect(enriched).toContain("name|type|tenant")
+      expect(enriched.match(/```/g)?.length).toBe(2)
+    }
+    expect(chunks.map((chunk) => chunk.text).join("").replace(/\s/g, "")).toBe(content.replace(/\s/g, ""))
+  })
+
+  it("超长 Markdown 表格的后续片段补齐表头与分隔行", () => {
+    const content = "## 表格\n| name | value |\n| --- | --- |\n" + Array.from({ length: 100 }, (_, i) => `| row${i} | ${"甲".repeat(100)} |`).join("\n")
+    const chunks = chunkWikiMarkdown(content)
+    expect(chunks.length).toBeGreaterThan(1)
+    for (const chunk of chunks) {
+      const text = contextualizeWikiChunk(content, chunk.charStart, chunk.charEnd)
+      expect(text).toContain("| name | value |")
+      expect(text).toContain("| --- | --- |")
+    }
+  })
+
+  it("较大目标值生效，历史 overlap 配置不追加重叠正文", () => {
+    const content = "## A\n" + "字".repeat(1200) + "\n## B\n" + "字".repeat(1200)
+    expect(chunkWikiMarkdown(content)).toHaveLength(2)
+    expect(chunkWikiMarkdown(content, { targetChars: 2000 })).toHaveLength(1)
+    expect(chunkWikiMarkdown(content, { overlapChars: 200 })).toEqual(chunkWikiMarkdown(content, { overlapChars: 0 }))
   })
 })

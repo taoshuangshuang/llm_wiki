@@ -289,7 +289,7 @@ describe("统一后台审阅", () => {
     expect(useReviewStore.getState().items).toMatchObject([{ type: "suggestion", evidence: [{ id: "after-0", text: "原始事实。" }] }])
     for (const [, messages, , , overrides] of vi.mocked(streamChat).mock.calls) {
       const chars = messages.reduce((sum, message) => sum + String(message.content).length, 0)
-      expect(overrides?.max_tokens).toBe(Math.floor((128_000 - chars - 1_024) / 4))
+      expect(overrides?.max_tokens).toBe(Math.min(16_384, Math.floor((128_000 - chars - 1_024) / 4)))
     }
   })
 
@@ -329,7 +329,7 @@ describe("统一后台审阅", () => {
     expect(calls.length).toBeGreaterThanOrEqual(3)
     for (const [, messages, , , overrides] of calls) {
       const inputChars = messages.reduce((sum, message) => sum + String(message.content).length, 0)
-      expect(overrides?.max_tokens).toBe(Math.floor((128_000 - inputChars - 1_024) / 4))
+      expect(overrides?.max_tokens).toBe(Math.min(16_384, Math.floor((128_000 - inputChars - 1_024) / 4)))
       expect(overrides?.max_tokens).toBeGreaterThan(8_192)
       expect(String(messages[1].content)).toContain("原始事实。")
     }
@@ -432,7 +432,7 @@ describe("统一后台审阅", () => {
     expect((await loadIngestRun(project.path, run.runId)).reviewStatus).toBe("complete")
     const verification = vi.mocked(streamChat).mock.calls.find(([, messages]) => String(messages[0].content).includes("事实适用范围复核器"))!
     const inputChars = verification[1].reduce((sum, message) => sum + String(message.content).length, 0)
-    expect(verification[4]?.max_tokens).toBe(Math.floor((128_000 - inputChars - 1_024) / 4))
+    expect(verification[4]?.max_tokens).toBe(Math.min(16_384, Math.floor((128_000 - inputChars - 1_024) / 4)))
   })
 
   it.each([

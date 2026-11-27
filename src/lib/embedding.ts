@@ -1,7 +1,7 @@
 /**
  * Embedding pipeline — standard RAG flow.
  *
- *   1. chunkMarkdown(content)        (src/lib/text-chunker.ts)
+ *   1. chunkWikiMarkdown(content)        (src/lib/text-chunker.ts)
  *   2. for each chunk:
  *        fetchEmbedding(title + heading_path + chunk_text)
  *        with auto-halve retry on "input too long" errors
@@ -26,9 +26,10 @@ import { invoke } from "@tauri-apps/api/core"
 import type { EmbeddingConfig } from "@/stores/wiki-store"
 import type { FileNode } from "@/types/wiki"
 import { normalizePath } from "@/lib/path-utils"
-import { chunkMarkdown, type Chunk } from "@/lib/text-chunker"
+import { chunkWikiMarkdown, contextualizeWikiChunk, type Chunk } from "@/lib/text-chunker"
 import { parseFrontmatter } from "@/lib/frontmatter"
 import { clampUserConcurrency } from "@/lib/concurrency-limits"
+import { isWikiVectorPageId } from "@/lib/wiki-vector-policy"
 import { wikiPageIdError } from "@/lib/wiki-page-id"
 
 // ── Error surfacing ──────────────────────────────────────────────────────
@@ -359,11 +360,12 @@ async function noteIncrementalVectorWrite(projectPath: string): Promise<void> {
 function enrichChunkForEmbedding(
   pageTitle: string,
   chunk: Chunk,
+  content: string,
 ): string {
   const parts: string[] = []
   if (pageTitle.trim().length > 0) parts.push(pageTitle.trim())
   if (chunk.headingPath.trim().length > 0) parts.push(chunk.headingPath.trim())
-  parts.push(chunk.text.trim())
+  parts.push(contextualizeWikiChunk(content, chunk.charStart, chunk.charEnd).trim())
   return parts.join("\n\n")
 }
 
@@ -385,12 +387,11 @@ async function pageEmbeddingFingerprint(title: string, content: string, cfg: Emb
 /** 单独记录配置版本，模型切换时整体重建，避免同一表混用不同向量空间。 */
 async function embeddingConfigFingerprint(cfg: EmbeddingConfig): Promise<string> {
   const signature = JSON.stringify({
-    // 切片改为原文连续范围；旧切片可能丢失空行，需在下次同步时重建。
-    pipeline: "wiki-ts-chunks-v2-source-spans",
+    // 完整小节装桶及结构拆分；策略版本变化时重建旧切片。
+    pipeline: "wiki-ts-chunks-v5-complete-sections-5000",
     endpoint: cfg.endpoint.trim(), model: cfg.model.trim(),
     outputDimensionality: cfg.outputDimensionality ?? null,
     maxChunkChars: cfg.maxChunkChars ?? 1000,
-    overlapChunkChars: cfg.overlapChunkChars ?? 200,
     extraHeaders: Object.entries(cfg.extraHeaders ?? {}).sort(([a], [b]) => a.localeCompare(b)),
   })
   return `ts-v1:${await sha256(signature)}`
@@ -429,7 +430,7 @@ async function preparePageEmbeddingRows(
 ): Promise<PageEmbeddingPreparation> {
   if (!cfg.enabled || !cfg.model) return { status: "empty" }
 
-  const chunks = chunkMarkdown(content, {
+  const chunks = chunkWikiMarkdown(content, {
     targetChars: cfg.maxChunkChars ?? 1000,
     overlapChars: cfg.overlapChunkChars ?? 200,
   })
@@ -439,7 +440,7 @@ async function preparePageEmbeddingRows(
   const tasks: Array<Promise<ChunkUpsertInput[]>> = []
   for (let offset = 0; offset < chunks.length; offset += batchSize) {
     const batch = chunks.slice(offset, offset + batchSize)
-    const texts = batch.map((chunk) => enrichChunkForEmbedding(title, chunk))
+    const texts = batch.map((chunk) => enrichChunkForEmbedding(title, chunk, content))
     tasks.push((async () => {
       const vectors = batch.length > 1 && supportsOpenAiCompatibleBatch(cfg)
         ? await schedule(() => fetchBatchEmbeddings(texts, cfg))
@@ -523,6 +524,7 @@ export async function embedPage(
     commit?: (write: () => Promise<void>) => Promise<boolean>
   },
 ): Promise<boolean> {
+  if (!isWikiVectorPageId(pageId)) return false
   const t0 = performance.now()
   const prepared = await preparePageEmbeddingRows(pageId, title, content, cfg)
 
@@ -686,10 +688,8 @@ async function embedAllPagesInner(
       if (node.is_dir && node.children) {
         walk(node.children)
       } else if (!node.is_dir && /\.md$/i.test(node.name)) {
-        const stem = node.name.replace(/\.md$/i, "")
-        if (!["index", "log", "overview", "purpose", "schema"].includes(stem)) {
-          mdFiles.push({ id: wikiPageIdFromPath(pp, node.path), path: node.path })
-        }
+        const id = wikiPageIdFromPath(pp, node.path)
+        if (isWikiVectorPageId(id)) mdFiles.push({ id, path: node.path })
       }
     }
   }
@@ -712,6 +712,12 @@ async function embedAllPagesInner(
       )
     }
     if (mdFiles.length === 0) {
+      // 排除规则收紧后，即使只剩配置文件，也要清理它们的历史向量。
+      const indexed = await invoke<IndexedPage[]>("vector_indexed_pages", { projectPath: pp, cfg })
+      const excluded = (indexed ?? []).filter((page) => !isWikiVectorPageId(page.pageId))
+      if (excluded.length > 0) {
+        await invoke("vector_prune_missing_pages", { projectPath: pp, pageIds: excluded.map((page) => page.pageId) })
+      }
       const existingChunks = await vectorCountChunks(pp).catch(() => 0)
       if (existingChunks > 0) {
         throwEmbeddingReindexError(
@@ -854,7 +860,7 @@ async function embedAllPagesInner(
       }
     }
     // 先识别删除和清空；没有可索引正文时直接清理，不能因配置变化陷入重建失败。
-    if (configChanged && changes.some((file) => chunkMarkdown(file.content, {
+    if (configChanged && changes.some((file) => chunkWikiMarkdown(file.content, {
       targetChars: cfg.maxChunkChars ?? 1000, overlapChars: cfg.overlapChunkChars ?? 200,
     }).length > 0)) {
       return await embedAllPagesInner(pp, cfg, onProgress, { clearExisting: true })

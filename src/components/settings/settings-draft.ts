@@ -1,3 +1,4 @@
+import { DEFAULT_MAX_CTX } from "@/lib/context-budget"
 /** 设置草稿统一从当前有效配置建立，界面只保存选中的参数分组。 */
 import { useWikiStore } from "@/stores/wiki-store"
 import { useChatStore } from "@/stores/chat-store"
@@ -45,7 +46,7 @@ export function initialDraft(
     customEndpoint: llm.customEndpoint,
     azureApiVersion: llm.azureApiVersion ?? "2024-10-21",
     azureModelFamily: llm.azureModelFamily ?? "auto",
-    maxContextSize: llm.maxContextSize ?? 204800,
+    maxContextSize: llm.maxContextSize ?? DEFAULT_MAX_CTX,
     apiMode: llm.apiMode,
     reasoning: llm.reasoning,
     ingestReasoning: llm.ingestReasoning,

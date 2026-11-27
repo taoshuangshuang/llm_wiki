@@ -4,6 +4,7 @@ import { disabledLlmConfig, resolveConfig } from "./preset-resolver"
 import { hasUsableLlm } from "@/lib/has-usable-llm"
 import type { LlmConfig } from "@/stores/wiki-store"
 import type { LlmPreset } from "./llm-presets"
+import { useWikiStore } from "@/stores/wiki-store"
 
 function fallbackConfig(overrides: Partial<LlmConfig> = {}): LlmConfig {
   return {
@@ -19,6 +20,17 @@ function fallbackConfig(overrides: Partial<LlmConfig> = {}): LlmConfig {
 }
 
 describe("resolveConfig", () => {
+  it("全局、项目与未保存的模型预设默认使用 512K，保留显式配置", () => {
+    expect(useWikiStore.getState().llmConfig.maxContextSize).toBe(524288)
+    expect(useWikiStore.getState().globalLlmConfig.maxContextSize).toBe(524288)
+    for (const preset of LLM_PRESETS) {
+      expect(resolveConfig(preset, undefined, fallbackConfig()).maxContextSize).toBe(524288)
+      expect(resolveConfig(preset, { maxContextSize: 65536 }, fallbackConfig()).maxContextSize).toBe(65536)
+    }
+    const custom: LlmPreset = { id: "custom", label: "Custom", provider: "custom" }
+    expect(resolveConfig(custom, undefined, fallbackConfig()).maxContextSize).toBe(524288)
+  })
+
   it("keeps DeepSeek presets aligned with the current V4 model list", () => {
     const deepseek = LLM_PRESETS.find((preset) => preset.id === "deepseek")
 
@@ -45,7 +57,7 @@ describe("resolveConfig", () => {
     const mimo = LLM_PRESETS.find((preset) => preset.id === "xiaomi-mimo")
 
     expect(mimo?.defaultModel).toBe("mimo-v2.5-pro")
-    expect(mimo?.suggestedContextSize).toBe(1000000)
+    expect(mimo?.suggestedContextSize).toBe(524288)
     expect(mimo?.baseUrl).toBe("https://api.xiaomimimo.com/v1")
     expect(mimo?.baseUrlByMode).toEqual({
       chat_completions: "https://token-plan-cn.xiaomimimo.com/v1",

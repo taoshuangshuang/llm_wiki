@@ -298,24 +298,25 @@ describe("long-source ingest planning", () => {
       .toBe(content.replace(/\s/g, ""))
   })
 
-  it("scales generation output tokens with the configured context window", () => {
-    expect(computeIngestGenerationMaxTokens(64_000)).toBe(8_192)
-    expect(computeIngestGenerationMaxTokens(128_000)).toBe(16_384)
-    expect(computeIngestGenerationMaxTokens(256_000)).toBe(24_576)
-    expect(computeIngestGenerationMaxTokens(1_000_000)).toBe(32_768)
-    expect(computeIngestAnalysisMaxTokens(64_000)).toBe(4_096)
-    expect(computeIngestAnalysisMaxTokens(128_000)).toBe(4_800)
-    expect(computeIngestAnalysisMaxTokens(256_000)).toBe(9_600)
-    expect(computeIngestAnalysisMaxTokens(512_000)).toBe(19_200)
-    expect(computeIngestAnalysisMaxTokens(1_000_000)).toBe(32_768)
-    expect(computeIngestReviewMaxTokens(1_000_000)).toBe(8_192)
+  it("各文本阶段输出最多 16,384 tokens，剩余空间不足时缩减", () => {
+    for (const context of [64_000, 128_000, 256_000, 1_000_000]) {
+      for (const input of [2_000, 20_000]) {
+        const expected = Math.min(16_384, Math.floor((context - input - 1024) / 4))
+        expect(computeIngestGenerationMaxTokens(context, input)).toBe(expected)
+        expect(computeIngestAnalysisMaxTokens(context, input)).toBe(expected)
+        expect(computeIngestReviewMaxTokens(context, input)).toBe(expected)
+      }
+    }
+    expect(computeIngestGenerationMaxTokens(undefined)).toBe(16_384)
+    expect(() => computeIngestGenerationMaxTokens(4096, 4096)).toThrow("Insufficient context capacity")
   })
 
   it("scales source budget from the configured context window instead of a fixed 50k cap", () => {
     const small = computeIngestSourceBudget(64_000, 8_000)
     const large = computeIngestSourceBudget(1_000_000, 8_000)
 
-    expect(small).toBeGreaterThan(20_000)
+    // 40% 留给输出，小窗口扣除固定材料和分析余量后更早触发分块。
+    expect(small).toBe(14_400)
     expect(large).toBeGreaterThan(200_000)
     expect(large).toBeLessThanOrEqual(300_000)
   })
@@ -342,5 +343,105 @@ describe("long-source ingest planning", () => {
     expect(chunks.some((chunk) => chunk.headingPath.includes("Section Two"))).toBe(true)
     expect(chunks[1].overlapBefore.length).toBeGreaterThan(0)
     expect(chunks[1].main.startsWith(chunks[0].main.slice(-200))).toBe(false)
+  })
+
+  it("keeps a table in one chunk instead of splitting it at the char budget", () => {
+    // 复现真实问题：PDF 提取出的伪标题 "## Page N" 不能当作小节边界，
+    // 否则同一张字段表会被页码行切成两半，后续分块就"看不到"自己的前半张表。
+    const table = [
+      "| 字段 | 含义 | 说明 |",
+      "|---|---|---|",
+      ...Array.from({ length: 60 }, (_, index) => `| f${index} | 含义${index} | 说明${index} |`),
+    ].join("\n")
+    const content = [
+      "# 8. 查询方案",
+      "",
+      "## Page 14",
+      "",
+      "8.2.4 查询方案关联（QueryJoin）",
+      "",
+      table,
+      "",
+      "## Page 15",
+      "",
+      "8.2.5 查询方案分组（QueryGroupby）",
+      "",
+      "分组只有 name 一个字段。",
+    ].join("\n")
+
+    const chunks = splitSourceIntoSemanticChunks(content, 1200, 80)
+    const firstRowChunk = chunks.findIndex((chunk) => chunk.main.includes("| f0 |"))
+    const lastRowChunk = chunks.findIndex((chunk) => chunk.main.includes("| f59 |"))
+    expect(firstRowChunk).toBeGreaterThanOrEqual(0)
+    expect(firstRowChunk).toBe(lastRowChunk)
+  })
+
+  it("still breaks an oversized single section instead of emitting one giant chunk", () => {
+    const content = ["# 巨大小节", "", "A".repeat(4000)].join("\n")
+    const chunks = splitSourceIntoSemanticChunks(content, 1200, 80)
+    expect(chunks.length).toBeGreaterThan(1)
+    expect(chunks.map((chunk) => chunk.main).join("").replace(/\s/g, ""))
+      .toBe(content.replace(/\s/g, ""))
+  })
+
+  it("treats bare numbered lines as section boundaries (PDF text has no # headings)", () => {
+    // PDF 抽取的正文把小节写成普通行："8.2.8 查询方案条件项（QueryCondition）"。
+    // 不识别它，8.2.8 的字段表就会和 8.2.9 粘成一块，切成两半后谁也读不全。
+    const opRows = Array.from({ length: 90 }, (_, index) => `op${index} 含义${index}`).join("\n")
+    const content = [
+      "8.2.7 查询方案条件组（QueryConditionGroup）",
+      "",
+      "op 操作符 and 并且，or 或者。",
+      "",
+      "8.2.8 查询方案条件项（QueryCondition）",
+      "",
+      "字段 含义 说明",
+      opRows,
+      "",
+      "8.2.9 公式表达式语法",
+      "",
+      "常量（const）",
+    ].join("\n")
+
+    const chunks = splitSourceIntoSemanticChunks(content, 1_000, 80)
+    const headChunk = chunks.findIndex((chunk) => chunk.main.includes("8.2.8 查询方案条件项"))
+    const tailChunk = chunks.findIndex((chunk) => chunk.main.includes("op89 含义89"))
+    expect(headChunk).toBeGreaterThanOrEqual(0)
+    // 8.2.8 的字段表不能与其标题分离到两块
+    expect(headChunk).toBe(tailChunk)
+    // 8.2.9 应在新块开头，而不是继续粘在 8.2.8 的表后面
+    const constChunk = chunks.findIndex((chunk) => chunk.main.includes("常量（const）"))
+    expect(constChunk).toBeGreaterThanOrEqual(0)
+    expect(constChunk).not.toBe(tailChunk)
+  })
+})
+
+describe("拆页与历史版本约束", () => {
+  it("injects page-splitting and legacy framing rules into the generation prompt", () => {
+    const prompt = buildGenerationPrompt("", "", "", "source.pdf")
+    expect(prompt).toContain("拆页门槛")
+    expect(prompt).toContain("历史版本定框")
+    expect(prompt).toContain("legacy")
+  })
+
+  it("lets different page types split when each clears the size threshold", () => {
+    const prompt = buildGenerationPrompt("", "", "", "source.pdf")
+    // schema 的 type 必须决定粒度：同一 type 才强制合并。
+    expect(prompt).toContain("同一 type 内容写在一页")
+    expect(prompt).toContain("不同 type 的内容按 schema 判断用途后可以各自成页")
+    expect(prompt).toContain("1000 个非空白字符")
+    expect(prompt).toContain("不为几百字单独建页")
+  })
+
+  it("injects the same limits into the chunk analysis prompt", () => {
+    const prompt = buildChunkAnalysisSystemPrompt("", "", "", "long source")
+    expect(prompt).toContain("拆页门槛")
+    expect(prompt).toContain("历史版本定框")
+  })
+
+  it("keeps version attribution when merging material from an older release", () => {
+    const prompt = buildPageMergeSystemPrompt()
+    expect(prompt).toContain("历史版本")
+    expect(prompt).toContain("版本 X")
   })
 })

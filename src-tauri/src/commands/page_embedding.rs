@@ -2,7 +2,7 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use walkdir::WalkDir;
 
@@ -15,7 +15,10 @@ use super::vectorstore::{self, ChunkUpsertInput};
 const DEFAULT_CHUNK_CHARS: usize = 1_000;
 const DEFAULT_OVERLAP_CHARS: usize = 200;
 const MIN_CHUNK_CHARS: usize = 64;
-const MAX_CHUNK_CHARS: usize = 32_000;
+const MAX_CHUNK_CHARS: usize = 5_000;
+// 桶达到目标后停止加入新小节；只有超过 5,000 字符才按结构进一步拆分。
+const WIKI_BUCKET_MAX_CHARS: usize = 5_000;
+const CHUNKER_VERSION: u32 = 5;
 const MAX_PAGE_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_PAGE_CHUNKS: usize = 512;
 const EMBEDDING_BATCH_SIZE: usize = 64;
@@ -112,14 +115,10 @@ pub async fn embed_wiki_page(
     })?;
     vectorstore::validate_page_id_for_v2(&page_id)
         .map_err(|err| PageEmbeddingError::new(PageEmbeddingErrorKind::InvalidRequest, err))?;
-    let page_stem = page_id.rsplit('/').next().unwrap_or(&page_id);
-    if matches!(
-        page_stem.to_ascii_lowercase().as_str(),
-        "index" | "log" | "overview"
-    ) {
+    if !is_wiki_vector_page_id(&page_id) {
         return Err(PageEmbeddingError::new(
             PageEmbeddingErrorKind::InvalidRequest,
-            "Aggregate wiki pages index.md, log.md, and overview.md are maintained by the app and are not vector-indexed",
+            "Wiki configuration, index, log, prompt, and media files are not vector-indexed",
         ));
     }
     let revision = format!("sha256:{:x}", Sha256::digest(content.as_bytes()));
@@ -171,7 +170,7 @@ pub async fn embed_wiki_page(
     // it complete so a timeout cannot remove the previous page index midway.
     let rows = tokio::time::timeout(
         PROVIDER_PHASE_TIMEOUT,
-        prepare_embedding_rows(&title, &chunks, &config),
+        prepare_embedding_rows(&title, &chunks, &content, &config),
     )
     .await
     .map_err(|_| {
@@ -218,6 +217,7 @@ fn validate_embedding_rows(rows: &[ChunkUpsertInput]) -> Result<(), PageEmbeddin
 async fn prepare_embedding_rows(
     title: &str,
     chunks: &[MarkdownChunk],
+    content: &str,
     config: &SearchEmbeddingConfig,
 ) -> Result<Vec<ChunkUpsertInput>, PageEmbeddingError> {
     // Build every vector before replacing the page in LanceDB. A provider
@@ -227,7 +227,7 @@ async fn prepare_embedding_rows(
         for batch in chunks.chunks(EMBEDDING_BATCH_SIZE) {
             let texts = batch
                 .iter()
-                .map(|chunk| enrich_chunk(&title, chunk))
+                .map(|chunk| enrich_chunk(&title, chunk, content))
                 .collect::<Vec<_>>();
             let embeddings = fetch_embedding_batch(&texts, &config)
                 .await
@@ -244,7 +244,7 @@ async fn prepare_embedding_rows(
         }
     } else {
         for (index, chunk) in chunks.iter().enumerate() {
-            let embedding_text = enrich_chunk(&title, chunk);
+            let embedding_text = enrich_chunk(&title, chunk, content);
             let embedding = fetch_embedding_with_retry(&embedding_text, &config, 3)
                 .await
                 .map_err(|err| PageEmbeddingError::new(PageEmbeddingErrorKind::Provider, err))?;
@@ -266,12 +266,12 @@ fn chunk_row(index: usize, chunk: &MarkdownChunk, embedding: Vec<f32>) -> ChunkU
 fn embedding_fingerprint(revision: &str, config: &SearchEmbeddingConfig) -> String {
     let signature = serde_json::json!({
         "revision": revision,
+        "chunkerVersion": CHUNKER_VERSION,
         "endpoint": config.endpoint.trim(),
         "model": config.model.trim(),
         "outputDimensionality": config.output_dimensionality,
         "extraHeaders": config.extra_headers,
         "maxChunkChars": config.max_chunk_chars.unwrap_or(DEFAULT_CHUNK_CHARS),
-        "overlapChunkChars": config.overlap_chunk_chars.unwrap_or(DEFAULT_OVERLAP_CHARS),
     });
     format!(
         "sha256:{:x}",
@@ -292,6 +292,31 @@ pub(crate) fn matching_current_backend_revision(
     let Ok(content) = fs::read_to_string(path) else { return None; };
     let revision = format!("sha256:{:x}", Sha256::digest(content.as_bytes()));
     (embedding_fingerprint(&revision, config) == fingerprint).then_some(revision)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WikiVectorPolicy {
+    excluded_page_names: Vec<String>,
+    excluded_directories: Vec<String>,
+}
+
+/// 与前端读取同一份保留名称清单，排除配置和结构文件，保留讲解配置的知识页。
+pub(crate) fn is_wiki_vector_page_id(page_id: &str) -> bool {
+    static POLICY: std::sync::OnceLock<WikiVectorPolicy> = std::sync::OnceLock::new();
+    let policy = POLICY.get_or_init(|| {
+        serde_json::from_str(include_str!("../../../src/lib/wiki-vector-policy.json"))
+            .expect("Invalid bundled wiki vector policy")
+    });
+    let normalized = page_id.replace('\\', "/").to_lowercase();
+    let parts: Vec<_> = normalized.split('/').collect();
+    if parts.iter().any(|part| part.is_empty() || part.starts_with('.')) {
+        return false;
+    }
+    let name = parts[parts.len() - 1];
+    !policy.excluded_page_names.iter().any(|item| item == name)
+        && !parts[..parts.len() - 1].iter()
+            .any(|part| policy.excluded_directories.iter().any(|item| item == part))
 }
 
 fn vector_page_id(normalized_path: &str) -> Option<String> {
@@ -498,7 +523,10 @@ fn leading_frontmatter(content: &str) -> Option<&str> {
 }
 
 fn strip_frontmatter(content: &str) -> &str {
-    let Some(rest) = content.strip_prefix("---\n") else {
+    let Some(rest) = content
+        .strip_prefix("---\n")
+        .or_else(|| content.strip_prefix("---\r\n"))
+    else {
         return content;
     };
     let Some((end, close_len)) = find_frontmatter_close(rest) else {
@@ -522,9 +550,40 @@ fn find_frontmatter_close(rest: &str) -> Option<(usize, usize)> {
 // The regular ingest pipeline uses src/lib/text-chunker.ts. Keep heading,
 // frontmatter, fenced-block, table, overlap, and Unicode behavior aligned when
 // changing either implementation.
-fn chunk_markdown(content: &str, target_chars: usize, overlap_chars: usize) -> Vec<MarkdownChunk> {
-    let normalized = content.replace("\r\n", "\n");
-    let body = strip_frontmatter(&normalized);
+fn chunk_markdown(content: &str, target_chars: usize, _overlap_chars: usize) -> Vec<MarkdownChunk> {
+    let body = strip_frontmatter(content);
+    let target = target_chars.clamp(1, WIKI_BUCKET_MAX_CHARS);
+    let mut buckets: Vec<MarkdownChunk> = Vec::new();
+    let mut search_from = 0;
+    let mut bucket_start = 0;
+    for section in chunk_sections(body) {
+        let start = search_from + body[search_from..].find(&section.text)
+            .expect("Wiki section must be a continuous source span");
+        let end = start + section.text.len();
+        if let Some(previous) = buckets.last_mut().filter(|chunk| chunk.text.chars().count() < target) {
+            previous.text = body[bucket_start..end].to_string();
+            previous.heading_path = common_heading_path(&previous.heading_path, &section.heading_path);
+        } else {
+            bucket_start = start;
+            buckets.push(section);
+        }
+        search_from = end;
+    }
+    buckets.into_iter().flat_map(|bucket| {
+        if bucket.text.chars().count() <= WIKI_BUCKET_MAX_CHARS { return vec![bucket]; }
+        split_large_wiki_bucket(&bucket.text).into_iter().map(|(start, end)| MarkdownChunk {
+            text: bucket.text[start..end].to_string(), heading_path: bucket.heading_path.clone(),
+        }).collect()
+    }).collect()
+}
+
+fn common_heading_path(left: &str, right: &str) -> String {
+    left.split(" > ").zip(right.split(" > "))
+        .take_while(|(left, right)| left == right)
+        .map(|(part, _)| part).collect::<Vec<_>>().join(" > ")
+}
+
+fn chunk_sections(body: &str) -> Vec<MarkdownChunk> {
     let mut chunks = Vec::new();
     let mut heading_stack: Vec<(usize, String)> = Vec::new();
     let mut heading_path = String::new();
@@ -533,23 +592,20 @@ fn chunk_markdown(content: &str, target_chars: usize, overlap_chars: usize) -> V
     let flush = |section: &mut String, heading_path: &str, chunks: &mut Vec<MarkdownChunk>| {
         let text = section.trim();
         if !text.is_empty() {
-            for piece in split_preserving_atomic_blocks(text, target_chars, overlap_chars) {
-                chunks.push(MarkdownChunk {
-                    text: piece,
-                    heading_path: heading_path.to_string(),
-                });
-            }
+            chunks.push(MarkdownChunk { text: text.to_string(), heading_path: heading_path.to_string() });
         }
         section.clear();
     };
 
     let mut open_fence: Option<(char, usize)> = None;
-    for line in body.lines() {
+    for raw_line in body.split_inclusive('\n') {
+        let line = raw_line.trim_end_matches(['\r', '\n']);
         let trimmed = line.trim_start();
         if let Some((marker, width)) = fence_marker(trimmed) {
             match open_fence {
                 None => open_fence = Some((marker, width)),
-                Some((open, open_width)) if open == marker && width >= open_width => {
+                Some((open, open_width)) if open == marker && width >= open_width
+                    && trimmed.trim_end().chars().all(|ch| ch == marker) => {
                     open_fence = None
                 }
                 Some(_) => {}
@@ -561,7 +617,12 @@ fn chunk_markdown(content: &str, target_chars: usize, overlap_chars: usize) -> V
             None
         };
         if let Some((level, title)) = heading {
-            flush(&mut section, &heading_path, &mut chunks);
+            // 纯页标题并入第一个主题，避免单独输出无正文的向量块。
+            let heading_only = section.lines()
+                .all(|line| line.trim().is_empty() || parse_heading(line).is_some());
+            if !heading_only {
+                flush(&mut section, &heading_path, &mut chunks);
+            }
             heading_stack.retain(|(existing, _)| *existing < level);
             heading_stack.push((level, title.to_string()));
             heading_path = heading_stack
@@ -570,91 +631,114 @@ fn chunk_markdown(content: &str, target_chars: usize, overlap_chars: usize) -> V
                 .collect::<Vec<_>>()
                 .join(" > ");
         }
-        if !section.is_empty() {
-            section.push('\n');
-        }
-        section.push_str(line);
+        section.push_str(raw_line);
     }
     flush(&mut section, &heading_path, &mut chunks);
     chunks
 }
 
-fn split_preserving_atomic_blocks(
-    text: &str,
-    target_chars: usize,
-    overlap_chars: usize,
-) -> Vec<String> {
-    let lines = text.lines().collect::<Vec<_>>();
-    let mut chunks = Vec::new();
-    let mut normal = Vec::new();
-    let mut index = 0usize;
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WikiBlockKind { Text, Code, Table }
 
-    let flush_normal = |normal: &mut Vec<&str>, chunks: &mut Vec<String>| {
-        if normal.is_empty() {
-            return;
+struct WikiBlock { start: usize, end: usize, kind: WikiBlockKind }
+
+/// 围栏与表格作为结构单元，所有偏移均指向原文，保留 CRLF 和空白。
+fn wiki_blocks(text: &str) -> Vec<WikiBlock> {
+    let mut offset = 0;
+    let lines: Vec<_> = text.split_inclusive('\n').map(|line| {
+        let start = offset; offset += line.len(); (start, line)
+    }).collect();
+    let mut blocks = Vec::new();
+    let mut i = 0;
+    while i < lines.len() {
+        let start = i;
+        let kind;
+        if let Some((marker, width)) = fence_marker(lines[i].1) {
+            kind = WikiBlockKind::Code;
+            i += 1;
+            while i < lines.len() {
+                let value = lines[i].1.trim();
+                i += 1;
+                if value.chars().count() >= width && value.chars().all(|ch| ch == marker) { break; }
+            }
+        } else if lines[i].1.trim_start().starts_with('|') {
+            kind = WikiBlockKind::Table;
+            while i < lines.len() && lines[i].1.trim_start().starts_with('|') { i += 1; }
+        } else {
+            kind = WikiBlockKind::Text;
+            i += 1;
+            while i < lines.len() && fence_marker(lines[i].1).is_none()
+                && !lines[i].1.trim_start().starts_with('|') { i += 1; }
         }
-        chunks.extend(split_with_overlap(
-            &normal.join("\n"),
-            target_chars,
-            overlap_chars,
-        ));
-        normal.clear();
-    };
+        blocks.push(WikiBlock { start: lines[start].0,
+            end: if i < lines.len() { lines[i].0 } else { text.len() }, kind });
+    }
+    blocks
+}
 
-    while index < lines.len() {
-        if let Some((marker, width)) = fence_marker(lines[index]) {
-            flush_normal(&mut normal, &mut chunks);
-            let start = index;
-            index += 1;
-            while index < lines.len() {
-                let is_close =
-                    fence_marker(lines[index]).is_some_and(|(candidate, candidate_width)| {
-                        candidate == marker && candidate_width >= width
-                    });
-                index += 1;
-                if is_close {
-                    break;
+fn wiki_line_ranges(text: &str, limit: usize) -> Vec<(usize, usize)> {
+    let mut ranges = Vec::new();
+    let mut start = 0;
+    while start < text.len() {
+        let mut end = text[start..].char_indices().nth(limit)
+            .map(|(offset, _)| start + offset).unwrap_or(text.len());
+        if end < text.len() {
+            if let Some(offset) = text[start..end].rfind('\n') { end = start + offset + 1; }
+        }
+        ranges.push((start, end)); start = end;
+    }
+    ranges
+}
+
+fn split_large_wiki_bucket(text: &str) -> Vec<(usize, usize)> {
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    for block in wiki_blocks(text) {
+        let value = &text[block.start..block.end];
+        let pieces = if value.chars().count() > WIKI_BUCKET_MAX_CHARS {
+            wiki_line_ranges(value, 4500).into_iter()
+                .map(|(start, end)| (block.start + start, block.start + end)).collect()
+        } else { vec![(block.start, block.end)] };
+        for piece in pieces {
+            if let Some(previous) = ranges.last_mut()
+                .filter(|previous| text[previous.0..piece.1].chars().count() <= WIKI_BUCKET_MAX_CHARS) {
+                previous.1 = piece.1;
+            } else { ranges.push(piece); }
+        }
+    }
+    ranges
+}
+
+/// 补充上下文只用于 embedding 与证据展示，不改变保存的原文片段和来源行号。
+pub(crate) fn contextualize_wiki_chunk(content: &str, text: &str) -> String {
+    let Some(start) = content.find(text) else { return text.to_string(); };
+    let end = start + text.len();
+    let mut prefix = Vec::new();
+    let mut suffix = Vec::new();
+    for block in wiki_blocks(content) {
+        if block.end <= start || block.start >= end || block.kind == WikiBlockKind::Text { continue; }
+        let lines: Vec<_> = content[block.start..block.end].split('\n').collect();
+        if block.kind == WikiBlockKind::Code {
+            if start > block.start { prefix.push(lines[0].trim().to_string()); }
+            let (marker, width) = fence_marker(lines[0]).unwrap();
+            let closing = marker.to_string().repeat(width);
+            if end < block.end && !text.trim_end().ends_with(&closing) { suffix.insert(0, closing); }
+        }
+        let header_index = usize::from(block.kind == WikiBlockKind::Code);
+        if let Some(header) = lines.get(header_index).filter(|line| line.split('|').count() >= 3) {
+            let header_start = block.start + if header_index == 1 { lines[0].len() + 1 } else { 0 };
+            if start > header_start {
+                prefix.push(header.trim_end().to_string());
+                if let Some(separator) = lines.get(header_index + 1)
+                    .filter(|line| line.contains('-') && line.chars().all(|ch| ch.is_whitespace() || "|:-".contains(ch))) {
+                    prefix.push(separator.trim_end().to_string());
                 }
             }
-            push_atomic_chunk(&mut chunks, lines[start..index].join("\n"));
-            continue;
         }
-
-        if lines[index].trim_start().starts_with('|') {
-            flush_normal(&mut normal, &mut chunks);
-            let start = index;
-            while index < lines.len() && lines[index].trim_start().starts_with('|') {
-                index += 1;
-            }
-            push_atomic_chunk(&mut chunks, lines[start..index].join("\n"));
-            continue;
-        }
-
-        normal.push(lines[index]);
-        index += 1;
     }
-    flush_normal(&mut normal, &mut chunks);
-    chunks
-        .into_iter()
-        .filter(|chunk| !chunk.trim().is_empty())
-        .collect()
+    prefix.push(text.to_string()); prefix.extend(suffix); prefix.join("\n")
 }
 
-fn push_atomic_chunk(chunks: &mut Vec<String>, chunk: String) {
-    if chunk.chars().count() <= MAX_CHUNK_CHARS {
-        chunks.push(chunk);
-    } else {
-        // Preserve ordinary code/table blocks as a unit, but never send an
-        // unbounded payload to an embedding provider.
-        chunks.extend(split_with_overlap(
-            &chunk,
-            MAX_CHUNK_CHARS,
-            DEFAULT_OVERLAP_CHARS,
-        ));
-    }
-}
-
-fn fence_marker(line: &str) -> Option<(char, usize)> {
+pub(crate) fn fence_marker(line: &str) -> Option<(char, usize)> {
     let trimmed = line.trim_start();
     let marker = trimmed.chars().next()?;
     if marker != '`' && marker != '~' {
@@ -673,44 +757,9 @@ fn parse_heading(line: &str) -> Option<(usize, &str)> {
     (!title.is_empty()).then_some((hashes, title))
 }
 
-fn split_with_overlap(text: &str, target_chars: usize, overlap_chars: usize) -> Vec<String> {
-    let chars: Vec<char> = text.chars().collect();
-    if chars.len() <= target_chars {
-        return vec![text.to_string()];
-    }
-    let mut out = Vec::new();
-    let mut start = 0usize;
-    while start < chars.len() {
-        let hard_end = (start + target_chars).min(chars.len());
-        let end = if hard_end < chars.len() {
-            (start + target_chars / 2..hard_end)
-                .rev()
-                .find(|index| {
-                    chars[*index].is_whitespace()
-                        || matches!(
-                            chars[*index],
-                            '。' | '！' | '？' | '.' | '!' | '?' | ';' | '；'
-                        )
-                })
-                .map(|index| index + 1)
-                .unwrap_or(hard_end)
-        } else {
-            hard_end
-        };
-        let piece: String = chars[start..end].iter().collect();
-        if !piece.trim().is_empty() {
-            out.push(piece.trim().to_string());
-        }
-        if end == chars.len() {
-            break;
-        }
-        start = end.saturating_sub(overlap_chars).max(start + 1);
-    }
-    out
-}
-
-fn enrich_chunk(title: &str, chunk: &MarkdownChunk) -> String {
-    [title.trim(), chunk.heading_path.trim(), chunk.text.trim()]
+fn enrich_chunk(title: &str, chunk: &MarkdownChunk, content: &str) -> String {
+    let contextual = contextualize_wiki_chunk(content, &chunk.text);
+    [title.trim(), chunk.heading_path.trim(), contextual.trim()]
         .into_iter()
         .filter(|part| !part.is_empty())
         .collect::<Vec<_>>()
@@ -786,7 +835,7 @@ mod tests {
     fn chunker_strips_crlf_frontmatter_and_preserves_heading_context() {
         let input =
             "---\r\ntitle: 测试页面\r\n---\r\n# 第一章\r\n\r\n内容一。\r\n## 第二节\r\n内容二。";
-        let chunks = chunk_markdown(input, 64, 8);
+        let chunks = chunk_sections(strip_frontmatter(input));
         assert_eq!(extract_title(input, "fallback"), "测试页面");
         assert!(chunks.iter().all(|chunk| !chunk.text.contains("title:")));
         assert!(chunks
@@ -797,23 +846,109 @@ mod tests {
             .any(|chunk| chunk.heading_path.contains("## 第二节")));
     }
 
-    #[test]
-    fn cjk_hard_split_uses_character_boundaries_and_overlap() {
-        let text = "中文内容用于验证字符边界不会发生截断异常。".repeat(20);
-        let chunks = split_with_overlap(&text, 64, 8);
-        assert!(chunks.len() > 1);
-        assert!(chunks.iter().all(|chunk| chunk.chars().count() <= 64));
-        for pair in chunks.windows(2) {
-            let suffix: String = pair[0]
-                .chars()
-                .rev()
-                .take(8)
-                .collect::<Vec<_>>()
-                .into_iter()
-                .rev()
-                .collect();
-            assert!(pair[1].starts_with(&suffix));
+    #[tokio::test]
+    async fn structural_and_configuration_pages_are_rejected_before_embedding() {
+        let root = project();
+        for name in ["index", "SCHEMA", "purpose", "page-rules", "INGEST_PROMPTS", "README"] {
+            let path = format!("wiki/{name}.md");
+            fs::write(root.join(&path), "配置或目录正文").unwrap();
+            let error = embed_wiki_page(root.to_str().unwrap(), &path, embedding_config("model"), false)
+                .await.unwrap_err();
+            assert_eq!(error.kind, PageEmbeddingErrorKind::InvalidRequest);
+            assert!(error.message.contains("not vector-indexed"));
         }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn vector_policy_excludes_control_files_but_keeps_configuration_knowledge() {
+        for id in ["index", "nested/INDEX", "log", "schema", "purpose", "business-modules",
+            "prompts/generate", "media/caption", ".llm-wiki/config", "nested/.cache/page"] {
+            assert!(!is_wiki_vector_page_id(id), "{id}");
+        }
+        for id in ["concepts/领域schema公共配置", "cases/配置迁移失败", "sources/原始说明"] {
+            assert!(is_wiki_vector_page_id(id), "{id}");
+        }
+    }
+
+    #[test]
+    fn complete_section_can_take_bucket_past_target() {
+        let first = format!("## A\n{}", "甲".repeat(895));
+        let second = format!("## B\n{}", "乙".repeat(795));
+        let content = format!("{first}\n{second}\n## C\n短结论");
+        let chunks = chunk_markdown(&content, 1000, 200);
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks[0].text.chars().count(), 1701);
+        assert!(chunks[0].text.contains(&second));
+        assert!(chunks[1].text.contains("## C"));
+    }
+
+    #[test]
+    fn individual_sections_up_to_5000_are_not_split() {
+        for size in [1001, 2001, 5000] {
+            let content = format!("## A\n{}", "字".repeat(size - 5));
+            let chunks = chunk_markdown(&content, 1000, 0);
+            assert_eq!(chunks.len(), 1);
+            assert_eq!(chunks[0].text, content);
+        }
+    }
+
+    #[test]
+    fn oversized_buckets_split_at_complete_fence_boundaries() {
+        let a = format!("```json\n{}\n```", "甲".repeat(2800));
+        let b = format!("```sql\n{}\n```", "乙".repeat(2800));
+        let content = format!("## 示例\n说明\n{a}\n{b}");
+        let chunks = chunk_markdown(&content, 1000, 0);
+        assert!(chunks.len() > 1);
+        assert!(chunks.iter().any(|chunk| chunk.text.contains(&a)));
+        assert!(chunks.iter().any(|chunk| chunk.text.contains(&b)));
+        assert!(chunks.iter().all(|chunk| content.contains(&chunk.text)));
+    }
+
+    #[test]
+    fn oversized_fenced_tables_keep_raw_spans_and_receive_context() {
+        for eol in ["\n", "\r\n"] {
+            let mut lines = vec!["## 表格".to_string(), "```text".into(), "name|type|tenant".into()];
+            for index in 0..100 { lines.push(format!("item{index}|{}|0", "甲".repeat(100))); }
+            lines.push("```".into());
+            let content = lines.join(eol);
+            let chunks = chunk_markdown(&content, 1000, 200);
+            assert!(chunks.len() > 1);
+            for chunk in &chunks {
+                assert!(chunk.text.chars().count() <= 5000);
+                assert!(content.contains(&chunk.text));
+                let enriched = contextualize_wiki_chunk(&content, &chunk.text);
+                assert!(enriched.contains("name|type|tenant"));
+                assert_eq!(enriched.matches("```").count(), 2);
+            }
+            let actual: String = chunks.iter().flat_map(|chunk| chunk.text.chars()).filter(|ch| !ch.is_whitespace()).collect();
+            assert_eq!(actual, content.chars().filter(|ch| !ch.is_whitespace()).collect::<String>());
+        }
+    }
+
+    #[test]
+    fn language_fence_inside_code_does_not_close_the_block() {
+        let content = format!("# 页面\n## SQL\n```sql\n```sql\n## fake\n{}\n```\n## 结论\n完成", "字".repeat(1600));
+        let chunks = chunk_markdown(&content, 1000, 0);
+        assert!(chunks.iter().all(|chunk| !chunk.heading_path.contains("fake")));
+        assert!(chunks.iter().any(|chunk| chunk.text.contains("## fake")));
+    }
+
+    #[test]
+    fn target_configuration_is_effective_without_overlapping_source() {
+        let content = format!("## A\n{}\n## B\n{}", "字".repeat(1200), "字".repeat(1200));
+        assert_eq!(chunk_markdown(&content, 1000, 200).len(), 2);
+        assert_eq!(chunk_markdown(&content, 2000, 200).len(), 1);
+        assert_eq!(chunk_markdown(&content, 1000, 200), chunk_markdown(&content, 1000, 0));
+    }
+
+    #[test]
+    fn long_unicode_line_splits_without_cutting_characters() {
+        let text = "😀".repeat(11000);
+        let ranges = wiki_line_ranges(&text, 4500);
+        let joined: String = ranges.iter().map(|(start, end)| &text[*start..*end]).collect();
+        assert_eq!(joined, text);
+        assert!(ranges.iter().all(|(start, end)| text[*start..*end].chars().count() <= 4500));
     }
 
     #[test]
@@ -866,10 +1001,10 @@ mod tests {
         );
         let input = format!("# Page\n\nBefore text.\n\n{code}\n\n{table}\n\nAfter text.");
 
-        let chunks = chunk_markdown(&input, 64, 8);
+        let chunks = chunk_markdown(&input, 1000, 0);
 
-        assert!(chunks.iter().any(|chunk| chunk.text.trim() == code.trim()));
-        assert!(chunks.iter().any(|chunk| chunk.text.trim() == table.trim()));
+        assert!(chunks.iter().any(|chunk| chunk.text.contains(code.trim())));
+        assert!(chunks.iter().any(|chunk| chunk.text.contains(table.trim())));
         assert_eq!(
             chunks
                 .iter()
@@ -894,7 +1029,7 @@ mod tests {
         assert!(chunks.len() > 1);
         assert!(chunks
             .iter()
-            .all(|chunk| chunk.text.chars().count() <= MAX_CHUNK_CHARS));
+            .all(|chunk| chunk.text.chars().count() <= WIKI_BUCKET_MAX_CHARS));
     }
 
     #[test]

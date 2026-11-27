@@ -31,8 +31,10 @@ use super::workspace::{agent_workspace_display, AGENT_WORKSPACE_DIR};
 // These limits are intentionally enforced in the backend Agent rather than the
 // React UI. API and MCP callers bypass the UI, so safety and cost boundaries
 // must live here.
-const DEFAULT_CHAT_SEARCH_RESULTS: usize = 5;
-const MAX_CHAT_SEARCH_RESULTS: usize = 10;
+// 页数直接决定证据覆盖：实测 topK=5 只覆盖 1/3 的必要证据页，topK=10 到 0.78，
+// 16 才覆盖全部。默认取 10 是体积与覆盖的折中（紧凑渲染约 12k 字符），上限放到 16。
+const DEFAULT_CHAT_SEARCH_RESULTS: usize = 10;
+const MAX_CHAT_SEARCH_RESULTS: usize = 16;
 const MAX_IMAGES_PER_TURN: usize = 5;
 const MAX_IMAGE_BASE64_BYTES: usize = 7 * 1024 * 1024;
 const MAX_AGENT_TOOL_ITERATIONS: usize = 30;
@@ -667,8 +669,8 @@ impl AgentRuntime {
             match wiki_search {
                 Ok(search) => {
                     if let Some(retrieval) = search.retrieval.as_ref() {
-                        retrieval_parts.push(format!("Wiki retrieval execution: {}", retrieval.get("execution").unwrap_or(retrieval)));
-                        retrieval_parts.push(format!("Wiki retrieval status: {}. Disabled, failed or partial retrieval must not be described as an exhaustive no-match.", retrieval["status"]));
+                        // 状态语义必须保留：部分或失败的检索不能被描述成「确实没有匹配」。
+                        retrieval_parts.push(format!("Wiki retrieval status: {}. Disabled, failed or partial retrieval must not be described as an exhaustive no-match.", retrieval_brief(retrieval)));
                     }
                     check_cancel(cancellation.as_ref())?;
                     let search_refs = search.references;
@@ -2346,7 +2348,8 @@ impl AgentRuntime {
                     .count();
                 Ok(format!(
                     "{count} result(s), {added} new, mode={}, tokenHits={}, vectorHits={}, graphHits={}, retrieval={}",
-                    search.mode, search.token_hits, search.vector_hits, search.graph_hits, search.retrieval.as_ref().map(|result| result.to_string()).unwrap_or_default()
+                    search.mode, search.token_hits, search.vector_hits, search.graph_hits,
+                    search.retrieval.as_ref().map(retrieval_brief).unwrap_or_default()
                 ))
             }
             "source.search" | "graph.search" | "web.search" | "anytxt.search" => {
@@ -2699,13 +2702,28 @@ fn read_active_skill_file(skills: &[AgentSkill], input: &Value) -> Result<Value,
     }))
 }
 
+/// 检索摘要只报告状态与预算，不重复下发 evidence/relations；正文证据已由 references 通道提供。
+fn retrieval_brief(retrieval: &Value) -> String {
+    let execution = retrieval.get("execution").unwrap_or(&Value::Null);
+    let channels: serde_json::Map<String, Value> = execution["channelStates"].as_array().into_iter().flatten()
+        .filter_map(|state| Some((state["channel"].as_str()?.to_string(), state["status"].clone())))
+        .collect();
+    json!({
+        "status": retrieval["status"],
+        "evidence": retrieval["evidence"].as_array().map_or(0, Vec::len),
+        "channels": channels,
+        "warnings": execution["warnings"],
+        "budgetReached": execution["budgetReached"],
+    }).to_string()
+}
+
 /// 新检索结果携带执行状态；兼容旧工具和会话中保存的数组格式。
 fn parse_scoped_search_result(value: Value) -> Result<(Vec<AgentReference>, String), String> {
     if value.is_array() {
         return serde_json::from_value(value).map(|references| (references, "legacy result".into())).map_err(|error| error.to_string());
     }
     let references = serde_json::from_value(value["references"].clone()).map_err(|error| error.to_string())?;
-    Ok((references, value["retrieval"].to_string()))
+    Ok((references, retrieval_brief(&value["retrieval"])))
 }
 
 fn resolve_skill_read_target<'a>(

@@ -15,6 +15,31 @@ beforeEach(() => {
   })
 })
 
+it.each([128_000, 524_288, 1_000_000])("上下文 %i 的核对输出随实际输入变化，不受候选数量公式限制", async (maxContextSize) => {
+  const pages = [{ path: "wiki/concepts/既有页.md", content: "旧正文" }]
+  output = JSON.stringify({ decisions: pages.map(({ path }) => ({ path, verdict: "different" })) })
+  const config = { ...useWikiStore.getState().llmConfig, maxContextSize }
+  let previous = Infinity
+  for (const incoming of ["# 新主题", "# 新主题\n" + "正文".repeat(5_000)]) {
+    await selectIngestPageTarget(config, incoming, pages, "核对主题")
+    const call = vi.mocked(streamChat).mock.lastCall!
+    const inputChars = call[1].reduce((sum, message) => sum + String(message.content).length, 0)
+    const tokens = call[4]!.max_tokens!
+    expect(tokens).toBe(Math.min(16_384, Math.floor((maxContextSize - inputChars - 1024) / 4)))
+    expect(tokens).toBeLessThanOrEqual(previous)
+    expect(call[4]!.reasoning).toEqual({ mode: "off" })
+    previous = tokens
+  }
+})
+
+it("容量不足属于执行失败，不调用模型或伪装为主题不确定", async () => {
+  vi.mocked(streamChat).mockClear()
+  await expect(selectIngestPageTarget(
+    { ...useWikiStore.getState().llmConfig, maxContextSize: 4096 }, "正文".repeat(3000), candidates, "核对主题",
+  )).rejects.toThrow("Insufficient context capacity")
+  expect(streamChat).not.toHaveBeenCalled()
+})
+
 it.each([
   ["非 JSON", "模型未按约定输出", "原始响应：\n模型未按约定输出"],
   ["空响应", "", "（空响应）"],

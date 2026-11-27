@@ -12,6 +12,12 @@ pub mod evidence;
 
 const DEFAULT_RESULTS: usize = 20;
 const RRF_K: f64 = 60.0;
+/// 单次检索最多展开的证据块数；含标题候选之外的所有页面。
+const MAX_EVIDENCE_CHUNKS: usize = 16;
+/// 单页最多贡献的证据段数；放宽总块数后必须限页，否则一页仍会吃掉多个名额。
+const MAX_RANGES_PER_PAGE: usize = 2;
+/// 向量通道候选上限，须不小于证据块上限，否则下游名额无法兑现。
+const VECTOR_CANDIDATES: usize = 32;
 const FILENAME_EXACT_BONUS: f64 = 200.0;
 const PHRASE_IN_TITLE_BONUS: f64 = 50.0;
 const PHRASE_IN_CONTENT_PER_OCC: f64 = 20.0;
@@ -21,6 +27,63 @@ const CONTENT_TOKEN_WEIGHT: f64 = 1.0;
 const SNIPPET_CONTEXT: usize = 80;
 const SEARCH_EMBEDDING_TIMEOUT_SECS: u64 = 8;
 const MAX_SEARCH_FILES: usize = 10_000;
+
+/// 融合时的通道权重：向量与关键词是内容匹配主信号，图谱与索引页只是导航弱信号。
+/// indexPage 的候选来自 index.md 链接行的词面重叠，与内容通道同权会把双票噪音顶到必要页之前。
+fn channel_weight(channel: &str) -> f64 {
+    match channel {
+        "indexPage" => 0.3,
+        "graph" => 0.6,
+        _ => 1.0,
+    }
+}
+
+/// 关系投影：去掉 sha256 标识、null 锚点和默认状态，只保留回答需要的来源页、方向与链接原文。
+/// 全量 relations 曾被复制进每个结果，单页就带 4–6 万字符，把 agent 的上下文预算占满。
+fn project_relation(edge: &Value) -> Value {
+    let mut projected = serde_json::Map::new();
+    for key in ["fromPath", "toPath", "targetText", "nearbyText", "kind"] {
+        if let Some(value) = edge.get(key).filter(|value| !value.is_null()) {
+            projected.insert(key.to_string(), value.clone());
+        }
+    }
+    // 绝大多数边都是 resolved 且未参与召回，默认值不携带。
+    if let Some(resolution) = edge["resolution"].as_str().filter(|value| *value != "resolved") {
+        projected.insert("resolution".into(), json!(resolution));
+    }
+    if edge["usedForRecall"].as_bool() == Some(true) {
+        projected.insert("usedForRecall".into(), json!(true));
+    }
+    Value::Object(projected)
+}
+
+/// 每页最多随附的关系条数；带正文链接原文的边优先，纯 related 列表项只作补充。
+const MAX_RELATIONS_PER_PAGE: usize = 12;
+
+/// 一个结果只携带与本页相邻的边；别的页之间的链接与本页证据无关。
+/// 按信息量取前 12 条：有 `nearbyText` 的 wikilink 能说明引用语境，frontmatter 里的 related 只有目标名。
+fn page_relations(relations: &[Value], path: &str) -> Vec<Value> {
+    let mut selected: Vec<&Value> = relations
+        .iter()
+        .filter(|edge| edge["fromPath"] == path || edge["toPath"] == path)
+        .collect();
+    selected.sort_by_key(|edge| (
+        edge["nearbyText"].is_null() as u8,
+        (edge["kind"] != "wikilink") as u8,
+        edge["fromPath"].as_str().filter(|from| *from != path).map(str::to_string),
+    ));
+    selected.into_iter().take(MAX_RELATIONS_PER_PAGE).map(project_relation).collect()
+}
+
+/// 随页证据内联了完整关系对象，relationIds 这层索引就没有指向目标了，不再重复下发。
+/// 顶层 retrieval.evidence 仍保留 relationIds，供审阅合并按 id 去重。
+fn page_evidence(entry: &Value) -> Value {
+    let mut projected = entry.clone();
+    if let Some(object) = projected.as_object_mut() {
+        object.remove("relationIds");
+    }
+    projected
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -421,15 +484,31 @@ pub async fn search_with_evidence(
     let mut token_hits = 0;
     let mut vector_hits = 0;
     let mut graph_hits = 0;
-    for entry in result["evidence"].as_array().into_iter().flatten().take(top_k.clamp(1, 8)) {
+    let relations = result["relations"].as_array().cloned().unwrap_or_default();
+    // 证据块先按页折叠，再按页截断：旧写法 `take(limit)` 作用在证据块上，单页两段就吃掉两个名额，
+    // 于是 topK=10 只给 6–8 页、聊天默认 topK=5 只给 4 页，P0 放宽的证据块上限在下游被重新收窄。
+    let page_limit = top_k.clamp(1, MAX_EVIDENCE_CHUNKS);
+    let mut page_order: Vec<&str> = Vec::new();
+    for entry in result["evidence"].as_array().into_iter().flatten() {
+        let path = entry["path"].as_str().unwrap_or_default();
+        if path.is_empty() || page_order.contains(&path) { continue; }
+        if page_order.len() >= page_limit { break; }
+        page_order.push(path);
+    }
+    // 命中计数按页累加：同一页的多段证据共享一次通道命中，否则页数变多会把这几个数字虚高。
+    let mut page_channels: BTreeMap<&str, (bool, bool, bool)> = BTreeMap::new();
+    for entry in result["evidence"].as_array().into_iter().flatten() {
+        let path = entry["path"].as_str().unwrap_or_default();
+        if !page_order.contains(&path) { continue; }
         let sources = entry["retrievalSources"].as_array().cloned().unwrap_or_default();
-        token_hits += usize::from(sources.iter().any(|source| source["channel"] == "keyword"));
-        vector_hits += usize::from(sources.iter().any(|source| source["channel"] == "vector"));
-        graph_hits += usize::from(sources.iter().any(|source| source["channel"] == "graph"));
+        let flags = page_channels.entry(path).or_default();
+        flags.0 |= sources.iter().any(|source| source["channel"] == "keyword");
+        flags.1 |= sources.iter().any(|source| source["channel"] == "vector");
+        flags.2 |= sources.iter().any(|source| source["channel"] == "graph");
         let content = entry["text"].as_str().unwrap_or_default().to_string();
         let score = 1.0 / (RRF_K + entry["ranks"]["query"].as_f64().unwrap_or(1.0));
-        if let Some(existing) = results.iter_mut().find(|existing| Some(existing.path.as_str()) == entry["path"].as_str()) {
-            if let Some(context) = existing.evidence_context.as_mut() { context["evidence"].as_array_mut().unwrap().push(entry.clone()); }
+        if let Some(existing) = results.iter_mut().find(|existing| existing.path == path) {
+            if let Some(context) = existing.evidence_context.as_mut() { context["evidence"].as_array_mut().unwrap().push(page_evidence(entry)); }
             if let Some(body) = existing.content.as_mut() { body.push_str("\n\n"); body.push_str(&content); }
             continue;
         }
@@ -437,8 +516,13 @@ pub async fn search_with_evidence(
             path: entry["path"].as_str().unwrap_or_default().into(), title: entry["title"].as_str().unwrap_or_default().into(),
             snippet: content.chars().take(600).collect(), title_match: entry["title"].as_str().is_some_and(|title| query_terms.iter().any(|term| title.to_lowercase().contains(term))), score, vector_score: None, images: extract_image_refs(&content),
             content: include_content.then_some(content), graph_related_to: Vec::new(),
-            evidence_context: Some(json!({"evidence":[entry],"relations":result["relations"],"execution":result["execution"]})),
+            evidence_context: Some(json!({"evidence":[page_evidence(entry)],"relations":page_relations(&relations, path)})),
         });
+    }
+    for (keyword, vector, graph) in page_channels.values() {
+        token_hits += usize::from(*keyword);
+        vector_hits += usize::from(*vector);
+        graph_hits += usize::from(*graph);
     }
     Ok(ProjectSearchResponse { mode: search_mode(token_hits == 0, vector_hits, graph_hits).into(), results, token_hits, vector_hits, graph_hits, retrieval: Some(result) })
 }
@@ -1393,8 +1477,7 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     fn tmp_project() -> PathBuf {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let id = COUNTER.fetch_add(1, Ordering::SeqCst);
+        static COUNTER: AtomicU64 = AtomicU64::new(0);        let id = COUNTER.fetch_add(1, Ordering::SeqCst);
         let path = std::env::temp_dir().join(format!("llm-wiki-search-test-{id}"));
         let _ = fs::remove_dir_all(&path);
         fs::create_dir_all(path.join("wiki/concepts")).unwrap();
@@ -1421,6 +1504,53 @@ mod tests {
         let refs = extract_image_refs("![a](wiki/media/x.png)\n![b](wiki/media/x.png)");
         assert_eq!(refs.len(), 1);
         assert_eq!(refs[0].alt, "a");
+    }
+
+    /// 关系投影只保留回答需要的字段，sha256 标识和恒定的默认状态都不应进入模型上下文。
+    #[test]
+    fn relation_projection_drops_identifiers_and_defaults() {
+        let edge = json!({
+            "id": "relation-sha256:abc-0",
+            "fromPath": "wiki/a.md",
+            "fromRevision": "sha256:abc",
+            "toPath": "wiki/b.md",
+            "targetText": "b",
+            "kind": "wikilink",
+            "anchor": null,
+            "range": {"startLine": 3, "endLine": 3},
+            "nearbyText": "见 [[b]]。",
+            "resolution": "resolved",
+            "usedForRecall": false
+        });
+        assert_eq!(project_relation(&edge), json!({
+            "fromPath": "wiki/a.md",
+            "toPath": "wiki/b.md",
+            "targetText": "b",
+            "nearbyText": "见 [[b]]。",
+            "kind": "wikilink"
+        }));
+        // 非默认状态必须保留，否则无法区分缺页和重名。
+        let missing = json!({"fromPath": "wiki/a.md", "targetText": "x", "kind": "wikilink", "resolution": "missing", "usedForRecall": true});
+        assert_eq!(project_relation(&missing), json!({
+            "fromPath": "wiki/a.md",
+            "targetText": "x",
+            "kind": "wikilink",
+            "resolution": "missing",
+            "usedForRecall": true
+        }));
+    }
+
+    /// 每个结果只携带本页相邻的边，别的页之间的链接不能混进来污染反向链接判断。
+    #[test]
+    fn page_relations_keep_only_edges_touching_the_page() {
+        let relations = vec![
+            json!({"fromPath": "wiki/a.md", "toPath": "wiki/b.md", "kind": "wikilink"}),
+            json!({"fromPath": "wiki/c.md", "toPath": "wiki/d.md", "kind": "wikilink"}),
+            json!({"fromPath": "wiki/d.md", "toPath": "wiki/a.md", "kind": "related"}),
+        ];
+        let selected = page_relations(&relations, "wiki/a.md");
+        assert_eq!(selected.len(), 2);
+        assert!(selected.iter().all(|edge| edge["fromPath"] == "wiki/a.md" || edge["toPath"] == "wiki/a.md"));
     }
 
     #[test]
@@ -1669,6 +1799,36 @@ mod tests {
         assert_eq!(search_mode(true, 3, 0), "vector");
         assert_eq!(search_mode(false, 3, 0), "hybrid");
         assert_eq!(search_mode(false, 0, 1), "hybrid");
+    }
+
+    /// 页数应随 topK 增长：旧写法把 take(limit) 作用在证据块上，单页两段就吃掉两个名额。
+    #[tokio::test]
+    async fn result_pages_scale_with_top_k_instead_of_evidence_chunks() {
+        let root = tmp_project();
+        let filler = "缓存策略 Cache 的分段说明，用于让该小节独立成段。".repeat(24);
+        for index in 0..6 {
+            write_page(
+                &root,
+                &format!("wiki/concepts/cache-{index}.md"),
+                &format!(
+                    "---\ntitle: Cache {index}\n---\n\n# Cache {index}\n\n## 第一段\n\n缓存策略 Cache 的事实 {index}。{filler}\n\n## 第二段\n\n缓存策略 Cache 的补充 {index}。{filler}\n"
+                ),
+            );
+        }
+
+        let narrow = search_project_inner(root.to_string_lossy().to_string(), "缓存策略 Cache".into(), 3, false, None)
+            .await
+            .unwrap();
+        let wide = search_project_inner(root.to_string_lossy().to_string(), "缓存策略 Cache".into(), 6, false, None)
+            .await
+            .unwrap();
+
+        assert_eq!(narrow.results.len(), 3);
+        assert_eq!(wide.results.len(), 6, "topK 应按页计，6 页都给出来");
+        // 结果里每页只出现一次：同页多段证据折叠在同一个结果的 evidence 里。
+        let unique: BTreeSet<_> = wide.results.iter().map(|result| result.path.as_str()).collect();
+        assert_eq!(unique.len(), wide.results.len());
+        let _ = fs::remove_dir_all(root);
     }
 
     #[tokio::test]

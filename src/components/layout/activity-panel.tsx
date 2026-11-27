@@ -537,8 +537,8 @@ function QueueRow({ task, selected, onSelect, onRetry, onCancel, onMove, onRemov
           {task.folderContext && (
             <div className="text-[10px] text-muted-foreground/70 truncate">{task.folderContext}</div>
           )}
-          {task.status === "failed" && task.error && (
-            <div className="text-[10px] text-destructive mt-0.5 truncate">{task.error}</div>
+          {(task.status === "failed" || task.status === "pending") && task.error && (
+            <div className="text-[10px] text-destructive mt-0.5 break-words">{task.error}</div>
           )}
         </div>
         <div className="flex items-center gap-1 shrink-0">

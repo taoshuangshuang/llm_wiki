@@ -576,7 +576,7 @@ pub async fn vector_prune_missing_pages(project_path: String, page_ids: Vec<Stri
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
                 Err(e) => return Err(format!("Inspect wiki directory error: {e}")),
             };
-            if exists { continue; }
+            if exists && super::page_embedding::is_wiki_vector_page_id(&page_id) { continue; }
             vector_delete_page(project_path.clone(), page_id).await?;
             removed += 1;
         }
@@ -795,6 +795,7 @@ pub async fn vector_search_chunks(
                 .ok_or("Missing _distance column")?;
 
             for i in 0..batch.num_rows() {
+                if !super::page_embedding::is_wiki_vector_page_id(page_ids.value(i)) { continue; }
                 let distance = distances.value(i);
                 out.push(ChunkSearchResult {
                     chunk_id: chunk_ids.value(i).to_string(),
@@ -1221,6 +1222,25 @@ mod tests_v2 {
         let pages = vector_indexed_pages(pp, None).await.unwrap();
         assert_eq!(pages.len(), 1);
         assert_eq!(pages[0].page_id, "nested/current");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn v2_prune_excluded_pages_and_hide_stale_control_vectors() {
+        let root = tmp_project();
+        let pp = root.to_string_lossy().to_string();
+        std::fs::create_dir_all(root.join("wiki")).unwrap();
+        for id in ["SCHEMA", "index", "content"] {
+            std::fs::write(root.join(format!("wiki/{id}.md")), "正文").unwrap();
+            vector_upsert_chunks(pp.clone(), id.into(), make_chunks(id, 1, 16)).await.unwrap();
+        }
+        let results = vector_search_chunks(pp.clone(), fake_embedding(1, 16), 10).await.unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].page_id, "content");
+        let removed = vector_prune_missing_pages(pp.clone(), vec!["SCHEMA".into(), "index".into(), "content".into()]).await.unwrap();
+        assert_eq!(removed, 2);
+        assert!(root.join("wiki/SCHEMA.md").exists());
+        assert_eq!(vector_indexed_pages(pp, None).await.unwrap().len(), 1);
         std::fs::remove_dir_all(root).unwrap();
     }
 

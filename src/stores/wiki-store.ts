@@ -1,3 +1,4 @@
+import { DEFAULT_MAX_CTX } from "@/lib/context-budget"
 import { create } from "zustand"
 import type { WikiProject, FileNode } from "@/types/wiki"
 import { DEFAULT_SOURCE_WATCH_CONFIG } from "@/lib/source-watch-config"
@@ -131,17 +132,10 @@ interface EmbeddingConfig {
   /** Optional Gemini native `output_dimensionality` value. Ignored by OpenAI-compatible endpoints. */
   outputDimensionality?: number
   /**
-   * Chunking knobs (Phase 1 RAG). Undefined values fall back to the
-   * chunker's built-in defaults in `src/lib/text-chunker.ts`:
-   *   targetChars   1000
-   *   maxChars      1500
-   *   minChars      200
-   *   overlapChars  200
-   *
-   * Users on small-context endpoints (e.g. llama.cpp with n_ctx=512,
-   * Ollama `mxbai-embed-large`) should lower `maxChunkChars` to avoid
-   * per-request rejections; fetchEmbedding also auto-halves on
-   * "too long" server errors as a second line of defence.
+   * 默认按 1,000 字符目标装桶，加入的小节写完后才判断是否封桶。
+   * maxChunkChars 是目标值（最高 5,000），不是单个小节的硬上限。
+   * 只有超过 5,000 字符才按围栏/表格边界拆分，单块超长时按行兜底。
+   * 不追加重叠正文；overlapChunkChars 仅保留以兼容旧配置。
    */
   maxChunkChars?: number
   overlapChunkChars?: number
@@ -503,7 +497,7 @@ export const useWikiStore = create<WikiState>((set) => ({
   llmConfig: {
     provider: "openai",
     apiKey: "",
-    maxContextSize: 204800,
+    maxContextSize: DEFAULT_MAX_CTX,
     model: "",
     ollamaUrl: "http://localhost:11434",
     customEndpoint: "",
@@ -514,7 +508,7 @@ export const useWikiStore = create<WikiState>((set) => ({
   globalLlmConfig: {
     provider: "openai",
     apiKey: "",
-    maxContextSize: 204800,
+    maxContextSize: DEFAULT_MAX_CTX,
     model: "",
     ollamaUrl: "http://localhost:11434",
     customEndpoint: "",

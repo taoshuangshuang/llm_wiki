@@ -1,3 +1,4 @@
+import { DEFAULT_MAX_CTX } from "@/lib/context-budget"
 import { useEffect, useMemo, useState } from "react"
 import { ChevronDown, ChevronRight, AlertCircle, CheckCircle2, Loader2, XCircle, Plus, Trash2 } from "lucide-react"
 import { useTranslation } from "react-i18next"
@@ -378,7 +379,7 @@ function PresetRow({
   const baseUrl = ov.baseUrl ?? preset.baseUrl ?? ""
   const azureApiVersion = ov.azureApiVersion ?? preset.azureApiVersion ?? AZURE_OPENAI_API_VERSION
   const azureModelFamily = ov.azureModelFamily ?? preset.azureModelFamily ?? "auto"
-  const context = ov.maxContextSize ?? preset.suggestedContextSize ?? 131072
+  const context = ov.maxContextSize ?? preset.suggestedContextSize ?? DEFAULT_MAX_CTX
   const reasoning = ov.reasoning ?? { mode: "auto" as const }
   // "off" by default: what ingest hardcoded before it was settable.
   const ingestReasoning = ov.ingestReasoning ?? { mode: "off" as const }

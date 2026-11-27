@@ -718,8 +718,8 @@
         "extraHeaders": "Header personalizzati",
         "extraHeadersHint": "Opzionale. Uno per riga, nel formato `Nome-Header: valore`. Utile per i gateway che instradano in base agli header della richiesta: per esempio mify richiede `X-Model-Provider-Id: siliconflow`. Authorization, Content-Type, Host, Content-Length e x-goog-api-key sono gestiti dal client e verranno ignorati.",
         "chunking": "Suddivisione in chunk",
-        "maxChunkChars": "Dimensione massima del chunk (caratteri)",
-        "maxChunkCharsHint": "Dimensione obiettivo di ogni chunk. Abbassala (es. 500) quando il contesto del tuo endpoint è ridotto (llama.cpp n_ctx=512, mxbai-embed-large, ecc.).",
+        "maxChunkChars": "Caratteri obiettivo del blocco",
+        "maxChunkCharsHint": "Accumula sezioni complete fino al valore obiettivo, senza interrompere la sezione corrente. Predefinito: 1.000 caratteri; suddivisione strutturale solo oltre 5.000. Nessuna sovrapposizione.",
         "overlapChunkChars": "Sovrapposizione (caratteri)",
         "overlapChunkCharsHint": "Caratteri di sovrapposizione tra chunk adiacenti, così i concetti non vengono spezzati ai bordi.",
         "concurrency": "Richieste in parallelo",
@@ -1007,6 +1007,18 @@
           "usage": "{{size}} in {{files}} file di cronologia ({{entries}} versioni)",
           "clear": "Cancella la cronologia delle versioni",
           "confirm": "Cancellare tutti gli snapshot di rollback di questo progetto? I file attuali del progetto non verranno eliminati."
+        },
+        "retention": {
+          "title": "Artefatti diagnostici di importazione",
+          "description": "I log e le diagnostiche di importazione servono solo all'esportazione e alla risoluzione dei problemi. Vengono eliminati automaticamente una volta al giorno e non influenzano pagine, revisioni o ricerca.",
+          "enabled": "Eliminazione automatica",
+          "enabledHint": "Attiva per impostazione predefinita. Viene eseguita una volta al giorno con il progetto aperto; disattivandola tutti gli artefatti vengono conservati.",
+          "retention": "Conserva gli artefatti per",
+          "retentionValue": "{{count}} giorni",
+          "retentionHint": "Scegli da 1 a 90 giorni. I file più vecchi vengono rimossi; ciò che è ancora in scrittura oggi viene sempre conservato.",
+          "usage": "Log: {{logs}} file ({{logSize}}). Diagnostiche: {{runs}} esecuzioni ({{runSize}}). {{expired}} ha già superato il periodo di conservazione.",
+          "prune": "Elimina ora",
+          "pruned": "Rimossi {{files}} log e {{runs}} esecuzioni diagnostiche, liberando {{size}}."
         },
         "dedup": {
           "title": "Individua entità / concetti duplicati",

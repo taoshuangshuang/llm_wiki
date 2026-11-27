@@ -121,7 +121,9 @@ export async function maintainWikiReferences(
         },
       ))
       const related = parseFrontmatterArray(after, "related")
-      const updated = [...new Set(related.map(rewrite))]
+      // 指向本页自身的 related 条目没有意义，合并稿常把它原样带回来。
+      const self = stem(path).toLowerCase()
+      const updated = [...new Set(related.map(rewrite))].filter((entry) => entry.trim().toLowerCase() !== self)
       if (JSON.stringify(related) !== JSON.stringify(updated)) after = writeFrontmatterArray(after, "related", updated)
       if (writtenPaths.includes(path)) after = normalizeWikiFileLinks(after, paths, titles)
       if (before === after) continue

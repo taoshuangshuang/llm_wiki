@@ -3,7 +3,9 @@ use std::path::{Component, Path};
 
 use super::router::{QueryIntent, RouterDecision};
 use super::skills::AgentSkill;
-use super::types::{AgentConversationMessage, AgentReference, AgentReviewContext, AgentSkillMode};
+use super::types::{
+    AgentConversationMessage, AgentKnowledgeContext, AgentReference, AgentReviewContext, AgentSkillMode,
+};
 use super::workspace::agent_workspace_display;
 
 const MAX_OVERVIEW_CHARS: usize = 8_000;
@@ -235,51 +237,63 @@ fn build_user_context(input: AgentContextInput<'_>) -> String {
     if input.references.is_empty() {
         out.push_str("No matching wiki references were found.\n\n");
     } else {
+        // 按页装预算：整页装不下就跳过并在尾部声明，而不是把整段渲染结果从中间截断——
+        // 截断会把最后一页的正文切在半句上，模型既读不到结论也不知道有几页没给。
         let mut rendered = String::new();
+        let mut budget = MAX_REFERENCE_CHARS;
+        let mut omitted = 0usize;
         for (idx, reference) in input.references.iter().enumerate() {
-            rendered.push_str(&format!(
+            let mut block = format!(
                 "{}. [{}] {} ({})\n",
                 idx + 1,
                 reference.kind,
                 reference.title,
                 reference.path
-            ));
+            );
             if let Some(snippet) = reference.snippet.as_deref() {
-                rendered.push_str(&format!("Snippet: {}\n", collapse_whitespace(snippet)));
+                block.push_str(&format!("Snippet: {}\n", collapse_whitespace(snippet)));
             }
             if let Some(context) = reference.knowledge_context.as_ref() {
-                if !context.evidence.is_empty() {
-                    rendered.push_str(&format!("Versioned evidence and citation relations: {}\n", serde_json::json!({"evidence":context.evidence,"relations":context.relations})));
-                }
+                block.push_str(&render_knowledge_context(context));
                 if !context.related_to.is_empty() {
-                    rendered.push_str(&format!(
+                    block.push_str(&format!(
                         "Graph neighbors of: {}\n",
                         context.related_to.join(", ")
                     ));
                 }
                 if !context.tags.is_empty() {
-                    rendered.push_str(&format!("Tags: {}\n", context.tags.join(", ")));
+                    block.push_str(&format!("Tags: {}\n", context.tags.join(", ")));
                 }
                 if !context.outgoing_links.is_empty() {
-                    rendered.push_str(&format!(
+                    block.push_str(&format!(
                         "Links to: {}\n",
                         context.outgoing_links.join(", ")
                     ));
                 }
                 if !context.backlinks.is_empty() {
-                    rendered.push_str(&format!("Backlinks: {}\n", context.backlinks.join(", ")));
+                    block.push_str(&format!("Backlinks: {}\n", context.backlinks.join(", ")));
                 }
-                rendered.push_str(&format!("Related links: {}\n", context.link_count));
                 if let Some(version) = context.latest_version.as_ref() {
-                    rendered.push_str(&format!(
+                    block.push_str(&format!(
                         "Latest version: {} via {} at {}\n",
                         version.author, version.tool, version.timestamp
                     ));
                 }
             }
+            let size = block.chars().count();
+            if size > budget {
+                omitted += 1;
+                continue;
+            }
+            budget -= size;
+            rendered.push_str(&block);
         }
-        out.push_str(&trim_chars(&rendered, MAX_REFERENCE_CHARS));
-        if rendered.chars().count() > MAX_REFERENCE_CHARS { out.push_str("\n[Context budget reached; remaining references were not provided. Do not claim full coverage.]\n"); }
+        out.push_str(&rendered);
+        if omitted > 0 {
+            out.push_str(&format!(
+                "\n[Context budget reached; {omitted} reference(s) omitted whole. Do not claim full coverage.]\n"
+            ));
+        }
         out.push('\n');
     }
 
@@ -346,8 +360,67 @@ pub async fn load_explicit_context_files(
     out
 }
 
-fn read_trimmed(path: impl AsRef<Path>, max_chars: usize) -> Option<String> {
-    let raw = fs::read_to_string(path).ok()?;
+/// 把随页证据渲染成可读分块，而不是整段 JSON。
+///
+/// 旧写法把 evidence 与 relations 整个序列化进一行：单条 relation 平均 276 字符，10 页合计可达
+/// 15–26k 字符，比证据正文本身还多，24k 预算先被关系耗尽。这里只保留「标题链 + 正文」，
+/// 关系降成「目标页名（链接原文）」，同等检索量下体积约为原来的 1/3，且模型更容易引用。
+fn render_knowledge_context(context: &AgentKnowledgeContext) -> String {
+    let mut out = String::new();
+    for evidence in &context.evidence {
+        let trail = evidence["headingPath"]
+            .as_array()
+            .map(|items| items.iter().filter_map(|item| item.as_str()).collect::<Vec<_>>().join(" > "))
+            .unwrap_or_default();
+        // 展示使用补齐的表头和围栏；原始 text、版本及行号保持不变，供引用校验。
+        let body = evidence["contextText"]
+            .as_str()
+            .filter(|text| !text.trim().is_empty())
+            .or_else(|| evidence["text"].as_str())
+            .unwrap_or_default()
+            .trim();
+        if body.is_empty() {
+            continue;
+        }
+        if trail.is_empty() {
+            out.push_str(&format!("Evidence:\n{body}\n"));
+        } else {
+            out.push_str(&format!("Evidence [{trail}]:\n{body}\n"));
+        }
+    }
+    if !context.relations.is_empty() {
+        let links = context
+            .relations
+            .iter()
+            .filter_map(|edge| {
+                let from = edge["fromPath"].as_str();
+                let to = edge["toPath"].as_str();
+                let target = match (from, to) {
+                    (Some(from), Some(to)) => {
+                        let (this, other) = (Path::new(from), Path::new(to));
+                        if this == other { return None; }
+                        other.file_stem().and_then(|name| name.to_str())?
+                    }
+                    _ => edge["targetText"].as_str()?,
+                };
+                let note = edge["nearbyText"]
+                    .as_str()
+                    .map(|text| collapse_whitespace(text))
+                    .filter(|text| !text.is_empty() && text.chars().count() <= 80);
+                Some(match note {
+                    Some(note) => format!("{target}（{note}）"),
+                    None => target.to_string(),
+                })
+            })
+            .collect::<Vec<_>>();
+        if !links.is_empty() {
+            out.push_str(&format!("Linked pages: {}\n", links.join("; ")));
+        }
+    }
+    out
+}
+
+fn read_trimmed(path: impl AsRef<Path>, max_chars: usize) -> Option<String> {    let raw = fs::read_to_string(path).ok()?;
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         None
@@ -398,7 +471,7 @@ mod tests {
     use super::*;
     use crate::agent::router::route_query;
     use crate::agent::types::{
-        AgentKnowledgeContext, AgentMode, AgentReference, AgentToolOptions, AgentVersionSummary,
+        AgentMode, AgentReference, AgentToolOptions, AgentVersionSummary,
     };
 
     #[test]
@@ -464,6 +537,119 @@ mod tests {
         assert!(rendered.contains("Links to: Beta"));
         assert!(rendered.contains("Backlinks: wiki/gamma.md"));
         assert!(rendered.contains("Latest version: agent via wiki.write_page at 123"));
+    }
+
+    /// 证据按「标题链 + 正文」渲染，关系降成页名；旧写法把两者整个序列化成 JSON，
+    /// 单条 relation 平均 276 字符，10 页就能吃掉 15–26k 预算。
+    #[test]
+    fn knowledge_context_renders_readable_evidence_instead_of_json_blob() {
+        let context = AgentKnowledgeContext {
+            evidence: vec![serde_json::json!({
+                "path": "wiki/a.md",
+                "headingPath": ["缓存", "失效链路"],
+                "text": "inotify 通知延迟会导致本地缓存保留旧值。"
+            })],
+            relations: vec![
+                serde_json::json!({"fromPath":"wiki/a.md","toPath":"wiki/b.md","kind":"wikilink","nearbyText":"见 [[b]]。"}),
+                serde_json::json!({"fromPath":"wiki/a.md","toPath":"wiki/a.md","kind":"related"}),
+            ],
+            related_to: Vec::new(),
+            tags: Vec::new(),
+            outgoing_links: Vec::new(),
+            backlinks: Vec::new(),
+            link_count: 2,
+            latest_version: None,
+        };
+        let rendered = render_knowledge_context(&context);
+        assert!(rendered.contains("Evidence [缓存 > 失效链路]:"));
+        assert!(rendered.contains("inotify 通知延迟"));
+        assert!(rendered.contains("Linked pages: b（见 [[b]]。）"));
+        // 指向自己的边不产生链接项，也不输出 JSON 花括号。
+        assert!(!rendered.contains("\"fromPath\""));
+        assert_eq!(rendered.matches("Linked pages:").count(), 1);
+    }
+
+    /// 最终提示词必须包含补齐的表头和围栏，同时保留原始证据用于引用校验。
+    #[test]
+    fn agent_prompt_preserves_structured_evidence_context() {
+        let raw = "B|String|0";
+        let contextual = "```text\nname|type|tenant\nB|String|0\n```";
+        let evidence = serde_json::json!({
+            "text": raw, "contextText": contextual,
+            "range": {"startLine": 5, "endLine": 5}, "revision": "sha256:fixed"
+        });
+        let project = ProjectContext {
+            overview: None, schema: None, agent_workspace: "/tmp/project/agent-workspace".into(),
+        };
+        let router = route_query("tenant", AgentMode::Standard, &AgentToolOptions::default());
+        let references = vec![AgentReference {
+            title: "Fields".into(), path: "wiki/fields.md".into(), kind: "wiki".into(),
+            snippet: None, score: None,
+            knowledge_context: Some(AgentKnowledgeContext {
+                evidence: vec![evidence.clone(), serde_json::json!({"text":"Legacy evidence"})],
+                ..Default::default()
+            }),
+        }];
+        let rendered = build_user_context(AgentContextInput {
+            query: "tenant", project: &project, router: &router, history: &[], skills: &[],
+            skill_mode: AgentSkillMode::Auto, references: &references,
+            retrieval_summary: "", explicit_files: &[], review_context: None,
+        });
+        assert!(rendered.contains(contextual), "{rendered}");
+        assert!(rendered.contains("Legacy evidence"));
+        let stored = &references[0].knowledge_context.as_ref().unwrap().evidence[0];
+        assert_eq!(stored, &evidence);
+    }
+
+    /// 预算不足时整页跳过并声明，不能把一页正文截在半句上。
+    #[test]
+    fn reference_budget_skips_whole_pages_and_reports_omissions() {
+        let project = ProjectContext {
+            overview: None,
+            schema: None,
+            agent_workspace: "/tmp/project/agent-workspace".to_string(),
+        };
+        let router = route_query("alpha", AgentMode::Standard, &AgentToolOptions::default());
+        let big = "超长证据".repeat(MAX_REFERENCE_CHARS);
+        let references = vec![
+            AgentReference {
+                title: "Big".to_string(),
+                path: "wiki/big.md".to_string(),
+                kind: "wiki".to_string(),
+                snippet: None,
+                score: None,
+                knowledge_context: Some(AgentKnowledgeContext {
+                    evidence: vec![serde_json::json!({"path":"wiki/big.md","headingPath":["Big"],"text": big})],
+                    ..Default::default()
+                }),
+            },
+            AgentReference {
+                title: "Small".to_string(),
+                path: "wiki/small.md".to_string(),
+                kind: "wiki".to_string(),
+                snippet: None,
+                score: None,
+                knowledge_context: Some(AgentKnowledgeContext {
+                    evidence: vec![serde_json::json!({"path":"wiki/small.md","headingPath":["Small"],"text":"短证据"})],
+                    ..Default::default()
+                }),
+            },
+        ];
+        let rendered = build_user_context(AgentContextInput {
+            query: "alpha",
+            project: &project,
+            router: &router,
+            history: &[],
+            skills: &[],
+            skill_mode: AgentSkillMode::Auto,
+            references: &references,
+            retrieval_summary: "",
+            explicit_files: &[],
+            review_context: None,
+        });
+        assert!(!rendered.contains("超长证据"));
+        assert!(rendered.contains("短证据"));
+        assert!(rendered.contains("1 reference(s) omitted whole"));
     }
 
     #[tokio::test]
