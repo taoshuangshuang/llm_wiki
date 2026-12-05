@@ -82,6 +82,9 @@ pub struct Request {
     pub scope: Option<Scope>,
     pub channels: Option<BTreeMap<String, bool>>,
     pub budget: Option<Budget>,
+    /// 入库核对会重新读取完整正文，只需已排序的候选路径。
+    #[serde(default)]
+    pub candidate_paths_only: bool,
     /// 只复用当前语料、通道配置和查询完全一致的成功通道候选，随后重新 RRF。
     pub checkpoint: Option<Value>,
 }
@@ -362,7 +365,8 @@ async fn retrieve_with_trace(request: Request, embedding_config: Option<SearchEm
     let mut results = Vec::<Value>::new();
     let query_limit = budget.query_limit.unwrap_or(32).min(64);
     let candidate_limit = budget.candidate_limit.unwrap_or(320).min(960);
-    let mut remaining = budget.context_char_limit.unwrap_or(40_000).min(300_000);
+    let max_context_chars = if request.scene == "review" { 320_000 } else { 300_000 };
+    let mut remaining = budget.context_char_limit.unwrap_or(40_000).min(max_context_chars);
     let initial_chars = remaining;
     let mut candidate_count = 0;
     let mut query_count = 0;
@@ -401,8 +405,13 @@ async fn retrieve_with_trace(request: Request, embedding_config: Option<SearchEm
         if let Some(path) = &target.path { scope.exclude_paths.get_or_insert_with(Vec::new).push(path.clone()); }
         let target_started = Instant::now();
         let mut target_failed = false;
-        if target.text.trim().is_empty() || target_index >= query_limit || Instant::now() >= deadline || remaining == 0 || candidate_count >= candidate_limit || !applicable {
-            reached.push(if !applicable { "disabled" } else { "task-budget" }.into());
+        let skip_reason = if !applicable { Some("disabled") }
+            else if Instant::now() >= deadline { Some("timeLimit") }
+            else if target.text.trim().is_empty() || target_index >= query_limit || (remaining == 0 && !request.candidate_paths_only) { Some("task-budget") }
+            else if candidate_count >= candidate_limit { Some("candidateLimit") }
+            else { None };
+        if let Some(reason) = skip_reason {
+            reached.push(reason.into());
             results.push(json!({"targetId":target.id,"status":"not_run","evidenceIds":[],"reason":reached.last()}));
             continue;
         }
@@ -457,9 +466,14 @@ async fn retrieve_with_trace(request: Request, embedding_config: Option<SearchEm
                                     let matches: Vec<&Page> = pages.values().filter(|page| vector_page_id(&page.path).as_deref() == Some(chunk.page_id.as_str()) || file_stem(&page.path) == chunk.page_id).collect();
                                     if matches.len() != 1 || !in_scope(&matches[0].path, &scope) { continue; }
                                     let page = matches[0];
-                                    if !page.text.contains(&chunk.chunk_text) { status = "failed"; reason = Some("过期向量片段无法定位".into()); warnings.push(format!("过期向量证据无法定位：{}", page.path)); target_failed = true; continue; }
+                                    if !request.candidate_paths_only && !page.text.contains(&chunk.chunk_text) {
+                                        if record_trace {
+                                            trace.push(json!({"event":"vector-evidence-skipped","targetId":target.id,"path":page.path,"reason":"过期向量片段无法定位"}));
+                                        }
+                                        continue;
+                                    }
                                     let rank = if seen.insert(page.path.clone()) { seen.len() } else { candidates.iter().find(|entry| entry.channel == "vector" && entry.path == page.path).map(|entry| entry.rank).unwrap_or(1) };
-                                    candidates.push(Candidate { path: page.path.clone(), channel: channel.into(), rank, quote: Some(chunk.chunk_text) });
+                                    candidates.push(Candidate { path: page.path.clone(), channel: channel.into(), rank, quote: (!request.candidate_paths_only).then_some(chunk.chunk_text) });
                                 }
                             }
                             Err(error) => { status = "failed"; reason = Some(error); target_failed = true; }
@@ -504,17 +518,25 @@ async fn retrieve_with_trace(request: Request, embedding_config: Option<SearchEm
         if candidates.len() > available { candidates.truncate(available); reached.push("candidateLimit".into()); }
         candidate_count += candidates.len();
         let ranked = fuse_candidates(&candidates);
-        // 标题候选有独立名额，先展开完整正文；不能在融合后被普通片段的前八名再次淘汰。
+        // 标题候选优先处理；仅候选路径模式另保留标题名额。
         let title_paths: Vec<_> = candidates.iter().filter(|entry| entry.channel == "title").map(|entry| entry.path.clone()).collect();
         let expansion_paths: Vec<_> = title_paths.iter().cloned().chain(ranked.iter().filter(|(path, _)| !title_paths.contains(path)).map(|(path, _)| path.clone())).collect();
+        if request.candidate_paths_only {
+            // 正文由归属模型完整读取。标题候选保留单独名额，其余只取融合排序前八页。
+            let paths = expansion_paths.into_iter().take(title_paths.len() + 8).collect::<Vec<_>>();
+            failed |= target_failed;
+            results.push(json!({"targetId":target.id,"status":if target_failed {"incomplete"} else if paths.is_empty() {"no_match"} else {"matched"},
+                "candidatePaths":paths,"evidenceIds":[],"elapsedMs":target_started.elapsed().as_millis(),"usage":{"candidates":candidates.len(),"contextChars":0}}));
+            continue;
+        }
         let target_budget = remaining / (request.targets.len() - target_index).max(1);
         if record_trace { trace.push(json!({"event":"fused-candidates","targetId":target.id,"ranking":ranked,"targetBudgetChars":target_budget,"taskRemainingChars":remaining})); }
         let mut consumed = 0;
         let mut ids = Vec::new();
-        let mut ordinary_ids = 0;
+        let mut limited_ids = 0;
         for path in expansion_paths {
-            let is_title = title_paths.contains(&path);
-            if !is_title && ordinary_ids >= MAX_EVIDENCE_CHUNKS { break; }
+            let use_full_title = request.scene != "review" && title_paths.contains(&path);
+            if !use_full_title && limited_ids >= MAX_EVIDENCE_CHUNKS { break; }
             if Instant::now() >= deadline { target_failed = true; reached.push("timeLimit".into()); break; }
             let Some(page) = pages.get(&path) else { continue; };
             let current = read_evidence_text(&Path::new(&request.project_path).join(&path), corpus)?.unwrap_or_default();
@@ -522,7 +544,7 @@ async fn retrieve_with_trace(request: Request, embedding_config: Option<SearchEm
             let quotes = candidates.iter().filter(|entry| entry.path == path).filter_map(|entry| entry.quote.clone()).collect::<Vec<_>>();
             let mut segments = Vec::new();
             let available_chars = target_budget.saturating_sub(consumed);
-            let ranges = if is_title {
+            let ranges = if use_full_title {
                 // 与片段证据保持相同行号契约，末尾换行不形成额外的空行证据。
                 let text = page.text.lines().collect::<Vec<_>>().join("\n");
                 let chars = text.chars().count();
@@ -533,7 +555,7 @@ async fn retrieve_with_trace(request: Request, embedding_config: Option<SearchEm
                 "remainingChars":target_budget.saturating_sub(consumed),"segments":segments,"returnedRanges":ranges.len()})); }
             if ranges.is_empty() { warnings.push(format!("候选正文未能在本次预算内展开：{path}")); target_failed = true; }
             for (start, end, text) in ranges {
-                if !is_title && ordinary_ids >= MAX_EVIDENCE_CHUNKS { break; }
+                if !use_full_title && limited_ids >= MAX_EVIDENCE_CHUNKS { break; }
                 let context_text = super::super::page_embedding::contextualize_wiki_chunk(&page.text, &text);
                 let context_chars = if context_text == text { 0 } else { context_text.chars().count() };
                 let cost = text.chars().count() + context_chars;
@@ -570,7 +592,7 @@ async fn retrieve_with_trace(request: Request, embedding_config: Option<SearchEm
                     }
                 }
                 ids.push(id);
-                if !is_title { ordinary_ids += 1; }
+                if !use_full_title { limited_ids += 1; }
             }
         }
         remaining = remaining.saturating_sub(consumed);
@@ -595,9 +617,31 @@ async fn retrieve_with_trace(request: Request, embedding_config: Option<SearchEm
 mod tests {
     use super::*;
 
-    /// 长正文中的泛相关词不能挤掉标题相近的旧页；审阅需拿到旧页全文而非仅标题。
     #[tokio::test]
-    async fn title_candidates_survive_body_ranking_and_reach_review_with_complete_text() {
+    async fn candidate_limit_records_why_later_targets_were_skipped() {
+        let (root, _) = fixture();
+        fs::write(root.join("wiki/concepts/old.md"), "# Metadata cache\n\nCache invalidation.").unwrap();
+        let request: Request = serde_json::from_value(json!({
+            "projectPath": root, "scene": "review",
+            "targets": [
+                {"id": "first", "title": "Metadata cache", "text": "Cache invalidation"},
+                {"id": "second", "title": "Metadata cache", "text": "Cache invalidation"}
+            ],
+            "channels": {"title": true, "keyword": false, "indexPage": false, "vector": false, "graph": false},
+            "scope": {"corpus": "wiki", "includePaths": ["wiki/concepts/old.md"]},
+            "budget": {"candidateLimit": 1}
+        })).unwrap();
+        let result = retrieve(request, None, None).await.unwrap();
+        assert_eq!(result["targetResults"][0]["status"], "matched");
+        assert_eq!(result["targetResults"][1]["status"], "not_run");
+        assert_eq!(result["targetResults"][1]["reason"], "candidateLimit");
+        assert_eq!(result["execution"]["budgetReached"], json!(["candidateLimit"]));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// 长正文中的泛相关词不能挤掉标题相近的旧页。
+    #[tokio::test]
+    async fn title_candidates_survive_body_ranking() {
         let (root, _) = fixture();
         let old_path = "wiki/concepts/old-term.md";
         let old = "---\ntitle: 元数据标签继承与计算运行机制\n---\n# 元数据标签继承与计算运行机制\n\n父子实体标签继承规则。\n\n## 补偿机制\n标签字段为 false 时去掉继承标签。";
@@ -611,10 +655,33 @@ mod tests {
             let result = retrieve(request, None, None).await.unwrap();
             let evidence = result["evidence"].as_array().unwrap();
             let recalled = evidence.iter().find(|entry| entry["path"] == old_path).expect("标题相近的旧页必须进入核对材料");
-            assert_eq!(recalled["text"], old);
+            if scene == "ingest" { assert_eq!(recalled["text"], old); }
+            else { assert_ne!(recalled["text"], old); }
             assert!(recalled["retrievalSources"].as_array().unwrap().iter().any(|source| source["channel"] == "title"));
             assert_eq!(evidence.iter().filter(|entry| entry["path"].as_str().unwrap().contains("noise-")).count(), 8);
         }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn review_extracts_relevant_section_from_long_title_match() {
+        let (root, _) = fixture();
+        let path = "wiki/concepts/old.md";
+        let relevant = "Tokenizer requires a configured dependency.";
+        let old = format!("# QuerySchema SQL guide\n\n{}\n\n## Tokenizer setup\n\n{relevant}", "Unrelated SQL examples. ".repeat(800));
+        fs::write(root.join(path), &old).unwrap();
+        let request: Request = serde_json::from_value(json!({
+            "projectPath": root, "scene": "review",
+            "targets": [{"id": "page", "title": "QuerySchema SQL guide", "text": "Tokenizer configured dependency"}],
+            "scope": {"corpus": "wiki", "includePaths": [path]},
+            "channels": {"title": true, "keyword": false, "indexPage": false, "vector": false, "graph": false},
+            "budget": {"contextCharLimit": 250}
+        })).unwrap();
+        let result = retrieve(request, None, None).await.unwrap();
+        assert_eq!(result["status"], "completed", "{result}");
+        assert_eq!(result["evidence"][0]["path"], path);
+        assert_eq!(result["evidence"][0]["text"].as_str().unwrap().trim(), relevant);
+        assert_eq!(result["evidence"][0]["range"]["endLine"], 7);
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -702,7 +769,7 @@ mod tests {
         for index in 0..8 { fs::write(root.join(format!("wiki/concepts/cache-{index}.md")), format!("# Cache {index}\n\n缓存策略 Cache 的事实 {index}。\n")).unwrap(); }
         fs::write(root.join("wiki/index.md"), "# Index\n- [[cache-0]] Cache 目录\n- [[cache-1]] Cache 目录\n").unwrap();
         let request = Request { project_path: root.to_string_lossy().into_owned(), scene: "review".into(),
-            targets: vec![Target { id: "cache".into(), text: "Cache".into(), title: None, path: None }], scope: None, channels: None, budget: None, checkpoint: None };
+            targets: vec![Target { id: "cache".into(), text: "Cache".into(), title: None, path: None }], scope: None, channels: None, budget: None, checkpoint: None, candidate_paths_only: false };
         (root, request)
     }
 
@@ -791,6 +858,25 @@ mod tests {
     async fn evaluation_invoke(command: &str, args: &Value) -> Result<Value, String> {
         let string = |key: &str| args[key].as_str().unwrap_or_default().to_string();
         match command {
+            "collect_code_evidence" => Ok(json!(crate::commands::code_evidence::collect_code_evidence(
+                string("projectPath"),
+                string("repository"),
+                serde_json::from_value(args["queries"].clone()).map_err(|error| error.to_string())?,
+                serde_json::from_value(args["paths"].clone()).map_err(|error| error.to_string())?,
+                args["timeoutMs"].as_u64(),
+            ).await?)),
+            "verify_code_evidence" => Ok(json!(crate::commands::code_evidence::verify_code_evidence(
+                string("projectPath"),
+                string("repository"),
+                string("commit"),
+                string("configRevision"),
+                serde_json::from_value(args["evidence"].clone()).map_err(|error| error.to_string())?,
+            ).await?)),
+            "wiki_reference_context" => wiki_reference_context(
+                string("projectPath"),
+                serde_json::from_value(args["paths"].clone()).map_err(|error| error.to_string())?,
+                serde_json::from_value(args["targets"].clone()).map_err(|error| error.to_string())?,
+            ),
             "compare_and_write_file" => {
                 crate::commands::fs::compare_and_write_file(string("projectPath"), string("relativePath"), args["expected"].as_str().map(str::to_string), string("contents")).await?;
                 Ok(Value::Null)
@@ -855,6 +941,19 @@ mod tests {
         let limited = retrieve(request, None, None).await.unwrap();
         assert_eq!(limited["status"], "partial");
         assert_eq!(limited["targetResults"][0]["status"], "not_run");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn ingest_paths_do_not_depend_on_evidence_expansion_budget() {
+        let (root, mut request) = fixture();
+        request.scene = "ingest".into();
+        request.candidate_paths_only = true;
+        request.budget = Some(Budget { context_char_limit: Some(1), ..Default::default() });
+        let result = retrieve(request, None, None).await.unwrap();
+        assert_eq!(result["status"], "completed");
+        assert!(result["evidence"].as_array().unwrap().is_empty());
+        assert!(!result["targetResults"][0]["candidatePaths"].as_array().unwrap().is_empty());
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -1054,11 +1153,12 @@ mod tests {
         }]).await.unwrap();
         request.channels = Some(BTreeMap::from([("keyword".into(), false), ("indexPage".into(), false), ("graph".into(), false)]));
         let config = SearchEmbeddingConfig { enabled: true, endpoint: "unused".into(), api_key: String::new(), model: "test".into(), output_dimensionality: None, extra_headers: None, max_chunk_chars: None, overlap_chunk_chars: None };
-        let result = retrieve(request, Some(config), Some(vec![1.0, 0.0])).await.unwrap();
-        assert_eq!(result["status"], "partial");
+        let result = retrieve_with_trace(request, Some(config), Some(vec![1.0, 0.0]), true).await.unwrap();
+        assert_eq!(result["status"], "completed");
         assert!(result["evidence"].as_array().unwrap().is_empty());
-        assert_eq!(result["targetResults"][0]["status"], "incomplete");
-        assert!(result["execution"]["warnings"].as_array().unwrap().iter().any(|warning| warning.as_str().unwrap().contains("过期向量")));
+        assert_eq!(result["targetResults"][0]["status"], "no_match");
+        assert!(result["execution"]["warnings"].as_array().unwrap().is_empty());
+        assert!(result["execution"]["trace"].as_array().unwrap().iter().any(|event| event["event"] == "vector-evidence-skipped" && event["path"] == path));
         fs::remove_dir_all(root).unwrap();
     }
 

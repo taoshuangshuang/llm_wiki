@@ -29,6 +29,9 @@ describe("知识流程项目配置编辑", () => {
       }
     }
     expect(files.some((path) => path.includes("研究搜索词"))).toBe(false)
+    expect(files).not.toContain("prompts/01-04-交互来源分析.md")
+    expect(files).not.toContain("prompts/02-05-会话页面生成.md")
+    expect(files).not.toContain("prompts/02-02-独立页面写作规则.md")
     expect(findWorkflowNode("commit").node.parameter).toBeUndefined()
   })
 
@@ -46,6 +49,47 @@ describe("知识流程项目配置编辑", () => {
     expect(embedding.node.parameter).toBeUndefined()
     expect(embedding.node.references).toContain("vector-store")
     expect(findWorkflowNode("local-retrieval").node.references).toContain("vector-store")
+  })
+
+  it("生成模板编辑器合并旧项目的自定义写作规则，保存后不再依赖旧文件", async () => {
+    project = await createTempProject("workflow-generation-rules")
+    const file = { title: "文件入库生成模板", prompt: "generationTemplate" as const }
+    const legacyPath = `${project.path}/prompts/generation.md`
+    const generationPath = `${project.path}/${workflowFilePath(file)}`
+    const template = DEFAULT_INGEST_PROMPTS.generationTemplate.replace(
+      "## 正文成稿", "{{#独立页面写作规则}}\n{{独立页面写作规则}}\n{{/独立页面写作规则}}",
+    )
+    await writeFileRaw(generationPath, template)
+    await writeFileRaw(legacyPath, "自定义写法：保留原始约定。")
+
+    const draft = await loadWorkflowDocument(project.path, file)
+    expect(draft.content).toContain("自定义写法：保留原始约定。")
+    expect(draft.content).not.toContain("{{独立页面写作规则}}")
+    expect(draft.mergedLegacyRules).toBe(true)
+    expect((await loadProjectIngestPrompts(project.path)).generationTemplate).toBe(draft.content)
+    expect((await saveWorkflowDocument(project.path, file, draft)).mergedLegacyRules).toBe(false)
+    expect(await readFileRaw(legacyPath)).toBe("自定义写法：保留原始约定。")
+
+    await writeFileRaw(legacyPath, "旧文件之后的修改")
+    expect((await loadProjectIngestPrompts(project.path)).generationTemplate).toBe(draft.content)
+  })
+
+  it("保留现有项目的自定义成页提示，只升级设置页和运行时共用的旧工单条款", async () => {
+    project = await createTempProject("workflow-case-root-cause")
+    const file = { title: "独立成页与名称复用规则", prompt: "analysis" as const }
+    const path = `${project.path}/${workflowFilePath(file)}`
+    const oldCriteria = "按现象、已确认的原因和可复用的处理办法核对同类工单，三者实质相同才共用一个案例候选。跨分块沿用同一具体问题的标题并累计对应编号。将同模块但排查路径不同的问题分别评估。"
+    const text = `# 项目规则\n- 工单规则：${oldCriteria}\n- 项目专用说明保持原文。\n`
+    await writeFileRaw(path, text)
+
+    const draft = await loadWorkflowDocument(project.path, file)
+    expect(draft.content).toContain("根因实质相同即可共用一个案例候选")
+    expect(draft.content).toContain("- 项目专用说明保持原文。")
+    expect(draft.content).not.toContain("三者实质相同")
+    expect((await loadProjectIngestPrompts(project.path)).analysis).toBe(draft.content)
+    expect(await readFileRaw(path)).toBe(text)
+    expect((await saveWorkflowDocument(project.path, file, draft)).content).toBe(draft.content)
+    expect(await readFileRaw(path)).toBe(draft.content)
   })
 
   it("提示词留在 prompts，继承旧别名后保存当前文件并被运行时读取", async () => {

@@ -1,13 +1,11 @@
 /** 应用级后台审阅调度：以 run 内持久请求为准，视图卸载不影响执行。 */
 import { getTaskLlmConfig } from "./llm-task-routing"
 import { hasUsableLlm } from "./has-usable-llm"
-import { listIngestRuns, recoverIngestRun, updateIngestRun } from "./ingest-run"
-import { abortIngestReviewExecution, hasCurrentReviewEvidence, publishInterruptedIngestReview, runIngestReview } from "./ingest-review"
-import { readFile } from "@/commands/fs"
-import { loadIngestRun } from "./ingest-run"
+import { listIngestRuns, loadIngestRun, recoverIngestRun, updateIngestRun } from "./ingest-run"
+import { abortIngestReviewExecution, publishInterruptedIngestReview, runIngestReview } from "./ingest-review"
 import { useWikiStore } from "@/stores/wiki-store"
 import { withIngestPipeline } from "./ingest-pipeline"
-import { recoverReviewRepair } from "./ingest-review-repair"
+import { queueChangedConflicts, recheckNextConflict } from "./conflict-recheck"
 
 let projectPath = ""
 let epoch = 0
@@ -18,24 +16,31 @@ let wakeRequested = false
 
 // 配置补齐后唤醒持久请求；挂载、卸载导入页面不参与任务生命周期。
 useWikiStore.subscribe((state, previous) => {
-  if (state.llmConfig !== previous.llmConfig || state.providerConfigs !== previous.providerConfigs || state.taskModelRouting !== previous.taskModelRouting || state.projectLlmOverride !== previous.projectLlmOverride) {
+  if (state.dataVersion !== previous.dataVersion || state.llmConfig !== previous.llmConfig || state.providerConfigs !== previous.providerConfigs || state.taskModelRouting !== previous.taskModelRouting || state.projectLlmOverride !== previous.projectLlmOverride) {
     if (projectPath) wakeIngestReviewQueue(projectPath)
   }
 })
 
 async function drain(path: string, executionEpoch: number): Promise<void> {
+  let scannedConflicts = false
   while (projectPath === path && epoch === executionEpoch) {
     const progressed = await withIngestPipeline(async (lease) => {
       if (projectPath !== path || epoch !== executionEpoch) return false
       const { listIngestDocuments } = await import("./ingest-document")
       const archivedDocuments = new Set((await listIngestDocuments(path)).filter((document) => document.archived).map((document) => document.documentRunId))
       const records = (await listIngestRuns(path)).filter((run) => !archivedDocuments.has(run.documentRunId ?? ""))
-      for (const old of records.filter((run) => !run.archived && run.reviewRequested && run.reviewStatus === "pending" && records.some((newer) => newer.sourceIdentity === run.sourceIdentity && (newer.documentSourceRevision ?? newer.sourceRevision) !== (run.documentSourceRevision ?? run.sourceRevision) && newer.createdAt > run.createdAt))) {
+      for (const old of records.filter((run) => !run.archived && !run.reviewRetry && run.reviewRequested && run.reviewStatus === "pending" && records.some((newer) => newer.sourceIdentity === run.sourceIdentity && (newer.documentSourceRevision ?? newer.sourceRevision) !== (run.documentSourceRevision ?? run.sourceRevision) && newer.createdAt > run.createdAt))) {
         await updateIngestRun(path, old.runId, (run) => { run.reviewStatus = "superseded"; run.reviewRequested = false })
       }
       const next = (await listIngestRuns(path)).filter((run) => !run.archived && !archivedDocuments.has(run.documentRunId ?? "") && run.reviewRequested && run.reviewStatus === "pending" && run.writeStatus !== "running" && Object.keys(run.pages).length).sort((a, b) => a.createdAt - b.createdAt)[0]
-      if (!next) return false
       const config = getTaskLlmConfig("ingest")
+      if (!next) {
+        if (!scannedConflicts) {
+          await queueChangedConflicts(path)
+          scannedConflicts = true
+        }
+        return hasUsableLlm(config) ? "conflict" as const : false
+      }
       if (!hasUsableLlm(config)) return false
       if (projectPath !== path || epoch !== executionEpoch) return false
       const runController = new AbortController()
@@ -65,10 +70,29 @@ async function drain(path: string, executionEpoch: number): Promise<void> {
       return true
     })
     if (!progressed) return
+    if (progressed === "conflict") {
+      if (projectPath !== path || epoch !== executionEpoch) return
+      // 既有待办复核用当前页面并在提交时复验版本，网络等待不占子块的写入与首次审阅执行位。
+      const runController = new AbortController()
+      controller = runController
+      try {
+        if (!await recheckNextConflict(path, getTaskLlmConfig("ingest"), runController.signal)) return
+      } catch (error) {
+        if (runController.signal.aborted) return
+        throw error
+      } finally {
+        if (controller === runController) controller = undefined
+      }
+    }
   }
 }
 
-/** 唤醒持久审阅请求；认领和执行必须等待同一串行流水线的执行名额。 */
+export async function retryConflictReview(path: string, id: string): Promise<void> {
+  await queueChangedConflicts(path, undefined, id)
+  wakeIngestReviewQueue(path)
+}
+
+/** 唤醒持久审阅请求；子块审阅沿用串行流水线的执行位。 */
 export function wakeIngestReviewQueue(path: string): void {
   if (path !== projectPath) return
   wakeRequested = true
@@ -93,6 +117,7 @@ export async function restoreIngestReviewQueue(path: string): Promise<void> {
   for (const record of await listIngestRuns(path)) {
     if (record.archived || archivedDocuments.has(record.documentRunId ?? "")) continue
     const run = await recoverIngestRun(path, record.runId)
+    if (run.generationStatus === "running") await updateIngestRun(path, run.runId, (state) => { state.generationStatus = "pending" })
     if (run.writeStatus === "running") await updateIngestRun(path, run.runId, (state) => { state.writeStatus = Object.keys(state.pages).length ? "partial" : "failed"; state.writeError = "应用中断，可继续补写" })
     if (run.reviewStatus === "running") await updateIngestRun(path, run.runId, (state) => { state.reviewStatus = "pending"; state.reviewRequested = true })
   }
@@ -126,20 +151,13 @@ export async function retryIngestReview(path: string, runId: string, affectedPag
   const previous = await loadIngestRun(path, runId)
   if (previous.reviewStatus === "running") return
   if (previous.writeStatus === "running") throw new Error("来源正在写入，请在写入结束后重试审阅")
-  const currentPages: Record<string, string> = {}
-  for (const page of new Set([...Object.keys(previous.pages), ...Object.keys(previous.review?.currentPages ?? {}), ...affectedPages])) currentPages[page] = await readFile(`${path}/${page}`)
-  // 审批通过的候选稿仍需对照原来源复核，不能当作普通人工编辑跳过覆盖检查。
-  const repairedPages = previous.autoRepair ? await recoverReviewRepair(path, runId) : undefined
-  const automaticRepair = Boolean(repairedPages && Object.entries(currentPages).every(([page, text]) => repairedPages[page] === text))
-  const changed = Object.entries(currentPages).some(([page, text]) => text !== (previous.review?.currentPages?.[page] ?? previous.pages[page]?.after))
-  // 重试必须同时验证引用页版本，否则会反复沿用已失效的完成记录。
-  const staleEvidence = Boolean(previous.review) && !await hasCurrentReviewEvidence(path, previous)
   await updateIngestRun(path, runId, (run) => {
     if (run.archived !== previous.archived || run.revision !== previous.revision || run.reviewStatus === "running") throw new Error("任务状态已变化，请刷新后重新核查")
-    if (run.review) (run.reviewHistory ??= []).push(structuredClone(run.review))
-    if (changed || staleEvidence || previous.reviewStatus === "complete") run.review = { revision: run.revision, steps: {}, stepItems: {}, issueIds: [], updatedAt: Date.now(), currentPages: changed ? currentPages : previous.review?.currentPages, automaticRepair: automaticRepair || !changed && previous.review?.automaticRepair }
-    // 显式重试仍应执行未完成检查，不能被修复后的快速发布标记跳过。
-    if (run.review) delete run.review.localRepairVerified
+    run.reviewRetry = {
+      paths: [...new Set([...(run.reviewRetry?.paths ?? []), ...affectedPages])],
+      all: run.reviewStatus === "complete" || Boolean(run.reviewRetry?.all),
+      previousError: run.reviewError ?? run.reviewRetry?.previousError,
+    }
     // 人工明确重查可以重新打开归档记录；自动恢复和普通缓存命中不能撤销忽略决定。
     run.archived = false
     delete run.reviewDismissal

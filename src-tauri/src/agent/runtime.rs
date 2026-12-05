@@ -40,8 +40,8 @@ const MAX_IMAGE_BASE64_BYTES: usize = 7 * 1024 * 1024;
 const MAX_AGENT_TOOL_ITERATIONS: usize = 30;
 // 每轮请求最多执行二十次检索，模式和技能选择不再另设较低上限或追加次数。
 const MAX_AGENT_RETRIEVAL_STEPS: usize = 20;
-// Agent 写入可能携带完整页面，统一沿用入库链路的 32K 输出预算。
-const AGENT_STRUCTURED_MAX_TOKENS: u32 = 32_768;
+// Agent 写入可能携带完整页面，统一沿用入库链路的 64K 输出预算。
+const AGENT_STRUCTURED_MAX_TOKENS: u32 = 65_536;
 const MAX_SKILL_REFERENCE_BYTES: u64 = 256 * 1024;
 const MAX_USER_INPUT_FIELDS: usize = 12;
 const MAX_USER_INPUT_OPTIONS: usize = 8;
@@ -4572,7 +4572,7 @@ mod tests {
         let diagnostic: Value = serde_json::from_slice(&fs::read(diagnostic_file).unwrap()).unwrap();
         fs::remove_dir_all(project).unwrap();
 
-        assert_eq!(prompts[0]["max_tokens"], 32_768, "实际 Agent 请求使用 32K 输出预算");
+        assert_eq!(prompts[0]["max_tokens"], 65_536, "实际 Agent 请求使用 64K 输出预算");
         assert_eq!(diagnostic["finishReason"], "stop");
         assert_eq!(diagnostic["outputTokens"], 123);
         assert_eq!(diagnostic["jsonOutputEnabled"], false);

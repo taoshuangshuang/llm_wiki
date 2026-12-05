@@ -125,6 +125,26 @@ describe("runStructuralLint — link suggestions", () => {
     })
   })
 
+  it.each([
+    '[transformer, transfomer]',
+    '\n  - transformer\n  - transfomer',
+  ])("检查页头 related 的失效目标和有效入链、出链 %s", async (related) => {
+    const pages = [
+      makeFileNode("transformer.md", "# Transformer"),
+      makeFileNode("attention.md", `---\nrelated: ${related}\nsources: [来源.md]\n---\n# Attention\n正文没有链接。`),
+    ]
+    mockListDirectory.mockResolvedValue(pages.map((page) => page.node))
+    mockReadFile.mockImplementation(async (path) => pages.find((page) => page.node.path === path)?.content ?? "")
+
+    const results = await runStructuralLint("/project")
+
+    expect(results.filter((result) => result.type === "broken-link")).toMatchObject([
+      { page: "attention.md", brokenTarget: "transfomer", suggestedTarget: "transformer.md" },
+    ])
+    expect(results).not.toContainEqual(expect.objectContaining({ type: "orphan", page: "transformer.md" }))
+    expect(results).not.toContainEqual(expect.objectContaining({ type: "no-outlinks", page: "attention.md" }))
+  })
+
   it("[[页面#锚点]] 按页面部分校验：目标存在不报失效，目标缺失只报页面部分", async () => {
     const pages = [
       makeFileNode("others/工单分析-2025.3统计与结论.md", "---\ntitle: 工单分析-2025.3 统计与结论\n---\n# 工单分析-2025.3 统计与结论\n## 主要发现\n内容。"),

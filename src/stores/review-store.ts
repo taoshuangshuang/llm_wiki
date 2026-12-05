@@ -16,7 +16,18 @@ export interface ReviewEvidence {
   startLine: number
   endLine: number
   snapshot?: { runId: string; side: "before" | "after" | "source" }
-    | { runId: string; side: "candidate"; eventId: string }
+    | { runId: string; side: "candidate"; eventId: string; previous?: true }
+}
+
+/** 入库人工待办的发布依据，双方引文保存在 evidence 中。 */
+export interface ConflictReviewBasis {
+  subject: string
+  rule: string
+  version: string
+  conditions: string
+  claims: [string, string]
+  reason: string
+  impact: string
 }
 
 export interface ReviewItem {
@@ -41,7 +52,14 @@ export interface ReviewItem {
   evidence?: ReviewEvidence[]
   outcome?: string
   risk?: string
+  /** 入库审阅已复核为关键事实冲突。 */
+  critical?: boolean
+  conflictReview?: ConflictReviewBasis
   historical?: boolean
+  /** 待复核事项保留在当前列表；旧引文仍可从详情追溯。 */
+  recheck?: { status: "pending" | "failed"; revisions: Record<string, string | null>; error?: string } | null
+  evidenceHistory?: ReviewEvidence[][]
+  supersededBy?: string
   hidden?: boolean
   resolvedEvidenceVersion?: string
   legacyIds?: string[]
@@ -236,6 +254,6 @@ export const useReviewStore = create<ReviewState>((set) => ({
   clearResolved: () =>
     set((state) => ({
       // 增量持久化保留人工状态，清理仅隐藏历史，避免重新打开项目后复活。
-      items: state.items.map((item) => item.resolved && !item.dismissed || item.historical ? { ...item, hidden: true, resolutionUpdatedAt: Date.now() } : item),
+      items: state.items.map((item) => item.resolved && !item.dismissed ? { ...item, hidden: true, resolutionUpdatedAt: Date.now() } : item),
     })),
 }))

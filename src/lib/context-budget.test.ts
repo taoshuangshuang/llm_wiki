@@ -14,9 +14,9 @@ import { describe, it, expect } from "vitest"
 import { computeContextBudget, computeRemainingOutputBudget } from "./context-budget"
 
 describe("审阅剩余输出额度", () => {
-  it("输出上限统一为 16,384 tokens，剩余空间不足时缩减", () => {
-    const budget = computeRemainingOutputBudget(128_000, 12_000)
-    expect(budget).toEqual({ maxCtx: 128_000, safetyChars: 1_024, outputTokens: 16_384 })
+  it("输出上限统一为 65,536 tokens，剩余空间不足时缩减", () => {
+    const budget = computeRemainingOutputBudget(300_000, 12_000)
+    expect(budget).toEqual({ maxCtx: 300_000, safetyChars: 1_024, outputTokens: 65_536 })
     expect(computeRemainingOutputBudget(128_000, 80_000).outputTokens).toBe(11_744)
   })
 
@@ -24,7 +24,7 @@ describe("审阅剩余输出额度", () => {
     for (const inputChars of [0, 1, 10_000, 120_000, 126_976, 128_000, 200_000]) {
       const budget = computeRemainingOutputBudget(128_000, inputChars)
       expect(budget.outputTokens).toBeGreaterThanOrEqual(0)
-      expect(budget.outputTokens).toBeLessThanOrEqual(16_384)
+      expect(budget.outputTokens).toBeLessThanOrEqual(65_536)
       if (budget.outputTokens > 0) expect(inputChars + budget.safetyChars + budget.outputTokens * 4).toBeLessThanOrEqual(budget.maxCtx)
     }
     expect(computeRemainingOutputBudget(128_000, 126_977).outputTokens).toBe(0)

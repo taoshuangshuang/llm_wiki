@@ -169,7 +169,7 @@ describe("buildDedupLlmCall", () => {
     expect(overrides).toMatchObject({
       temperature: 0.1,
       reasoning: { mode: "off" },
-      max_tokens: Math.min(16_384, Math.floor((cfg.maxContextSize - "system prompt".length - "user message".length - 1024) / 4)),
+      max_tokens: Math.min(65_536, Math.floor((cfg.maxContextSize - "system prompt".length - "user message".length - 1024) / 4)),
     })
   })
 
@@ -177,7 +177,7 @@ describe("buildDedupLlmCall", () => {
     mockStreamChat.mockImplementation(async (_c, _m, cb) => cb.onDone())
 
     await buildDedupLlmCall(cfg)("s", "u", undefined)
-    expect(mockStreamChat.mock.calls[0][4]).toMatchObject({ max_tokens: Math.min(16_384, Math.floor((cfg.maxContextSize - 2 - 1024) / 4)) })
+    expect(mockStreamChat.mock.calls[0][4]).toMatchObject({ max_tokens: Math.min(65_536, Math.floor((cfg.maxContextSize - 2 - 1024) / 4)) })
   })
 
   it("forces reasoning off even when the config requests a thinking mode", async () => {

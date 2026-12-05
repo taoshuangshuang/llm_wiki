@@ -29,6 +29,7 @@ describe("最终写入前的模块分类", () => {
       ? schema : "## Frontmatter\nUNRELATED_PAGE_RULE")
     const result = await (await createModuleTagWriter("/p", config))(content)
     expect(parseFrontmatter(result.content).frontmatter?.tags).toContain("module/query")
+    expect(vi.mocked(streamChat).mock.calls[0][4]?.structuredOutput).toBeUndefined()
     expect(readFile).not.toHaveBeenCalledWith("/p/schema.md")
     expect(vi.mocked(streamChat).mock.calls[0][1][0].content).not.toContain("UNRELATED_PAGE_RULE")
   })
@@ -85,6 +86,22 @@ describe("最终写入前的模块分类", () => {
       expect(result.content).toContain("新增来源知识")
     },
   )
+  it("分类协议错误反馈给模型，忽略修复结果中的未知模块", async () => {
+    vi.mocked(streamChat).mockImplementationOnce(async (_config, _messages, callbacks) => {
+      callbacks.onToken('{"moduleIds":"query"}')
+      callbacks.onDone()
+    }).mockImplementationOnce(async (_config, messages, callbacks) => {
+      expect(JSON.parse(String(messages[1].content)).retry.error).toContain("moduleIds 字符串数组")
+      callbacks.onToken('{"moduleIds":["invented","query"]}')
+      callbacks.onDone()
+    })
+
+    const result = await (await createModuleTagWriter("/p", { ...config, strictJsonSchema: true }))(content)
+    expect(parseFrontmatter(result.content).frontmatter?.tags).toEqual(["SQL", "module/query"])
+    expect(result.warnings).toEqual([expect.stringContaining("invented")])
+    expect(streamChat).toHaveBeenCalledTimes(2)
+    for (const call of vi.mocked(streamChat).mock.calls) expect(call[4]?.structuredOutput?.name).toBe("module_classification")
+  })
   it("取消时不转为未分类，不继续保存页面", async () => {
     const controller = new AbortController()
     vi.mocked(streamChat).mockImplementation(async () => { controller.abort() })

@@ -147,12 +147,19 @@ async function executeLintRun(options: RunOptions, previousResults?: LintResult[
     const store = useLintStore.getState()
     store.replaceResults(results)
   }
+  const scan = async (onProgress?: (completed: number, total: number) => void) => {
+    const checkedPages = new Set<string>()
+    const findings = await runStructuralLint(path, {
+      signal: controller.signal, config: options.config, onProgress,
+      onPageChecked: (page) => checkedPages.add(page),
+    })
+    controller.signal.throwIfAborted()
+    return projectLintFindingsToReview(path, findings, checkedPages)
+  }
   update({ running: true, paused: false, pausing: false, phase: "structural", runSemantic: options.runSemantic, hasRun: previousResults !== undefined, progress: null, detail: null, error: null })
   publish()
   try {
-    const structural = await runStructuralLint(path, { signal: controller.signal, config: options.config, onProgress: (progress, total) => update({ progress: { completed: progress, total } }) })
-    controller.signal.throwIfAborted()
-    const synced = await projectLintFindingsToReview(path, structural)
+    const synced = await scan((completed, total) => update({ progress: { completed, total } }))
     results = [...synced, ...(previousResults?.filter((item) => item.reviewItem || item.type === "semantic" || item.type === "structure") ?? [])]
     publish()
     if (options.runSemantic && hasUsableLlm(options.llmConfig)) {
@@ -163,7 +170,7 @@ async function executeLintRun(options: RunOptions, previousResults?: LintResult[
           results = [...results.filter((item) => !item.reviewItem && item.type !== "semantic" && item.type !== "structure"), ...reviewItemsToLint(items)]
           publish()
         })
-      if (report.changedPages?.length && !controller.signal.aborted) results = await projectLintFindingsToReview(path, await runStructuralLint(path, { signal: controller.signal, config: options.config }))
+      if (report.changedPages?.length && !controller.signal.aborted) results = await scan()
       results = [...results.filter((item) => !item.reviewItem && item.type !== "semantic" && item.type !== "structure"), ...reviewItemsToLint(report.items)]
       publish()
       if (report.status !== "complete" && !controller.signal.aborted) update({ error: report.reasons.join("；") || options.messages.incomplete })

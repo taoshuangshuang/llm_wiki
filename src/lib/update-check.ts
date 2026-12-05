@@ -16,6 +16,9 @@
 
 import { getHttpFetch, isFetchNetworkError } from "./tauri-fetch"
 
+// 暂停应用的更新检查，恢复时将此开关改为 true。
+export const UPDATE_CHECK_ENABLED = false
+
 /** The subset of the GitHub release API response we care about. */
 /**
  * Map any GitHub release-related URL to that repo's

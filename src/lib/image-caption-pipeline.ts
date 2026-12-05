@@ -227,7 +227,7 @@ interface ImageRef {
  */
 const CONTEXT_CHARS = 150
 
-function findImageReferences(markdown: string): ImageRef[] {
+export function findImageReferences(markdown: string): ImageRef[] {
   const out: ImageRef[] = []
   let cursor = 0
   while (cursor < markdown.length) {

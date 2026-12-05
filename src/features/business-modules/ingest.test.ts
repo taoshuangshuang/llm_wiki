@@ -1,9 +1,12 @@
+import { isGenerationPrompt, isMergePrompt } from "@/test-helpers/ingest-stage"
+import { referenceContextFromFiles } from "@/test-helpers/reference-context"
 /** 场景化验证真实入库到最终磁盘文件，不拆分验证原入库的内部步骤。 */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { realFs, createTempProject, readFileRaw, writeFileRaw } from "@/test-helpers/fs-temp"
 import { parseFrontmatter } from "@/lib/frontmatter"
 import { streamChat } from "@/lib/llm-client"
 
+vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn(async (command: string, args) => command === "wiki_reference_context" ? referenceContextFromFiles(args) : command === "retrieve_evidence" ? { status: "disabled", evidence: [], targetResults: [], execution: {} } : undefined) }))
 vi.mock("@/commands/fs", () => realFs)
 vi.mock("@/lib/llm-client", () => ({ streamChat: vi.fn() }))
 
@@ -45,9 +48,9 @@ beforeEach(async () => {
       const input = String(messages[1].content)
       classificationInputs.push(input)
       response = input.includes("Old evidence") ? '{"moduleIds":["query"]}' : '{"moduleIds":[]}'
-    } else if (system.includes("You are merging")) {
+    } else if (isMergePrompt(system)) {
       response = merged
-    } else if (system.includes("generate wiki files")) {
+    } else if (isGenerationPrompt(system)) {
       generationCalls++
       response = `---FILE: wiki/concepts/parser.md---\n${incoming}\n---END FILE---`
     }

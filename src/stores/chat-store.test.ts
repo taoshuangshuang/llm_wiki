@@ -10,8 +10,6 @@ describe("chat-store conversation isolation", () => {
       isStreaming: false,
       streamingContent: "",
       conversationStreams: {},
-      mode: "chat",
-      ingestSource: null,
       useWebSearch: false,
       useAnyTxtSearch: false,
       agentMode: "standard",

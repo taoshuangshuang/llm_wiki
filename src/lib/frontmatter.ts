@@ -1,4 +1,5 @@
 import yaml from "js-yaml"
+import { parseFrontmatterArray } from "./sources-merge"
 
 export type FrontmatterValue = string | string[]
 
@@ -69,6 +70,17 @@ export function parseFrontmatter(content: string): FrontmatterParseResult {
     body,
     rawBlock,
   }
+}
+
+/** 提取 related 的目标标识，兼容历史页面中的双括号与显示别名。 */
+export function extractRelatedReferences(content: string): string[] {
+  const related = parseFrontmatter(content).frontmatter?.related
+  const entries = Array.isArray(related) ? related : parseFrontmatterArray(content, "related")
+  return entries.map((entry) => {
+    const target = entry.trim()
+    const wrapped = target.match(/^\[\[([^\]\n|]+)(?:\|[^\]\n]*)?\]\]$/)
+    return (wrapped?.[1] ?? target).trim()
+  }).filter(Boolean)
 }
 
 /**

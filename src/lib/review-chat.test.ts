@@ -13,7 +13,7 @@ function review(type: ReviewItem["type"] = "contradiction", id = "review-a"): Re
 
 beforeEach(() => {
   useWikiStore.setState({ project })
-  useChatStore.setState({ conversations: [], messages: [], activeConversationId: null, isStreaming: false, streamingContent: "", conversationStreams: {}, selectedSkills: [], selectedContextFiles: [], mode: "chat" })
+  useChatStore.setState({ conversations: [], messages: [], activeConversationId: null, isStreaming: false, streamingContent: "", conversationStreams: {}, selectedSkills: [], selectedContextFiles: [] })
   useReviewStore.setState({ items: [review()] })
   useReviewChatStore.getState().close()
 })

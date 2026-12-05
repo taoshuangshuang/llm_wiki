@@ -21,6 +21,7 @@ function loadTemplates() {
   }).outputText
   const sandbox = { exports: {}, require: (id) => {
     if (id === "@/commands/fs") return {}
+    if (id === "./content-revision") return { contentRevision: async (content) => `sha256:${sha(content)}` }
     if (id.endsWith(".md?raw")) return { default: fs.readFileSync(path.resolve(repo, "src/lib", id.slice(0, -4)), "utf8") }
     throw new Error(`迁移不支持的导入：${id}`)
   } }
@@ -118,8 +119,8 @@ prepare("04-01-页面合并任务.md", (s) => s.includes("previously_collected_m
 prepare("06-01-最终验收规则.md", (s) => s.includes("sourceStartLine") ? s : `${s.trimEnd()}\n\n用户消息以 JSON 提供 sourceIdentity、sourceStartLine、source、sourceScope、schema、purpose、pages、knownPagePaths 和应用维护类型信息。sourceScope 为 complete 时提供完整原文，为 fragment 时仅提供从 sourceStartLine 开始的片段。片段中未出现的内容不能据此判为整份来源无依据；其他来源贡献和入库前已有内容不能仅因当前来源未提及而要求删除。\n`)
 
 for (const [name, key] of Object.entries({
-  "01-04-交互来源分析.md": "interactiveAnalysisTemplate", "02-04-截断页面修复.md": "truncatedRepairTemplate",
-  "02-05-会话页面生成.md": "interactiveGenerationTemplate", "04-03-页面主题核对.md": "pageMatchTemplate",
+  "02-04-截断页面修复.md": "truncatedRepairTemplate",
+  "04-03-页面主题核对.md": "pageMatchTemplate",
 })) {
   if (fs.existsSync(path.join(directory, name))) {
     prepare(name, (content) => content)

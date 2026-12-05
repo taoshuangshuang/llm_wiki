@@ -29,6 +29,9 @@
  */
 
 import { parseFrontmatter } from "./frontmatter"
+import { mapWikiBodyText } from "./ingest-sanitize"
+import { hasWikiSection, wikiReferences } from "./wiki-reference-maintenance"
+import { splitWikilinkTarget } from "./wikilink-anchor"
 import {
   parseFrontmatterArray,
   mergeArrayFieldsIntoContent,
@@ -387,9 +390,28 @@ export async function mergeDuplicateGroup(
       slugRedirects.set(page.slug, req.canonicalSlug)
     }
   }
+  const referenceTargets = new Map(slugRedirects)
+  for (const page of req.group) {
+    const withoutExtension = page.path.replace(/\.md$/i, "")
+    if (page.slug !== req.canonicalSlug) {
+      for (const path of [page.path, withoutExtension, withoutExtension.replace(/^wiki\//, ""), page.path.replace(/^wiki\//, "")]) {
+        referenceTargets.set(path, req.canonicalSlug)
+      }
+    }
+  }
+  // 在任何写入或删除之前验证被替换的定位，避免章节链接悄悄退化成整页链接。
+  for (const content of [merged, ...req.otherWikiPages.map((page) => page.content)]) {
+    for (const reference of wikiReferences(content)) {
+      const { page, anchor } = splitWikilinkTarget(reference)
+      if (anchor && referenceTargets.has(page) && !hasWikiSection(merged, anchor)) {
+        throw new Error(`合并后的页面缺少引用定位：${reference}`)
+      }
+    }
+  }
+  merged = rewriteCrossReferences(merged, referenceTargets)
   const rewrites: MergeResult["rewrites"] = []
   for (const page of req.otherWikiPages) {
-    const rewritten = rewriteCrossReferences(page.content, slugRedirects)
+    const rewritten = rewriteCrossReferences(page.content, referenceTargets)
     if (rewritten !== page.content) {
       rewrites.push({ path: page.path, newContent: rewritten })
     }
@@ -457,19 +479,23 @@ export function rewriteCrossReferences(
   content: string,
   slugRedirects: Map<string, string>,
 ): string {
-  let out = content
-
-  // 1. Wikilinks in the body — [[slug]], [[slug#heading]] and [[slug|alias]].
-  for (const [oldSlug, newSlug] of slugRedirects) {
-    const escaped = escapeRegex(oldSlug)
-    const re = new RegExp(`\\[\\[${escaped}(#[^\\]|]*)?(\\|[^\\]]+)?\\]\\]`, "g")
-    out = out.replace(re, (_match, anchor, alias) => `[[${newSlug}${anchor ?? ""}${alias ?? ""}]]`)
-  }
+  let out = mapWikiBodyText(content, (segment) => segment.replace(
+    /(?<!!)\[\[([^\]\n|]+)(\|[^\]\n]*)?\]\]/g,
+    (match, target: string, alias = "") => {
+      const { page, anchor } = splitWikilinkTarget(target)
+      const replacement = slugRedirects.get(page)
+      return replacement ? `[[${replacement}${anchor ? `#${anchor}` : ""}${alias}]]` : match
+    },
+  ))
 
   // 2. & 3. `related` field — re-parse and rewrite.
   const existing = parseFrontmatterArray(out, "related")
   if (existing.length > 0) {
-    const rewritten = existing.map((s) => slugRedirects.get(s) ?? s)
+    const rewritten = existing.map((entry) => {
+      const { page, anchor } = splitWikilinkTarget(entry)
+      const target = slugRedirects.get(page)
+      return target ? `${target}${anchor ? `#${anchor}` : ""}` : entry
+    })
     // Deduplicate (case-insensitive, first-seen casing wins)
     const seen = new Set<string>()
     const unique: string[] = []

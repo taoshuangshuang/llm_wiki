@@ -9,12 +9,11 @@ vi.mock("./extract-source-images", async (importOriginal) => ({
   extractAndSaveSourceImages: vi.fn(async () => []),
 }))
 
-import { autoIngest, startIngest } from "./ingest"
+import { autoIngest } from "./ingest"
 import { beginIngestRun, listIngestRuns, updateIngestRun } from "./ingest-run"
 import { extractAndSaveSourceImages } from "./extract-source-images"
 import { streamChat } from "./llm-client"
 import { useWikiStore } from "@/stores/wiki-store"
-import { useChatStore } from "@/stores/chat-store"
 import { useActivityStore } from "@/stores/activity-store"
 import { useReviewStore } from "@/stores/review-store"
 
@@ -27,7 +26,6 @@ beforeEach(async () => {
     project: { id: "filter", name: "filter", path: project.path },
     mineruConfig: { ...useWikiStore.getState().mineruConfig, enabled: false },
   })
-  useChatStore.setState({ activeConversationId: null, conversations: [], messages: [], ingestSource: null })
   useActivityStore.setState({ items: [] })
   useReviewStore.setState({ items: [] })
 })
@@ -55,20 +53,11 @@ describe("无正文来源跳过整条入库流程", () => {
     expect(finish.data.status).toBe("skipped")
   })
 
-  it("交互式来源分析同样跳过，并在会话中说明原因", async () => {
-    const source = `${project.path}/raw/sources/自动建表.md`
-    await writeFileRaw(source, "# 自动建表")
-    await startIngest(project.path, source, useWikiStore.getState().llmConfig)
-    expect(streamChat).not.toHaveBeenCalled()
-    expect((await listIngestRuns(project.path))[0]).toMatchObject({ writeStatus: "skipped", reviewRequested: false })
-    expect(useChatStore.getState().ingestSource).toBeNull()
-    expect(JSON.stringify(useChatStore.getState().messages)).toContain("已跳过")
-  })
-
   it.each(["支持重试。", "```java\nreturn true;\n```", "![](diagram.png)"])("有信息的短文本和图片仍进入模型分析：%j", async (content) => {
     const source = `${project.path}/raw/sources/自动建表.md`
     await writeFileRaw(source, content)
-    await startIngest(project.path, source, useWikiStore.getState().llmConfig)
+    vi.mocked(streamChat).mockRejectedValueOnce(new Error("已进入分析"))
+    await expect(autoIngest(project.path, source, useWikiStore.getState().llmConfig)).rejects.toThrow("已进入分析")
     expect(streamChat).toHaveBeenCalledOnce()
     expect((await listIngestRuns(project.path)).some((run) => run.writeStatus === "skipped")).toBe(false)
   })
@@ -80,9 +69,10 @@ describe("无正文来源跳过整条入库流程", () => {
       index: 0, page: 1, mimeType: "image/png", width: 100, height: 100, sha256: "scan",
       relPath: "media/scan/1.png", absPath: `${project.path}/wiki/media/scan/1.png`,
     }])
-    await startIngest(project.path, source, useWikiStore.getState().llmConfig)
+    vi.mocked(streamChat).mockRejectedValueOnce(new Error("已进入分析"))
+    await expect(autoIngest(project.path, source, useWikiStore.getState().llmConfig)).rejects.toThrow("已进入分析")
     expect(streamChat).toHaveBeenCalledOnce()
-    expect(await listIngestRuns(project.path)).toEqual([])
+    expect((await listIngestRuns(project.path)).some((run) => run.writeStatus === "skipped")).toBe(false)
   })
 
   it("归档后重新导入相同空文件，仍能生成可见的跳过记录", async () => {

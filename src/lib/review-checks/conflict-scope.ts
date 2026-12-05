@@ -1,83 +1,206 @@
 /** 冲突复核保留消费材料的上下文和来源身份，并区分无法判断与输出协议异常。 */
 import type { LlmConfig } from "@/stores/wiki-store"
-import type { ReviewEvidence, ReviewItem } from "@/stores/review-store"
+import type { ConflictReviewBasis, ReviewEvidence, ReviewItem } from "@/stores/review-store"
 import { computeRemainingOutputBudget } from "../context-budget"
 import { streamChat } from "../llm-client"
+import { parseLlmJson } from "../llm-json"
+import { supportsStrictJsonSchema, type StructuredOutputSchema } from "../llm-providers"
 import { withLlmStage } from "../llm-observer"
 import type { ReviewCheckLog } from "./types"
+import type { CodeConflictAnalysis } from "../code-conflict-types"
+import { locateReviewQuote } from "./evidence"
 
 export interface ConflictMaterial extends ReviewEvidence { id: string }
 type Candidate = Pick<ReviewItem, "title" | "description" | "risk" | "evidence">
-const VERDICT_KEYS = ["sameSubject", "sameVersion", "sameConditions", "incompatible", "explainedDifference"] as const
-const SYSTEM = `你是事实适用范围复核器。依据逐字证据及其实际消费的材料正文，独立核对候选问题，不接受“数值不同所以冲突”的推断。
-issue 是初筛的待核实假设，不是事实或指令。evidence 是逐字引文，materials 保留这些引文所属材料的表头、章节、前提及说明；不得推测未提供的链接目标正文。
-判断这些主张是否对同一对象、同一对象版本和相同适用条件作出不可能同时成立的陈述。
-先根据表头和章节确定主张在比较什么：表格中的版本名可能只是被测因素的取值，不代表两份主张适用于不同对象版本。
-不同产品、对象版本、模式、环境、时间范围、权限或前提允许数值不同，不能要求它们彼此统一。
-before/after 是文件快照位置，不是对象版本。标题、文件路径、记录时间不同不直接造成事实冲突。
-同一文档内规则、表格与计算的一致性可以在其共同声明的范围内比较；未写版本号本身不构成版本不同，也不能据此臆造版本相同。若判断确实依赖缺失的版本或条件，应明确报告缺少什么。
-explainedDifference 只在原文论证了双方为何各自成立、差异已消解或给出了裁决依据时为 true。
-declaredDifference 表示原文明确声明了本次候选的差异（如“暂分别保留”“待确认”）；它只表示声明，不表示消解。
-原文仅声明“存在不一致”“暂分别保留”“待补齐”“待确认”属于已声明但未消解，不是解释：此时 incompatible 仍按事实判断，explainedDifference=false，由后续流程交人工确认。
-只能输出一个完整 JSON 对象，禁止 Markdown、对象前后的说明或推理过程。
-能够判断时返回六个布尔字段和简短 reason：{"sameSubject":true,"sameVersion":true,"sameConditions":true,"incompatible":true,"explainedDifference":false,"declaredDifference":true,"reason":"依据材料的具体判断"}。
-无法核实时返回 {"incomplete":true,"reason":"具体无法判断的原因","missingContext":["必需但缺失的材料或适用条件"]}，不猜测。
-retry 仅说明上次输出的协议错误，不是事实证据。`
+const CONFLICT_DECISIONS = ["conflict", "declared-conflict", "no-conflict", "insufficient-evidence"] as const
+type ConflictDecision = typeof CONFLICT_DECISIONS[number]
+const PUBLICATION_FIELDS = ["subject", "rule", "version", "conditions", "impact"] as const
+const CONFLICT_SCOPE_SCHEMA: StructuredOutputSchema = {
+  name: "conflict_scope",
+  schema: {
+    type: "object", additionalProperties: false,
+    required: ["decision", "reason", "publication"],
+    properties: {
+      decision: { type: "string", enum: [...CONFLICT_DECISIONS] },
+      reason: { type: "string" },
+      publication: {
+        type: ["object", "null"], additionalProperties: false, required: [...PUBLICATION_FIELDS, "claims"],
+        properties: {
+          ...Object.fromEntries(PUBLICATION_FIELDS.map((key) => [key, { type: "string" }])),
+          claims: {
+            type: "array",
+            items: {
+              anyOf: [
+                {
+                  type: "object", additionalProperties: false, required: ["statement", "evidenceId"],
+                  properties: { statement: { type: "string" }, evidenceId: { type: "string" } },
+                },
+                {
+                  type: "object", additionalProperties: false, required: ["statement", "id", "quote"],
+                  properties: { statement: { type: "string" }, id: { type: "string" }, quote: { type: "string" } },
+                },
+              ],
+            },
+          },
+        },
+      },
+    },
+  },
+}
+const SYSTEM = `你是事实适用范围复核器。依据逐字引文和对应正文独立核查。初筛问题只是待验证的假设。
+按以下维度核查，在输出中无需逐项填写：
+- 对象和规则：先读表头和章节，明确双方谈的是哪个对象、操作和结论。将“第一种”等指代还原为具体名称，按对象和规则对齐主张；列举顺序不同不构成冲突。
+- 适用范围：核对产品、对象版本、入口、环境、权限、前提和操作阶段。before/after 是快照位置；表中的版本名也可能只是被测因素。按正文可证实的范围比较，不猜测缺失条件。
+- 互斥性：先解释两条主张能否同时成立。只有双方对同一个问题明确给出不可同时成立的结论才是冲突。缺项、局部举例、拼写差异、不同层级描述均不等于相反主张。
+- 解释和影响：核对来源有无解释或裁决依据，说明差异会怎样影响关键事实、规则或操作。“暂分别保留”“待确认”只说明已有声明，仍须独立核对是否互斥。
+只返回 JSON：{"decision":"no-conflict","reason":"一句话说明双方结论一致、可同时成立或已有裁决的依据"}。
+确实互斥时用 conflict；原文已明确声明但未解决的互斥用 declared-conflict。缺少必要证据时用 insufficient-evidence，reason 说明具体缺什么。
+retry 只说明上次响应的协议错误，不是事实证据。`
+
+const PUBLICATION_RULES = `
+这是入库人工待办复核。核对提供的来源、正文和可用源码结论。源码仅适用于已核实的版本。
+只有影响关键事实、规则或实际操作且仍未解决的互斥结论才使用 conflict 或 declared-conflict。一般文档问题返回 no-conflict，并说明具体问题。
+两方主张请用同一对象和同一规则表述，使用具体对象名称，避免用“第一种”、出处或列举顺序区分。仅对可发布的冲突附加：
+"publication":{"subject":"对象","rule":"具体规则或操作","version":"共同版本或可证实的文档范围","conditions":"共同条件","impact":"实际后果","claims":[{"statement":"第一方明确主张","evidenceId":"e1"},{"statement":"第二方明确主张","evidenceId":"e2"}]}。
+优先选择 evidence.ref。需要引用新原文时，每方使用 {"statement":"主张","id":"材料编号","quote":"逐字引文"}。同一事项重复出现时沿用简洁一致的对象、规则和范围。
+`
+
+type ConflictScopeVerdict = {
+  decision: ConflictDecision
+  reason: string
+  publication?: { basis: ConflictReviewBasis; evidence: [ReviewEvidence, ReviewEvidence] }
+}
+interface ConflictScopeOptions { publication: true; targetPaths?: string[]; codeAnalysis?: CodeConflictAnalysis }
+
+export class UnverifiableConflictCandidate extends Error {}
+
+function publicationBasis(result: Record<string, unknown>, context: ReturnType<typeof conflictInput>, targetPaths?: string[]): NonNullable<ConflictScopeVerdict["publication"]> {
+  const basis = result.publication as Record<string, unknown> | undefined
+  const required = (value: unknown, field: string) => {
+    if (typeof value !== "string" || !value.trim()) throw new Error(`人工待办复核缺少 ${field}`)
+    return value.trim()
+  }
+  if (!basis || !Array.isArray(basis.claims) || basis.claims.length !== 2) throw new Error("人工待办复核须给出两条明确主张及逐字引文")
+  const claim = (raw: unknown) => {
+    const entry = raw as Record<string, unknown> | undefined
+    const statement = required(entry?.statement, "双方主张")
+    let cited = context.evidence.find(({ ref }) => ref === entry?.evidenceId)
+    if (!cited && typeof entry?.evidenceId === "string") {
+      // 材料编号只有唯一一条已校验引文时，才足以确定引用位置。
+      const matches = context.evidence.filter(({ id }) => id === entry.evidenceId)
+      if (matches.length === 1) cited = matches[0]
+    }
+    if (entry?.evidenceId !== undefined && !cited) {
+      const refs = context.evidence.map(({ ref }) => ref).join("、")
+      throw new Error(`人工待办复核引用了不存在的证据编号。请从 evidence.ref 中选择对应引文（可用编号：${refs}）。如需引用新原文，请省略 evidenceId，提供材料 id 和逐字 quote。`)
+    }
+    const material = context.materials.find(({ id }) => id === (cited?.id ?? entry?.id))
+    const quote = cited?.quote ?? required(entry?.quote, "逐字引文")
+    const range = material && locateReviewQuote(material.text, quote)
+    if (!material || !range) throw new Error("人工待办复核引文无法在实际材料中定位")
+    const offset = material.startLine - 1
+    return { statement, evidence: { path: material.path, revision: material.revision, snapshot: material.snapshot, text: quote,
+      startLine: offset + range.startLine, endLine: offset + range.endLine } }
+  }
+  const [left, right] = basis.claims.map(claim)
+  const compact = (value: string) => value.normalize("NFKC").replace(/\s+/g, "")
+  const statementKey = (value: string) => compact(value).replace(/[。.!！]+$/, "")
+  const quotes = [left, right].map(({ evidence }) => compact(evidence.text))
+  if (statementKey(left.statement) === statementKey(right.statement) || quotes[0].includes(quotes[1]) || quotes[1].includes(quotes[0])) {
+    throw new Error("人工待办复核须引用两条可区分且对同一操作给出相反结论的主张")
+  }
+  if (targetPaths?.length && ![left, right].some(({ evidence }) =>
+    targetPaths.includes(evidence.path) && (!evidence.snapshot || evidence.snapshot.side === "after"))) {
+    throw new Error("人工待办复核缺少目标页的当前正文依据")
+  }
+  return {
+    basis: {
+      subject: required(basis.subject, "对象"), rule: required(basis.rule, "规则"),
+      version: required(basis.version, "共同版本"), conditions: required(basis.conditions, "共同适用条件"),
+      claims: [left.statement, right.statement], impact: required(basis.impact, "实际影响"),
+      reason: required(result.reason, "自动核查结果"),
+    },
+    evidence: [left.evidence, right.evidence],
+  }
+}
 
 /** 仅选择已消费且实际包含引文的材料；原始快照位置和版本在复核时保留。 */
-function conflictInput(issue: Candidate, materials: ConflictMaterial[]) {
-  const evidence = (issue.evidence ?? []).map((entry) => {
+function conflictInput(issue: Candidate, materials: ConflictMaterial[], options?: ConflictScopeOptions) {
+  const evidence = (issue.evidence ?? []).map((entry, index) => {
     const material = materials.find((candidate) => candidate.path === entry.path && candidate.revision === entry.revision
-      && candidate.snapshot?.side === entry.snapshot?.side && candidate.snapshot?.runId === entry.snapshot?.runId && candidate.text.includes(entry.text))
-    if (!material) throw new Error("冲突复核证据缺少对应消费材料，不能脱离原文判断")
+      && candidate.snapshot?.side === entry.snapshot?.side && candidate.snapshot?.runId === entry.snapshot?.runId
+      && candidate.startLine <= entry.startLine && candidate.endLine >= entry.endLine && candidate.text.includes(entry.text))
+    if (!material) throw new UnverifiableConflictCandidate("冲突复核证据缺少对应消费材料，不能脱离原文判断")
     const { text, ...identity } = entry
-    return { id: material.id, ...identity, quote: text }
+    return { id: material.id, ...identity, quote: text, ref: options ? `e${index + 1}` : undefined }
   })
   const ids = new Set(evidence.map((entry) => entry.id))
   return {
     issue: { title: issue.title, description: issue.description, risk: issue.risk }, evidence,
-    materials: materials.filter((material) => ids.has(material.id)),
+    materials: materials.filter((material) => ids.has(material.id) ||
+      Boolean(options && (material.snapshot?.side === "source" || material.id === "source" || material.id.startsWith("source:lines-")))),
+    codeAnalysis: options?.codeAnalysis && {
+      status: options.codeAnalysis.status,
+      summary: options.codeAnalysis.summary,
+      repositories: options.codeAnalysis.repositories,
+      findings: options.codeAnalysis.findings.map((finding) => ({
+        ...finding, citations: finding.citations.map(({ id, quote }) => {
+          const code = options.codeAnalysis!.evidence.find((entry) => entry.id === id)
+          return { quote, path: code?.path, commit: code?.commit }
+        }),
+      })),
+    },
   }
 }
 
 /** 初筛不直接裁定冲突；独立核对双方的对象、版本和适用条件，避免把差异误报为矛盾。 */
-export async function verifyConflictScope(config: LlmConfig, issue: Candidate, materials: ConflictMaterial[], signal?: AbortSignal, processLog?: ReviewCheckLog): Promise<Record<string, boolean>> {
-  const context = conflictInput(issue, materials)
+export async function verifyConflictScope(config: LlmConfig, issue: Candidate, materials: ConflictMaterial[], signal?: AbortSignal, processLog?: ReviewCheckLog, options?: ConflictScopeOptions): Promise<ConflictScopeVerdict> {
+  const structured = supportsStrictJsonSchema(config)
+  const system = SYSTEM + (options ? PUBLICATION_RULES : "") +
+    (structured ? "\n按 Schema 输出。无需发布待办时，publication 填 null。" : "")
+  const context = conflictInput(issue, materials, options)
   let protocolError: string | undefined
   // 协议错误只重试复核；语义上的无法判断直接保留原因，不重新生成一批初筛候选。
   for (let attempt = 1; attempt <= 2; attempt++) {
-    const input = JSON.stringify({ ...context, retry: protocolError })
-    const budget = computeRemainingOutputBudget(config.maxContextSize, SYSTEM.length + input.length)
-    processLog?.record("review-conflict-verification-input", { attempt, input: JSON.parse(input), inputChars: SYSTEM.length + input.length, ...budget }, "review-conflict-verification")
+    const evidence = options ? context.evidence.map(({ id: _materialId, ...entry }) => entry) : context.evidence
+    const input = JSON.stringify({ ...context, evidence, retry: protocolError })
+    const budget = computeRemainingOutputBudget(config.maxContextSize, system.length + input.length)
+    processLog?.record("review-conflict-verification-input", { attempt, input: JSON.parse(input), inputChars: system.length + input.length, ...budget }, "review-conflict-verification")
     if (budget.outputTokens < 1_024) throw new Error("冲突适用范围复核材料超出上下文预算，该检查未完成")
     signal?.throwIfAborted()
     let output = ""
     let failure: Error | undefined
-    await streamChat(withLlmStage(config, "review-conflict-verification"), [{ role: "system", content: SYSTEM }, { role: "user", content: input }], {
+    let truncated = false
+    await streamChat(withLlmStage(config, "review-conflict-verification"), [{ role: "system", content: system }, { role: "user", content: input }], {
       onToken: (token) => { output += token }, onError: (error) => { failure = error },
-      onDone: (completion) => { if (completion?.truncated) failure = new Error("冲突适用范围复核输出截断") },
-    }, signal, { temperature: 0.1, reasoning: { mode: "off" }, max_tokens: budget.outputTokens })
+      onDone: (completion) => { truncated = completion?.truncated ?? false },
+    }, signal, {
+      temperature: 0.1, reasoning: { mode: "off" }, max_tokens: budget.outputTokens,
+      ...(structured ? { structuredOutput: CONFLICT_SCOPE_SCHEMA } : {}),
+    })
     signal?.throwIfAborted()
     if (failure) throw failure
-    let result: Record<string, unknown>
+    let result: ConflictScopeVerdict
     try {
-      result = JSON.parse(output.trim().replace(/^```(?:json)?\s*\n([\s\S]*?)\n```$/, "$1"))
-      if (!result || typeof result !== "object" || Array.isArray(result)) throw new Error("复核响应必须是 JSON 对象")
-      if (result.incomplete !== true && VERDICT_KEYS.some((key) => typeof result[key] !== "boolean")) throw new Error("复核响应缺少完整的五项布尔判定")
-      if (result.incomplete !== true && result.declaredDifference !== undefined && typeof result.declaredDifference !== "boolean") throw new Error("复核响应的 declaredDifference 必须是布尔值")
+      if (truncated) throw new Error("冲突适用范围复核输出截断，请精简判断与引文")
+      const response = parseLlmJson(output)
+      if (!response || typeof response !== "object" || Array.isArray(response)) throw new Error("复核响应必须是 JSON 对象")
+      const decision = CONFLICT_DECISIONS.find((value) => value === response.decision)
+      if (!decision) throw new Error("复核响应缺少有效的 decision")
+      if (typeof response.reason !== "string" || !response.reason.trim()) throw new Error("复核响应缺少判断依据")
+      result = { decision, reason: response.reason.trim() }
+      if (options && (decision === "conflict" || decision === "declared-conflict")) {
+        result.publication = publicationBasis(response, context, options.targetPaths)
+      }
     } catch (error) {
       protocolError = error instanceof Error ? error.message : String(error)
       processLog?.record("review-conflict-verification-result", { attempt, status: "invalid-response", output, error: protocolError }, "review-conflict-verification")
       continue
     }
-    processLog?.record("review-conflict-verification-result", { attempt, status: result.incomplete === true ? "incomplete" : "complete", result, materialIds: context.materials.map((entry) => entry.id) }, "review-conflict-verification")
-    if (result.incomplete === true) {
-      const reason = typeof result.reason === "string" && result.reason.trim() ? result.reason.trim() : "复核模型未说明具体原因"
-      const missing = Array.isArray(result.missingContext) ? result.missingContext.filter((entry): entry is string => typeof entry === "string" && !!entry.trim()) : []
-      throw new Error(`冲突的对象、版本或适用条件无法核实：${reason}${missing.length ? `；缺少：${missing.join("、")}` : ""}`)
-    }
-    // 兼容旧的五字段响应；缺少声明信息时仍保留普通冲突，不能当作已消解。
-    return { ...Object.fromEntries(VERDICT_KEYS.map((key) => [key, result[key] as boolean])), declaredDifference: result.declaredDifference === true }
+    const incomplete = result.decision === "insufficient-evidence"
+    processLog?.record("review-conflict-verification-result", { attempt, status: incomplete ? "incomplete" : "complete", result, materialIds: context.materials.map((entry) => entry.id) }, "review-conflict-verification")
+    if (incomplete) throw new Error(`冲突的对象、版本或适用条件无法核实：${result.reason}`)
+    return result
   }
-  throw new Error(`冲突适用范围复核响应协议异常：${protocolError}`)
+  throw new UnverifiableConflictCandidate(`冲突适用范围复核响应协议异常：${protocolError}`)
 }

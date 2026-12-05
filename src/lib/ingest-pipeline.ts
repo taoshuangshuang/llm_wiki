@@ -1,4 +1,5 @@
-/** 入库与审阅共享的应用级串行入口；租约只由持有者传给流水线内部调用。 */
+/** 匹配写入与后置审阅共享执行位，页面草稿使用独立执行位。 */
+let generationTail = Promise.resolve()
 let tail: Promise<void> = Promise.resolve()
 let active: symbol | undefined
 let pauseGate: Promise<void> | undefined
@@ -24,6 +25,21 @@ export async function withIngestPipeline<T>(operation: (lease: symbol) => Promis
     return await operation(active)
   } finally {
     active = undefined
+    release()
+  }
+}
+
+export async function withIngestGeneration<T>(operation: () => Promise<T>, signal?: AbortSignal, finishingWrite = false): Promise<T> {
+  signal?.throwIfAborted()
+  while (pauseGate && !finishingWrite) await pauseGate
+  const previous = generationTail
+  let release!: () => void
+  generationTail = new Promise<void>((resolve) => { release = resolve })
+  await previous
+  try {
+    signal?.throwIfAborted()
+    return await operation()
+  } finally {
     release()
   }
 }

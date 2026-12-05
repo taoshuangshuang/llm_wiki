@@ -6,7 +6,7 @@ import { apiServerStatus, clipServerStatus } from "@/commands/fs"
 import { Button } from "@/components/ui/button"
 import { API_SERVER_HEALTH_URL, API_SERVER_PORT } from "@/lib/api-server-constants"
 import { useUpdateStore, hasAvailableUpdate } from "@/stores/update-store"
-import { checkForUpdates, toLatestReleaseUrl } from "@/lib/update-check"
+import { checkForUpdates, toLatestReleaseUrl, UPDATE_CHECK_ENABLED } from "@/lib/update-check"
 import { saveUpdateCheckState } from "@/lib/project-store"
 import { useAppDialog } from "@/stores/app-dialog-store"
 
@@ -147,7 +147,7 @@ export function AboutSection() {
       </div>
 
       {/* ── Update check card ──────────────────────────────────── */}
-      <div className="space-y-3 rounded-md border p-4">
+      {UPDATE_CHECK_ENABLED && <div className="space-y-3 rounded-md border p-4">
         <div className="flex items-center justify-between gap-3">
           <div className="min-w-0">
             <div className="text-sm font-medium">{t("settings.sections.about.updateCheck")}</div>
@@ -203,7 +203,7 @@ export function AboutSection() {
           />
           {t("settings.sections.about.autoCheck")}
         </label>
-      </div>
+      </div>}
 
       <div className="rounded-md border p-4 text-sm">
         <div className="font-medium">LLM Wiki</div>

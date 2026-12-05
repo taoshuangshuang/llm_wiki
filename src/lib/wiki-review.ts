@@ -16,9 +16,9 @@ import { isReviewContentPath } from "./review-checks/types"
 import { reviewMaterialSegments } from "./review-checks/segments"
 import { reviewRetrievalContext } from "./ingest-review-materials"
 import { repairWikiReviewIssues } from "./wiki-review-repair"
-import { loadWikiReviewCheckpoints, checkpointDependenciesCurrent, saveWikiModuleCheckpoint, type WikiModuleCheckpoint } from "./wiki-review-checkpoints"
+import { loadWikiReviewCheckpoints, checkpointDependenciesCurrent, canResumeWikiModule, needsConflictPolicyRecheck, saveWikiModuleCheckpoint, type WikiModuleCheckpoint } from "./wiki-review-checkpoints"
 import type { RetrievalResult } from "./evidence-retrieval"
-import { createCodeConflictAnalyzer } from "./code-conflict-analysis"
+import { isPublishableConflict, reusePublishedConflicts } from "./conflict-recheck"
 
 export interface WikiReviewProgress { completed: number; total: number; detail: string }
 export interface WikiReviewReport { status: "complete" | "partial" | "incomplete" | "cancelled"; items: ReviewItem[]; reasons: string[]; changedPages?: string[] }
@@ -72,7 +72,7 @@ async function findingItem(finding: ReviewFinding): Promise<ReviewItem> {
   const identity = `${finding.type}\0${[...finding.affectedPages].sort().join("|")}\0${finding.evidence.map((entry) => entry.text).sort().join("|")}`
   const logicalId = (await contentRevision(identity)).slice(7)
   const evidenceVersion = (await contentRevision(JSON.stringify(finding.evidence.map(({ path, revision, text }) => ({ path, revision, text })).sort((a, b) => a.path.localeCompare(b.path))))).slice(7)
-  const item: ReviewItem = { ...finding, schemaVersion: 2, logicalId, evidenceVersion, id: "", options: [], resolved: false, createdAt: Date.now() }
+  const item: ReviewItem = { ...finding, critical: Boolean(finding.conflictReview) || undefined, schemaVersion: 2, logicalId, evidenceVersion, id: "", options: [], resolved: false, createdAt: Date.now() }
   item.id = reviewIdFor(item)
   return item
 }
@@ -97,26 +97,26 @@ export async function runWikiReview(projectPath: string, config: LlmConfig, sign
     const knownPaths = loaded.pages.map((page) => page.path)
     const policy = `${prompts.backgroundReview}\n${prompts.review}`
     const common = { policy, llmConfig: config, outputLanguage: useWikiStore.getState().outputLanguage, signal }
-    const analyzeCode = createCodeConflictAnalyzer(projectPath, config, signal, undefined, common.outputLanguage)
     const checkpoints = await loadWikiReviewCheckpoints(projectPath)
     const batches = await Promise.all(loaded.batches.map(async (batch) => ({ ...batch,
       key: await contentRevision(JSON.stringify({ moduleId: batch.moduleId, paths: batch.pages.map((page) => page.path) })),
     })))
-    // 续跑以批次完成状态为准；全库、规则及正文变化不回退已经保存的进度。
-    const completed = new Set(batches.filter((batch) => checkpoints.modules[batch.key]?.status === "complete"
-      && Array.isArray(checkpoints.modules[batch.key].items)).map((batch) => batch.key))
+    const completed = new Set(batches.filter((batch) => canResumeWikiModule(checkpoints.modules[batch.key])).map((batch) => batch.key))
+    const recheckedLegacyIds = new Set<string>()
     let processed = completed.size
     const oldItems = await loadReviewItems(projectPath)
     const handled = new Set(oldItems.filter((item) => item.resolved || item.hidden || item.dismissed).map((item) => item.id))
     const accept = (entries: ReviewItem[]) => {
-      for (const item of entries) if (!handled.has(item.id)) items.set(item.id, item)
+      const accepted = reusePublishedConflicts(entries.filter((item) => !handled.has(item.id)), [...items.values(), ...oldItems])
+      for (const item of accepted) items.set(item.id, item)
       // 页面按当前累计快照展示，不必等待整轮检查；恢复旧事项也走同一入口。
       onItems?.([...items.values()])
+      return accepted
     }
     for (const batch of batches) if (completed.has(batch.key)) {
       const previous = checkpoints.modules[batch.key]
-      accept(previous.items)
-      for (const item of previous.items) restoredItemIds.add(item.id)
+      for (const id of previous.legacyConflictIds ?? []) recheckedLegacyIds.add(id)
+      for (const item of accept(previous.items)) restoredItemIds.add(item.id)
     }
     if (processed) onProgress?.({ completed: processed, total: batches.length, detail: `已恢复完成批次：${processed}/${batches.length}` })
     const referenceIssues = await inspectWikiReferences(projectPath, loaded.pages)
@@ -137,13 +137,17 @@ export async function runWikiReview(projectPath: string, config: LlmConfig, sign
       if (completed.has(key)) continue
       onProgress?.({ completed: processed, total: batches.length, detail: `正在检查：${batch.name}（${batch.pages.length} 篇）` })
       const moduleItems = new Map<string, ReviewItem>()
-      const acceptModule = (entries: ReviewItem[]) => { accept(entries); for (const entry of entries) moduleItems.set(entry.id, entry) }
+      const acceptModule = (entries: ReviewItem[]) => { for (const entry of accept(entries)) moduleItems.set(entry.id, entry) }
       let checkpoint: WikiModuleCheckpoint | undefined
       try {
         // 格式或前一模块的自动整理可能改变正文，开始本批前刷新完整快照。
         const targets = await Promise.all(batch.pages.map(async (page) => { const text = await readFile(`${projectPath}/${page.path}`); return { ...page, text, revision: await contentRevision(text), endLine: text.split("\n").length } }))
+        const scopeChecks: NonNullable<WikiModuleCheckpoint["scopeChecks"]> = []
+        const previous = checkpoints.modules[key]
+        const legacyConflictIds = [...new Set([...previous?.legacyConflictIds ?? [],
+          ...(previous?.items ?? []).filter(needsConflictPolicyRecheck).map((item) => item.id)])]
         checkpoint = { executionId: crypto.randomUUID(), moduleId: batch.moduleId, name: batch.name, status: "running",
-          members: targets.map(({ path, revision }) => ({ path, revision })), dependencies: [], items: [], updatedAt: Date.now() }
+          members: targets.map(({ path, revision }) => ({ path, revision })), dependencies: [], items: [], scopeChecks, ...(legacyConflictIds.length ? { legacyConflictIds } : {}), updatedAt: Date.now() }
         await saveWikiModuleCheckpoint(projectPath, key, checkpoint)
         const retrieved: RetrievalResult[] = []
         for (let offset = 0; offset < targets.length; offset += 8) retrieved.push(await prepareReviewMaterials({
@@ -165,14 +169,12 @@ export async function runWikiReview(projectPath: string, config: LlmConfig, sign
         }
         for (const segment of segments) {
           const targetPaths = segment.filter((page) => page.role === "page").map((page) => page.path)
-          const result = await checkKnowledge({ ...common, materials: segment, targetPaths, context, analyzeCode })
+          const result = await checkKnowledge({ ...common, materials: segment, targetPaths, context, criticalOnly: true,
+            onScopeCheck: async (verdict, evidence, reason) => { scopeChecks.push({ verdict, evidence, reason }) },
+          })
           if (result.status !== "complete") { complete = false; reasons.push(`${batch.name}：${result.reason ?? "已有知识检查未完成"}`) }
-          knowledgeItems.push(...await Promise.all(result.issues.map(findingItem)))
-          for (const finding of result.pending ?? []) {
-            const item = await findingItem(finding)
-            item.type = "confirm"; item.logicalId = (await contentRevision(`confirm\0${item.logicalId}`)).slice(7); item.id = reviewIdFor(item)
-            knowledgeItems.push(item)
-          }
+          const findings = result.status === "complete" ? result.issues : result.issues.filter((item) => item.type !== "contradiction")
+          knowledgeItems.push(...await Promise.all(findings.map(findingItem)))
         }
         // 只有本批关系检查完整时才自动整理，避免遗漏冲突的部分材料触发合并。
         acceptModule(complete ? await repairWikiReviewIssues(projectPath, "knowledge", knowledgeItems, config, schema, knownPaths, signal, onChanged) : knowledgeItems)
@@ -196,6 +198,7 @@ export async function runWikiReview(projectPath: string, config: LlmConfig, sign
         checkpoint.reason = checkpoint.status === "complete" ? undefined : "模块存在未完成检查或证据变化"
         checkpoint.updatedAt = Date.now()
         await saveWikiModuleCheckpoint(projectPath, key, checkpoint, true)
+        if (checkpoint.status === "complete") for (const id of legacyConflictIds) recheckedLegacyIds.add(id)
         checkpoints.modules[key] = checkpoint
       } catch (error) {
         if (checkpoint) {
@@ -222,13 +225,13 @@ export async function runWikiReview(projectPath: string, config: LlmConfig, sign
     }
     const changedVersions = new Map<string, string>()
     for (const path of changedPages) changedVersions.set(path, await contentRevision(await readFile(`${projectPath}/${path}`)))
-    const stored = changedPages.size || structureCheckedPaths.length ? await loadReviewItems(projectPath) : []
-    const retired: ReviewItem[] = stored.filter((item) => !items.has(item.id) && item.evidence?.some((entry) =>
+    const stored = changedPages.size || structureCheckedPaths.length || recheckedLegacyIds.size ? await loadReviewItems(projectPath) : []
+    const retired: ReviewItem[] = stored.filter((item) => !items.has(item.id) && (recheckedLegacyIds.has(item.id) || item.evidence?.some((entry) =>
       !["before", "source"].includes(entry.snapshot?.side ?? "") && changedVersions.has(entry.path) && changedVersions.get(entry.path) !== entry.revision,
-    )).map((item) => ({ ...item, historical: true }))
+    ))).map((item) => ({ ...item, historical: true }))
     // 本轮格式检查覆盖了全库页面；旧版本报出而本轮未重现的结构事项已过期。
     retired.push(...retireStaleStructureItems(stored.filter((item) => !retired.some((entry) => entry.id === item.id)), structureCheckedPaths, items.keys()))
-    await saveReviewItems(projectPath, [...retired, ...items.values()])
+    await saveReviewItems(projectPath, [...retired, ...[...items.values()].filter(isPublishableConflict)])
     const saved = await loadReviewItems(projectPath)
     for (const item of saved) if (item.resolved || item.hidden || item.dismissed) items.delete(item.id)
     if (useWikiStore.getState().project?.path === projectPath) useReviewStore.getState().setItems(saved)

@@ -8,9 +8,9 @@
  */
 export type IngestStage = "page-match" | "merge" | "generation" | "analysis"
 
-/** 页面主题核对：输出 JSON 且要求 selectedPath。 */
+/** 页面主题核对：输出 JSON 且要求 selectedId 或兼容的 selectedPath。 */
 export function isPageMatchPrompt(system: string): boolean {
-  return system.includes("selectedPath")
+  return system.includes("selectedId") || system.includes("selectedPath")
 }
 
 /** 页面合并：模板要求整合 previously_collected_material / additional_material。 */

@@ -1,6 +1,6 @@
 /** 独立检查的材料与结果协议；不携带入库任务、审阅 UI 或持久化状态。 */
 import type { LlmConfig } from "@/stores/wiki-store"
-import type { ReviewEvidence } from "@/stores/review-store"
+import type { ConflictReviewBasis, ReviewEvidence } from "@/stores/review-store"
 import type { CodeConflictAnalysis } from "../code-conflict-types"
 
 /** 诊断接收器由执行入口注入；检查不依赖日志文件或入库日志实例。 */
@@ -20,6 +20,8 @@ export interface ReviewFinding {
   risk?: string
   evidence: ReviewEvidence[]
   affectedPages: string[]
+  conflictReview?: ConflictReviewBasis
+  outcome?: string
   codeAnalysis?: CodeConflictAnalysis
 }
 export type ReviewCheckScope = Omit<ReviewMaterial, "text">
@@ -41,6 +43,8 @@ export interface PageCheckIssue {
   manual?: boolean
   description: string
   sourceEvidence: string
+  /** 程序定位的实际来源或合并前页面引文。 */
+  sourceReference?: ReviewEvidence
   pageEvidence: string
   pages: string[]
 }

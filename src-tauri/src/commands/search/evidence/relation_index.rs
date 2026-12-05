@@ -200,7 +200,7 @@ pub(super) fn refresh(project_path: &str, paths: Option<&BTreeSet<std::path::Pat
     let current = project.snapshot.read().map_err(|_| "关系索引快照不可用")?.clone();
     let mut next;
     if paths.is_none() || !current.initialized {
-        let request = Request { project_path: root.to_string_lossy().into_owned(), scene: "qa".into(), targets: Vec::new(), scope: None, channels: None, budget: None, checkpoint: None };
+        let request = Request { project_path: root.to_string_lossy().into_owned(), scene: "qa".into(), targets: Vec::new(), scope: None, channels: None, budget: None, checkpoint: None, candidate_paths_only: false };
         let mut warnings = Vec::new();
         let pages = read_pages(&request, "wiki", &mut warnings, Instant::now() + Duration::from_secs(60))?;
         if !warnings.is_empty() { return Err(warnings.join("；")); }

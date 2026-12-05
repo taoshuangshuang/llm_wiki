@@ -704,6 +704,10 @@ pub struct SavedImage {
     pub index: u32,
     pub mime_type: String,
     pub page: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pdf_before_line: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pdf_top: Option<f32>,
     pub width: u32,
     pub height: u32,
     /// Path of the written file, relative to `dest_dir_relative_to`.
@@ -750,6 +754,35 @@ fn ext_for_mime(mime: &str) -> &'static str {
     }
 }
 
+// Match PDFium's plain-text lines to character geometry without rewriting text.
+fn pdf_text_line_positions(
+    text: &pdfium_render::prelude::PdfPageText<'_>,
+) -> Option<Vec<(usize, f32)>> {
+    let plain = text.all();
+    let chars = text.chars();
+    let mut glyphs = chars
+        .iter()
+        .filter_map(|glyph| glyph.unicode_char().map(|c| (c, glyph)))
+        .filter(|(c, _)| !c.is_whitespace());
+    let mut positions = Vec::new();
+    for (line, value) in plain.lines().enumerate() {
+        let mut top = None;
+        for c in value.chars().filter(|c| !c.is_whitespace()) {
+            let (actual, glyph) = glyphs.next()?;
+            if c != actual {
+                return None;
+            }
+            if top.is_none() {
+                top = glyph.tight_bounds().ok().map(|bounds| bounds.top().value);
+            }
+        }
+        if let Some(top) = top {
+            positions.push((line, top));
+        }
+    }
+    glyphs.next().is_none().then_some(positions)
+}
+
 /// PDF: extract every embedded image AND write each to
 /// `dest_dir / img-<index>.<ext>`. `rel_to` is the directory the
 /// returned `rel_path` is anchored at (typically the wiki root).
@@ -791,6 +824,7 @@ pub fn extract_and_save_pdf_images(
 
     'pages: for (page_idx, page) in doc.pages().iter().enumerate() {
         let mut page_has_meaningful_text: Option<bool> = None;
+        let mut positions = None;
         for object in page.objects().iter() {
             total_objects += 1;
             let image = match object.as_image_object() {
@@ -864,10 +898,25 @@ pub fn extract_and_save_pdf_images(
             let (rel_path, abs_path) = save_one_image(&png_bytes, dest_dir, rel_to, &file_name)?;
             let sha256 = sha256_hex(&png_bytes);
 
+            let lines = positions.get_or_insert_with(|| {
+                page.text()
+                    .ok()
+                    .and_then(|text| pdf_text_line_positions(&text))
+            });
+            let bounds = object.bounds().ok();
+            let pdf_before_line = bounds.as_ref().and_then(|bounds| {
+                lines.as_ref()?
+                    .iter()
+                    .find(|(_, top)| *top <= bounds.bottom().value)
+                    .map(|(line, _)| *line)
+            });
+
             out.push(SavedImage {
                 index: idx,
                 mime_type: "image/png".to_string(),
                 page: Some((page_idx + 1) as u32),
+                pdf_before_line,
+                pdf_top: bounds.map(|bounds| bounds.top().value),
                 width,
                 height,
                 rel_path,
@@ -971,6 +1020,8 @@ pub fn extract_and_save_office_images(
             index: idx,
             mime_type,
             page,
+            pdf_before_line: None,
+            pdf_top: None,
             width,
             height,
             rel_path,
@@ -1069,6 +1120,49 @@ pub async fn extract_and_save_office_images_cmd(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pdf_text_positions_match_extracted_line_order() {
+        use pdfium_render::prelude::*;
+
+        let _guard = crate::commands::fs::lock_pdfium();
+        let library_name = if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
+            "libpdfium-x86_64.dylib"
+        } else if cfg!(target_os = "macos") {
+            "libpdfium.dylib"
+        } else if cfg!(target_os = "windows") {
+            "pdfium.dll"
+        } else if cfg!(target_arch = "aarch64") {
+            "libpdfium-arm64.so"
+        } else {
+            "libpdfium.so"
+        };
+        let library = Path::new(env!("CARGO_MANIFEST_DIR")).join("pdfium").join(library_name);
+        let pdfium = Pdfium::new(Pdfium::bind_to_library(library).unwrap());
+        let mut document = pdfium.create_new_pdf().unwrap();
+        let font = document.fonts_mut().helvetica();
+        let mut page = document
+            .pages_mut()
+            .create_page_at_end(PdfPagePaperSize::a4())
+            .unwrap();
+        for (label, y) in [("Before chart", 700.0), ("After chart", 500.0)] {
+            page.objects_mut()
+                .create_text_object(
+                    PdfPoints::new(50.0),
+                    PdfPoints::new(y),
+                    label,
+                    font,
+                    PdfPoints::new(12.0),
+                )
+                .unwrap();
+        }
+        let text = page.text().unwrap();
+        let plain = text.all();
+        let positions = pdf_text_line_positions(&text).unwrap();
+        let below_chart = positions.iter().find(|(_, top)| *top <= 600.0).unwrap();
+        assert_eq!(plain.lines().nth(below_chart.0), Some("After chart"));
+        assert_eq!(plain.lines().nth(positions[0].0), Some("Before chart"));
+    }
 
     #[test]
     fn is_media_path_recognizes_pptx_docx_xlsx() {

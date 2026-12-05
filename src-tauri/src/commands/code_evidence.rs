@@ -72,7 +72,7 @@ async fn output(command: &mut Command) -> Result<(i32, String), String> {
     let mut child = command.spawn().map_err(|e| e.to_string())?;
     let stdout = child.stdout.take().ok_or("无法读取取证命令输出")?;
     let mut bytes = Vec::new();
-    tokio::time::timeout(Duration::from_secs(20), stdout.take(2_000_001).read_to_end(&mut bytes))
+    tokio::time::timeout(Duration::from_secs(180), stdout.take(2_000_001).read_to_end(&mut bytes))
         .await.map_err(|_| "源码检索超时")?.map_err(|e| e.to_string())?;
     if bytes.len() > 2_000_000 { return Err("源码检索输出超出限制".into()); }
     let status = tokio::time::timeout(Duration::from_secs(5), child.wait())
@@ -158,9 +158,10 @@ fn snippets(candidates: Vec<Candidate>, repository: &Path) -> (Vec<CodeEvidence>
 
 /// 取证只运行结构化参数的 CodeGraph/Git 读命令，不执行模型给出的命令。
 #[tauri::command]
-pub async fn collect_code_evidence(project_path: String, repository: String, queries: Vec<String>, paths: Vec<String>) -> Result<CodeEvidenceResult, String> {
-    tokio::time::timeout(Duration::from_secs(60), collect_inner(project_path, repository, queries, paths))
-        .await.map_err(|_| "本次仓库源码取证超过 60 秒".to_string())?
+pub async fn collect_code_evidence(project_path: String, repository: String, queries: Vec<String>, paths: Vec<String>, timeout_ms: Option<u64>) -> Result<CodeEvidenceResult, String> {
+    let timeout = Duration::from_millis(timeout_ms.unwrap_or(180_000).clamp(1, 180_000));
+    tokio::time::timeout(timeout, collect_inner(project_path, repository, queries, paths))
+        .await.map_err(|_| "源码取证超时".to_string())?
 }
 
 async fn collect_inner(project_path: String, repository: String, queries: Vec<String>, paths: Vec<String>) -> Result<CodeEvidenceResult, String> {
@@ -203,19 +204,39 @@ async fn collect_inner(project_path: String, repository: String, queries: Vec<St
             Err(_) => notes.push("CodeGraph 命令不可用，使用 Git 文本检索补查".into()),
         }
     } else { notes.push("仓库及父目录没有 CodeGraph 索引，使用 Git 文本检索".into()); }
-    // 文本补查同时覆盖当前未提交内容；少量命中补充索引缺失或过期的情况。
-    let mut args = vec!["grep", "--untracked", "-n", "-I", "-m", "2", "-F"];
+    // 搜索先限定绑定路径和源码类型，只输出匹配词与行号供后续定位。
+    let mut args = vec!["grep", "--untracked", "-n", "-I", "-m", "2", "-o", "-F"];
     for query in &queries { args.extend(["-e", query.as_str()]); }
     args.push("--");
-    let (grep_status, matches) = git(&repository, &args).await?;
-    if grep_status != 0 && grep_status != 1 { notes.push("Git 文本补查失败".into()); }
+    let extensions = ["java", "kt", "ts", "tsx", "js", "jsx", "py", "go", "rs", "xml", "sql", "yaml", "yml", "properties"];
+    let scopes: Vec<String> = preferred.iter().filter_map(|path| {
+        path.strip_prefix(&repository).ok().map(|path| path.to_string_lossy().replace('\\', "/"))
+    }).filter(|path| !path.is_empty()).collect();
     let mut fallback = Vec::new();
-    for line in matches.lines() {
-        let mut parts = line.splitn(3, ':');
-        let (Some(path), Some(line)) = (parts.next(), parts.next().and_then(|part| part.parse::<usize>().ok())) else { continue };
-        if let Ok(path) = contained_path(&repository, path).and_then(|path| if source_file(&repository, &path) { Ok(path) } else { Err("非源码文件".into()) }) {
-            fallback.push(Candidate { path, line, end: line + 35, via: "git-grep".into(), name: String::new() });
+    for scoped in if scopes.is_empty() { vec![false] } else { vec![true, false] } {
+        let pathspecs: Vec<String> = if scoped {
+            scopes.iter().map(|path| format!(":(top,literal){path}")).collect()
+        } else {
+            extensions.iter().map(|ext| format!(":(top,glob)**/*.{ext}")).collect()
+        };
+        let mut search_args = args.clone();
+        search_args.extend(pathspecs.iter().map(String::as_str));
+        search_args.extend([":(exclude,glob)**/target/**", ":(exclude,glob)**/node_modules/**",
+            ":(exclude,glob)**/dist/**", ":(exclude,glob)**/build/**"]);
+        let matches = match git(&repository, &search_args).await {
+            Ok((0 | 1, matches)) => matches,
+            Ok(_) => { notes.push("Git 文本补查失败".into()); break; }
+            Err(error) => { notes.push(format!("Git 文本补查：{error}")); break; }
+        };
+        for line in matches.lines() {
+            let mut parts = line.splitn(3, ':');
+            let (Some(path), Some(line)) = (parts.next(), parts.next().and_then(|part| part.parse::<usize>().ok())) else { continue };
+            if let Ok(path) = contained_path(&repository, path).and_then(|path| if source_file(&repository, &path) { Ok(path) } else { Err("非源码文件".into()) }) {
+                fallback.push(Candidate { path, line, end: line + 35, via: "git-grep".into(), name: String::new() });
+                if fallback.len() >= 96 { break; }
+            }
         }
+        if !fallback.is_empty() || !candidates.is_empty() { break; }
     }
     fallback.sort_by_key(|item| (!preferred.is_empty() && !preferred.iter().any(|path| item.path.starts_with(path))) as u8);
     candidates.extend(fallback);
@@ -271,7 +292,7 @@ mod tests {
         assert_eq!(git(&repo, &["add", "."]).await.unwrap().0, 0);
         assert_eq!(git(&repo, &["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "fixture"]).await.unwrap().0, 0);
         let result = collect_code_evidence(root.to_string_lossy().into_owned(), repo.to_string_lossy().into_owned(),
-            vec!["Engine".into()], vec!["src".into()]).await.unwrap();
+            vec!["Engine".into()], vec!["src".into()], None).await.unwrap();
         assert!(!result.evidence.is_empty());
         assert_eq!(result.evidence[0].path, "src/Engine.java");
         assert!(result.evidence[0].text.contains("return true"));
@@ -322,7 +343,7 @@ mod tests {
         let project = std::env::var("LLM_WIKI_SOURCE_SMOKE_PROJECT").unwrap();
         let repository = std::env::var("LLM_WIKI_SOURCE_SMOKE_REPOSITORY").unwrap();
         let symbol = std::env::var("LLM_WIKI_SOURCE_SMOKE_SYMBOL").unwrap();
-        let result = collect_code_evidence(project.clone(), repository.clone(), vec![symbol], vec![]).await.unwrap();
+        let result = collect_code_evidence(project.clone(), repository.clone(), vec![symbol], vec![], None).await.unwrap();
         assert!(result.evidence.iter().any(|evidence| evidence.via == "codegraph"));
         assert!(verify_code_evidence(project, repository, result.commit.clone(), result.config_revision, result.evidence.clone()).await.unwrap());
         println!("CodeGraph 实仓取证通过，{} 个片段，commit {}", result.evidence.len(), result.commit);

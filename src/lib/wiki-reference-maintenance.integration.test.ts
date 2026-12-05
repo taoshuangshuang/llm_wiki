@@ -39,14 +39,14 @@ describe("入库后的全库引用维护", () => {
     for (const anchor of ["参数 tenantId", "参数-tenantid", "参数-tenantid-1", "另一个章节", "^block", "参数　TenantID", " 参数tenantid ", "#另一个章节#", "%E5%8F%A6%E4%B8%80%E4%B8%AA%E7%AB%A0%E8%8A%82"]) expect(hasWikiSection(content, anchor)).toBe(true)
     for (const anchor of ["示例章节", "", "#", "参数"]) expect(hasWikiSection(content, anchor)).toBe(false)
   })
-  it("维护历史入链和 related，保留存在的章节、别名，缺失章节退回页面，并跳过代码", async () => {
+  it("维护历史入链和 related，保留存在的章节、别名，保留待修正的章节引用，并跳过代码", async () => {
     const before = markdown("历史", "[[A#保留章节|说明]] [[wiki/concepts/A.md#已移除|旧说明]] [[X]]\n`[[A]]`\n```md\n[[A]]\n```", "[A]")
     await writeFileRaw(`${project.path}/${history}`, before)
     const run = await beginIngestRun(project.path, "test", "raw/sources/来源.md", "来源.md", "事实。")
     const redirects = new Map([["A", target], ["concepts/A", target]])
     expect(await maintainWikiReferences(project.path, [target], redirects, run.runId)).toEqual([history])
     const after = await readFileRaw(`${project.path}/${history}`)
-    expect(after).toContain("[[B#保留章节|说明]] [[B|旧说明]] [[X]]")
+    expect(after).toContain("[[B#保留章节|说明]] [[wiki/concepts/A.md#已移除|旧说明]] [[X]]")
     expect(after).toContain("`[[A]]`\n```md\n[[A]]\n```")
     expect(after).toContain('related: ["B"]')
     const saved = await loadIngestRun(project.path, run.runId)
@@ -88,13 +88,12 @@ describe("入库后的全库引用维护", () => {
     for (const path of [history, second]) expect(await readFileRaw(`${project.path}/${path}`)).toContain("[[B]]")
   })
 
-  it("未知目标照常保留，格式阶段只报告缺页；缺章节降级为整页链接，同页同目标去重且有效章节不误报", async () => {
+  it("保留未知目标和锚点，格式阶段记录缺页及缺失章节", async () => {
     const text = markdown("历史", "[[X]] [[X]] [[X#任意锚点]] [[B#保留章节]] [[B#保留 章节|别名]] [[B#不存在]] [[#当前章节]]\n## 当前章节\n`[[示例]]`", "[X]")
     await writeFileRaw(`${project.path}/${history}`, text)
     const material = { id: "after", path: history, text, revision: await contentRevision(text), startLine: 1, endLine: text.split("\n").length }
     const issues = await inspectWikiReferences(project.path, [material])
-    expect(issues).toHaveLength(1)
-    expect(issues.map((issue) => issue.pageEvidence)).toEqual(["X"])
+    expect(issues.map((issue) => issue.pageEvidence)).toEqual(["X", "B#不存在"])
     expect(issues[0].description).toBe("失效引用 [[X]]：目标页面不存在或名称不唯一")
     expect(issues.every((issue) => issue.manual)).toBe(true)
     expect(await readFileRaw(`${project.path}/${history}`)).toBe(text)
@@ -107,6 +106,22 @@ describe("入库后的全库引用维护", () => {
 })
 
 describe("related 自引用", () => {
+  it("页头与正文共用旧标题和路径解析，保留未知目标并移除归一化后的自引用", async () => {
+    await writeFileRaw(`${project.path}/${target}`, markdown("旧 查询标题", "事实。"))
+    const before = markdown(
+      "历史标题",
+      "[[旧查询标题]] [[wiki/concepts/B.md]] [[未知]]",
+      "[旧查询标题, wiki/concepts/B.md, 历史标题, 未知]",
+    )
+    await writeFileRaw(`${project.path}/${history}`, before)
+
+    expect(await maintainWikiReferences(project.path, [history], new Map())).toEqual([history])
+    const after = await readFileRaw(`${project.path}/${history}`)
+    expect(after).toContain('related: ["B", "未知"]')
+    expect(after).toContain("[[B]] [[B]] [[未知]]")
+    expect(await maintainWikiReferences(project.path, [history], new Map())).toEqual([])
+  })
+
   it("维护引用时删除指向本页自身的 related 条目", async () => {
     const before = markdown("历史", "普通正文。", '["B", "历史"]')
     await writeFileRaw(`${project.path}/${history}`, before)

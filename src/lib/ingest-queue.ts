@@ -1,13 +1,13 @@
 import { readFile, writeFile } from "@/commands/fs"
-import { autoIngest } from "./ingest"
+import { autoIngest, type IngestCommitRunner } from "./ingest"
 import { normalizePath, isAbsolutePath } from "@/lib/path-utils"
 import { getProjectPathById } from "@/lib/project-identity"
 import { hasUsableLlm } from "@/lib/has-usable-llm"
 import { getTaskLlmConfig } from "@/lib/llm-task-routing"
-import { IngestCommitCoordinator } from "@/lib/ingest-commit-coordinator"
 import { isFileApprovalRequired } from "@/lib/file-approval-error"
 import { setIngestPipelinePaused, withIngestPipeline } from "./ingest-pipeline"
 import { IngestProcessLog } from "./ingest-process-log"
+import { isProviderBudgetRejection } from "./llm-recovery"
 
 // ── Types ─────────────────────────────────────────────────────────────────
 
@@ -34,14 +34,12 @@ interface ActiveIngestRun {
   epoch: number
   controller: AbortController
   writtenFiles: string[]
-  releaseCommitTurn: () => void
   commitActive: boolean
   completion: Promise<void>
 }
 
 const activeRuns = new Map<string, ActiveIngestRun>()
-let commitCoordinator = new IngestCommitCoordinator()
-const workerLimit = 1
+const workerLimit = 2
 let scheduling = false
 let queueEpoch = 0
 /** User-controlled pause. When true, processNext stops handing pending
@@ -89,7 +87,7 @@ function resetQueueAccounting(): void {
 }
 
 export function setIngestWorkerLimit(_limit: number): void {
-  // 保留旧设置接口兼容性；文档入库固定串行。
+  // 保留旧设置接口。两个来源可交错准备，各阶段的执行位由导入流水线控制。
   if (currentProjectId && !paused) processNext(currentProjectId)
 }
 
@@ -804,7 +802,6 @@ export function clearQueueState(): void {
   clearUsageLimitAutoResume()
   for (const run of activeRuns.values()) {
     run.controller.abort()
-    run.releaseCommitTurn()
   }
   if (sweepAbortController) {
     sweepAbortController.abort()
@@ -824,7 +821,6 @@ export function clearQueueState(): void {
   activeQueueWriteEpoch += 1
   activeQueueWriteRunning = false
   for (const request of pendingActiveQueueWrites.splice(0)) request.resolve(false)
-  commitCoordinator = new IngestCommitCoordinator()
 }
 
 /**
@@ -849,7 +845,6 @@ export async function pauseQueue(): Promise<void> {
   const runs = [...activeRuns.values()]
   for (const run of runs) {
     run.controller.abort()
-    run.releaseCommitTurn()
   }
   if (sweepAbortController) {
     sweepAbortController.abort()
@@ -1032,7 +1027,7 @@ async function runTask(
   projectPath: string,
   task: IngestTask,
   run: ActiveIngestRun,
-  runCommit: ReturnType<IngestCommitCoordinator["reserve"]>["runCommit"],
+  runCommit: IngestCommitRunner,
 ): Promise<void> {
   const fullSourcePath = isAbsolutePath(task.sourcePath)
     ? normalizePath(task.sourcePath)
@@ -1043,6 +1038,7 @@ async function runTask(
 
   const processLog = new IngestProcessLog(projectPath, fullSourcePath, crypto.randomUUID(), "queue")
   let sourceSkip: import("./ingest-source-content").IngestSourceSkip | undefined
+  let terminalStatus: IngestTask["status"] | "skipped" | undefined
   try {
     const config = getTaskLlmConfig("ingest")
     processLog.registerSecrets(config)
@@ -1074,6 +1070,7 @@ async function runTask(
     if (sourceSkip) {
       queue = queue.filter((candidate) => candidate.id !== task.id)
       await saveQueue(projectPath)
+      terminalStatus = "skipped"
       processLog.record("queue-skipped", sourceSkip)
       return
     }
@@ -1084,6 +1081,7 @@ async function runTask(
     completedSinceIdle++
     processedSinceDrain = true
     await saveQueue(projectPath)
+    terminalStatus = "done"
     processLog.record("queue-completed", { writtenFiles })
     console.log(`[Ingest Queue] Done: ${task.sourcePath}`)
   } catch (err) {
@@ -1101,7 +1099,7 @@ async function runTask(
 
     const message = err instanceof Error ? err.message : String(err)
     if (
-      isFileApprovalRequired(err)
+      isFileApprovalRequired(err) || isProviderBudgetRejection(err)
       || (err instanceof Error
       && "nonRetryable" in err
       && (err as Error & { nonRetryable?: unknown }).nonRetryable === true)
@@ -1144,8 +1142,9 @@ async function runTask(
     }
     await saveQueue(projectPath)
   } finally {
-    processLog.record("queue-attempt-finish", { task, retainedInQueue: queue.some((entry) => entry.id === task.id), writtenFiles: run.writtenFiles, aborted: run.controller.signal.aborted })
-    run.releaseCommitTurn()
+    const retained = run.epoch === queueEpoch ? queue.find((entry) => entry.id === task.id) : undefined
+    const status = terminalStatus ?? retained?.status ?? "cancelled"
+    processLog.record("queue-attempt-finish", { task: { ...task, status }, retainedInQueue: Boolean(retained), writtenFiles: run.writtenFiles, aborted: run.controller.signal.aborted })
     if (activeRuns.get(task.id) === run) activeRuns.delete(task.id)
     if (currentProjectId === projectId && run.epoch === queueEpoch && !paused) processNext(projectId)
   }
@@ -1174,13 +1173,11 @@ async function startTask(projectId: string, task: IngestTask): Promise<boolean> 
   task.error = null
   delete task.documentRunId
 
-  const reservation = commitCoordinator.reserve()
   const run: ActiveIngestRun = {
     taskId: task.id,
     epoch: startEpoch,
     controller: new AbortController(),
     writtenFiles: [],
-    releaseCommitTurn: reservation.release,
     commitActive: false,
     completion: Promise.resolve(),
   }
@@ -1189,22 +1186,18 @@ async function startTask(projectId: string, task: IngestTask): Promise<boolean> 
   await saveQueue(projectPath)
   if (currentProjectId !== projectId || run.epoch !== queueEpoch) {
     run.controller.abort()
-    reservation.release()
     activeRuns.delete(task.id)
     return false
   }
 
   console.log(`[Ingest Queue] Processing: ${task.sourcePath} (${queue.filter((candidate) => candidate.projectId === projectId && candidate.status === "pending").length} remaining)`)
-  const orderedCommit: typeof reservation.runCommit = (operation) =>
-    reservation.runCommit(async () => {
-      run.commitActive = true
-      try {
-        return await operation()
-      } finally {
-        run.commitActive = false
-      }
-    })
-  run.completion = runTask(projectId, projectPath, task, run, orderedCommit)
+  const guardedCommit: IngestCommitRunner = async (operation) => {
+    run.controller.signal.throwIfAborted()
+    run.commitActive = true
+    try { return await operation() }
+    finally { run.commitActive = false }
+  }
+  run.completion = runTask(projectId, projectPath, task, run, guardedCommit)
   return true
 }
 
@@ -1216,23 +1209,17 @@ async function processNext(projectId: string): Promise<void> {
     blockedOnLlmConfig = false
   }
   const epoch = queueEpoch
+  const isRunnable = (task: IngestTask) => task.projectId === projectId && task.status === "pending" &&
+    !queue.some((active) => active.projectId === projectId && activeRuns.has(active.id) && sameQueuedSourcePath(active.sourcePath, task.sourcePath))
   scheduling = true
   try {
     while (activeRuns.size < workerLimit && currentProjectId === projectId && !paused && !blockedOnLlmConfig) {
-      const next = queue.find((task) =>
-        task.projectId === projectId &&
-        task.status === "pending" &&
-        !activeRuns.has(task.id)
-      )
+      const next = queue.find(isRunnable)
       if (!next) break
       if (!(await startTask(projectId, next))) break
     }
 
-    const hasRunnablePending = queue.some((task) =>
-      task.projectId === projectId &&
-      task.status === "pending" &&
-      !activeRuns.has(task.id)
-    )
+    const hasRunnablePending = queue.some(isRunnable)
     if (activeRuns.size === 0 && !hasRunnablePending) {
       const pathAtDrain = currentProjectPath
       onQueueDrained(projectId, pathAtDrain, epoch).catch((err) =>
@@ -1241,11 +1228,7 @@ async function processNext(projectId: string): Promise<void> {
     }
   } finally {
     scheduling = false
-    const hasRunnable = queue.some((task) =>
-      task.projectId === projectId &&
-      task.status === "pending" &&
-      !activeRuns.has(task.id)
-    )
+    const hasRunnable = queue.some(isRunnable)
     const hasAnyPending = queue.some((task) =>
       task.projectId === projectId && task.status === "pending"
     )

@@ -262,3 +262,45 @@
 .legend-scroll::-webkit-scrollbar-corner {
   background: transparent;
 }
+
+/*
+ * macOS 融合式标题栏（titleBarStyle: "Overlay"）。
+ * 顶栏与主题同色，红黄绿按钮由系统绘制在左侧 78px 内；
+ * 右侧是真实的 data-tauri-drag-region 拖拽区，正文通过 #root 顶部内边距整体下移。
+ */
+.platform-macos {
+  --window-titlebar-height: 36px;
+}
+
+.macos-titlebar {
+  display: none;
+}
+
+.platform-macos #root {
+  padding-top: var(--window-titlebar-height);
+}
+
+.platform-macos .macos-titlebar {
+  display: block;
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: var(--window-titlebar-height);
+  z-index: 2147483000;
+  background: var(--background);
+  border-bottom: 1px solid color-mix(in oklch, var(--border) 70%, transparent);
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+.platform-macos .macos-titlebar-drag {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  left: 78px;
+  -webkit-app-region: drag;
+  app-region: drag;
+  cursor: default;
+}

@@ -4,6 +4,7 @@ import {
   buildAnalysisPrompt,
   buildChunkAnalysisSystemPrompt,
   buildGenerationPrompt,
+  buildTruncatedFileRepairPrompt,
   buildPageMergeSystemPrompt,
   computeIngestGenerationMaxTokens,
   computeIngestAnalysisMaxTokens,
@@ -16,6 +17,36 @@ import { useWikiStore } from "@/stores/wiki-store"
 
 beforeEach(() => {
   useWikiStore.getState().setOutputLanguage("auto")
+})
+
+describe("工单导入来源", () => {
+  it("常规分析、分块分析和生成均以已确认的根因归并", () => {
+    for (const prompt of [
+      buildAnalysisPrompt("", ""),
+      buildChunkAnalysisSystemPrompt("", "", "", ""),
+      buildGenerationPrompt("", "", "", "202603.md"),
+    ]) {
+      expect(prompt).toContain("根因实质相同即可合并")
+      expect(prompt).toContain("处理办法的差异按工单保留")
+      expect(prompt).toContain("证据不足以确认共同根因")
+    }
+  })
+
+  it("在分析、生成、截断修复和合并时保留案例对应的原始工单号", () => {
+    expect(buildAnalysisPrompt("", "")).toContain("GXFW-132203 是工单号，1 是条目序号")
+    expect(buildChunkAnalysisSystemPrompt("", "", "", "")).toContain("可用其继承的标题定位工单")
+    expect(buildGenerationPrompt("", "", "", "202603.md")).toContain("（工单：原始工单号）")
+    expect(buildTruncatedFileRepairPrompt([], "202603.md", {
+      schema: "", purpose: "", analysis: "", sourceContext: "", maxContextSize: undefined,
+    }).system).toContain("（工单：原始工单号）")
+    expect(buildPageMergeSystemPrompt()).toContain("新增稿为同一案例提供可明确对应的工单号时，应补入正文")
+  })
+
+  it("跨条目、分块和旧页汇总同一问题的全部工单号", () => {
+    expect(buildChunkAnalysisSystemPrompt("", "", "", "")).toContain("按根因累加全部已确认的工单号并去重")
+    expect(buildGenerationPrompt("", "", "", "202603.md")).toContain("在该问题旁汇总全部对应工单号，去重后逐个列出")
+    expect(buildPageMergeSystemPrompt()).toContain("已有工单号和新增工单号合并去重并全部保留")
+  })
 })
 
 describe("buildAnalysisPrompt language directive", () => {
@@ -46,49 +77,49 @@ describe("buildAnalysisPrompt language directive", () => {
 
   it("contains structural analysis sections", () => {
     const prompt = buildAnalysisPrompt("", "", "")
-    expect(prompt).toContain("## Key Entities")
-    expect(prompt).toContain("## Key Concepts")
-    expect(prompt).toContain("## Main Arguments & Findings")
-    expect(prompt).toContain("## Recommendations")
+    expect(prompt).toContain("## 候选知识页面")
+    expect(prompt).toContain("## 来源内部知识关系")
+    expect(prompt).toContain("## 主要论点与发现")
+    expect(prompt).toContain("## 建议")
   })
 
   it("requires claims to stay attached to their named subject", () => {
     const prompt = buildAnalysisPrompt("", "", "")
-    expect(prompt).toContain("Which named subject is each claim about")
-    expect(prompt).toContain("Do not transfer claims, limits, or evaluations")
+    expect(prompt).toContain("每条论断具体针对哪个具名主题")
+    expect(prompt).toContain("论断、限制或评价转移给另一个主题")
   })
 
   it("applies a significance and canonical-name threshold to entities", () => {
     const prompt = buildAnalysisPrompt("", "", "")
 
-    expect(prompt).toContain("standalone-page significance threshold")
-    expect(prompt).toContain("passing mentions")
-    expect(prompt).toContain("ordinary story props")
-    expect(prompt).toContain("unnamed or generic-role people")
+    expect(prompt).toContain("独立成页必须有明确的主要用途")
+    expect(prompt).toContain("独立阅读或复用价值")
+    expect(prompt).toContain("有依据的相关事实保留在本次适当知识新稿中")
+    expect(prompt).toContain("无法判断主要用途或匹配类型时")
     expect(prompt).toContain("Page-worthy: yes")
-    expect(prompt).toContain("preserve the source spelling")
-    expect(prompt).toContain("never invent or phonetically guess a name")
+    expect(prompt).toContain("以源内容中的原始拼写为准")
+    expect(prompt).toContain("绝不杜撰或按发音猜测名称")
     expect(prompt).not.toContain("central vs. peripheral")
   })
 
   it("injects the project schema so analysis can recommend custom-typed pages", () => {
     const schema = "## Page Types\n| goal | wiki/goals/ | Outcomes |\n| habit | wiki/habits/ | Behaviours |"
     const prompt = buildAnalysisPrompt("", "", "", schema)
-    expect(prompt).toContain("## Project Schema")
+    expect(prompt).toContain("## 项目页面规范")
     expect(prompt).toContain("wiki/goals/")
     // Recommendations guidance must mention schema-defined types
-    expect(prompt).toContain("goal, habit")
+    expect(prompt).toContain("wiki/habits/")
   })
 
   it("常规上下文为空时也保留模板标题，不再包裹判空条件", () => {
     const prompt = buildAnalysisPrompt("", "", "")
-    expect(prompt).toContain("## Project Schema")
+    expect(prompt).toContain("## 项目页面规范")
     expect(prompt).not.toContain("{{#schema_context}}")
   })
 
   it("does not invent schema content not present in the source", () => {
     const prompt = buildAnalysisPrompt("", "", "", "| goal | wiki/goals/ | x |")
-    expect(prompt).toContain("never invent")
+    expect(prompt).toContain("不用兜底掩盖证据不足")
   })
 })
 
@@ -163,28 +194,29 @@ describe("buildGenerationPrompt language directive", () => {
   it("requires standalone entity pages to establish identity without promoting incidental mentions", () => {
     const prompt = buildGenerationPrompt("", "", "", "source.pdf")
 
-    expect(prompt).toContain("独立实体页仅用于分析明确标记 `Page-worthy: yes`")
-    expect(prompt).toContain("本次相关新稿")
+    expect(prompt).toContain("按分析中依据充分的 `Page-worthy: yes` 候选逐页写稿")
+    expect(prompt).toContain("有依据但不单独成页的事实放在相关页面的章节")
     expect(prompt).toContain("实体或概念页先说明“是什么”")
     expect(prompt).not.toContain("stable, high-confidence public knowledge")
     expect(prompt).toContain("仅依据来源与项目规范组织新稿")
-    expect(prompt).toContain("来源无法确认身份时不为该主体单独成页")
-    expect(prompt).toContain("名称采用来源原始拼写")
-    expect(prompt).toContain("Final Global Digest / final_global_digest 中的成页判断为准")
+    expect(prompt).toContain("来源无法确认主体身份时，将相关事实纳入已有候选的适当章节")
+    expect(prompt).toContain("沿用分析确认的标题和分工")
+    expect(prompt).toContain("只根据 main 中的原文成页，auxiliary_context 仅用于理解上下文")
+    expect(prompt).not.toMatch(/Final Global Digest|final_global_digest|chunk_analysis_notes/)
   })
 
   it("defers long-source entity significance decisions to the global digest", () => {
     const prompt = buildChunkAnalysisSystemPrompt("", "", "", "long source")
     const chunkStart = prompt.indexOf("## Chunk Analysis")
     const digestStart = prompt.indexOf("## Updated Global Digest")
-    const entityRules = prompt.indexOf("Entity handling rules:")
+    const entityRules = prompt.indexOf("候选知识页面处理规则：")
 
     expect(chunkStart).toBeGreaterThanOrEqual(0)
     expect(digestStart).toBeGreaterThan(chunkStart)
     expect(entityRules).toBeGreaterThan(digestStart)
-    expect(prompt).toContain("without making a final standalone-page decision from one chunk alone")
-    expect(prompt).toContain("accumulate recurrence across chunks")
-    expect(prompt).toContain("supporting chunks")
+    expect(prompt).toContain("仅凭当前分块无法确定用途或类型时")
+    expect(prompt).toContain("合并同主题、同用途的候选")
+    expect(prompt).toContain("支持分块")
     expect(prompt).toContain("Page-worthy: yes")
   })
 
@@ -196,9 +228,9 @@ describe("buildGenerationPrompt language directive", () => {
       "source.pdf",
     )
     expect(prompt).toContain("## 项目规范与页面分类")
-    expect(prompt).toContain("类型与目录优先采用 schema 的定义")
+    expect(prompt).toContain("类型边界以 schema 原文为准")
     expect(prompt).toContain("frontmatter type 与 FILE 目录保持一致")
-    expect(prompt).toContain("实体使用 entity / wiki/entities/")
+    expect(prompt).toContain("Use wiki/people/ for people. Use wiki/technologies/ for technical methods.")
     expect(prompt).not.toContain("Entity pages in wiki/entities/ for key entities")
   })
 
@@ -234,15 +266,15 @@ describe("analysis + generation prompt consistency", () => {
 describe("page merge prompt", () => {
   it("keeps comparisons attribution-exact instead of folding them into the main subject", () => {
     const prompt = buildPageMergeSystemPrompt()
-    expect(prompt).toContain("inputs are internal containers, not revisions or competing versions")
-    expect(prompt).toContain("may mention additional subjects for comparison or context")
-    expect(prompt).toContain("keep those comparisons attribution-exact")
-    expect(prompt).toContain("do not fold them into claims about the main page subject")
-    expect(prompt).toContain("prefer keeping them separate")
-    expect(prompt).toContain("attribute a claim to a real source filename only when the supporting file is unambiguous")
-    expect(prompt).toContain("otherwise do not guess")
-    expect(prompt).toContain("Never create comparison sections/tables about the merge inputs")
-    expect(prompt).toContain("Never invent URLs")
+    expect(prompt).toContain("输入只是内部材料容器，不代表修订版或相互竞争的版本")
+    expect(prompt).toContain("任一输入都可能为了对比或交代背景而提及其他主题")
+    expect(prompt).toContain("保持这些对比的归属精确无误")
+    expect(prompt).toContain("不得将其混入关于主页面主题的论断中")
+    expect(prompt).toContain("优先保持其分离")
+    expect(prompt).toContain("仅当支持文件明确无歧义时，才将论断归属于真实的源文件名")
+    expect(prompt).toContain("否则不得猜测")
+    expect(prompt).toContain("绝不创建关于合并输入本身的对比章节/表格")
+    expect(prompt).toContain("绝不杜撰 URL")
     expect(prompt).not.toContain("describe the same entity")
   })
 })
@@ -262,7 +294,7 @@ describe("旧审阅模板兼容与搜索词规则移除", () => {
     expect(prompt).not.toContain("project-local vocabulary")
     expect(prompt).not.toContain("Never emit a bare ambiguous term as a web query")
     expect(prompt).not.toContain("Do not substitute a popular public meaning")
-    expect(prompt).not.toContain("SEARCH:")
+    expect(prompt).not.toContain("{{研究搜索词生成规则}}")
     expect(prompt).toContain("AF is the project's attention-filter signal")
   })
 
@@ -298,16 +330,16 @@ describe("long-source ingest planning", () => {
       .toBe(content.replace(/\s/g, ""))
   })
 
-  it("各文本阶段输出最多 16,384 tokens，剩余空间不足时缩减", () => {
+  it("各文本阶段输出最多 65,536 tokens，剩余空间不足时缩减", () => {
     for (const context of [64_000, 128_000, 256_000, 1_000_000]) {
       for (const input of [2_000, 20_000]) {
-        const expected = Math.min(16_384, Math.floor((context - input - 1024) / 4))
+        const expected = Math.min(65_536, Math.floor((context - input - 1024) / 4))
         expect(computeIngestGenerationMaxTokens(context, input)).toBe(expected)
         expect(computeIngestAnalysisMaxTokens(context, input)).toBe(expected)
         expect(computeIngestReviewMaxTokens(context, input)).toBe(expected)
       }
     }
-    expect(computeIngestGenerationMaxTokens(undefined)).toBe(16_384)
+    expect(computeIngestGenerationMaxTokens(undefined)).toBe(65_536)
     expect(() => computeIngestGenerationMaxTokens(4096, 4096)).toThrow("Insufficient context capacity")
   })
 
@@ -417,25 +449,23 @@ describe("long-source ingest planning", () => {
 })
 
 describe("拆页与历史版本约束", () => {
-  it("injects page-splitting and legacy framing rules into the generation prompt", () => {
+  it("uses planned pages and preserves legacy framing in the generation prompt", () => {
     const prompt = buildGenerationPrompt("", "", "", "source.pdf")
-    expect(prompt).toContain("拆页门槛")
+    expect(prompt).toContain("按分析中依据充分的 `Page-worthy: yes` 候选逐页写稿")
     expect(prompt).toContain("历史版本定框")
     expect(prompt).toContain("legacy")
   })
 
-  it("lets different page types split when each clears the size threshold", () => {
+  it("按对象和主要用途组织，字段、步骤和约束随文保留", () => {
     const prompt = buildGenerationPrompt("", "", "", "source.pdf")
-    // schema 的 type 必须决定粒度：同一 type 才强制合并。
-    expect(prompt).toContain("同一 type 内容写在一页")
-    expect(prompt).toContain("不同 type 的内容按 schema 判断用途后可以各自成页")
-    expect(prompt).toContain("1000 个非空白字符")
-    expect(prompt).toContain("不为几百字单独建页")
+    expect(prompt).toContain("正文按用途组织结构、步骤、约束和示例")
+    expect(prompt).toContain("沿用分析确认的标题和分工")
+    expect(prompt).not.toContain("1000 个非空白字符")
   })
 
   it("injects the same limits into the chunk analysis prompt", () => {
     const prompt = buildChunkAnalysisSystemPrompt("", "", "", "long source")
-    expect(prompt).toContain("拆页门槛")
+    expect(prompt).toContain("只有具备独立阅读或引用价值才拆页")
     expect(prompt).toContain("历史版本定框")
   })
 

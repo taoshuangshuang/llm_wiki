@@ -4,6 +4,32 @@ import type { IngestRun, IngestWriteStatus, IngestReviewStatus } from "@/lib/ing
 import { normalizePath } from "@/lib/path-utils"
 import { hasOnlyOptionalReviewFailures } from "@/lib/review-priority"
 
+const GENERATION_LABELS = {
+  pending: "等待生成",
+  running: "生成中",
+  complete: "草稿已生成",
+  partial: "草稿不完整",
+  failed: "生成失败",
+  cancelled: "生成已取消",
+  skipped: "已跳过",
+}
+
+export function generationStatus(run: IngestRun): keyof typeof GENERATION_LABELS {
+  if (run.writeStatus === "skipped") return "skipped"
+  return run.generationStatus ?? (
+    run.generation ? run.generation.incomplete ? "partial" : "complete"
+      : Object.keys(run.pages).length || run.writeStatus === "complete" ? "complete"
+      : run.writeStatus === "cancelled" ? "cancelled" : "pending"
+  )
+}
+
+export function matchingWriteStatus(run: IngestRun): IngestWriteStatus {
+  return run.matchWriteStarted === false || (
+    run.matchWriteStarted === undefined && run.generationStatus !== undefined && !Object.keys(run.pages).length &&
+    ["pending", "running", "failed", "cancelled"].includes(run.generationStatus) && run.writeStatus !== "skipped"
+  ) ? "pending" : run.writeStatus
+}
+
 const WRITE_LABELS: Record<IngestWriteStatus, string> = {
   pending: "等待写入",
   running: "写入中",
@@ -41,20 +67,20 @@ const MODE_LABELS = {
 }
 type StatusTone = "active" | "success" | "warning" | "muted"
 export const IMPORT_ROW_GRID =
-  "grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-5 gap-y-3 lg:grid-cols-[minmax(0,1fr)_140px_140px_100px_20px]"
+  "grid grid-cols-2 items-start gap-x-4 gap-y-2 @min-[44rem]/import-list:grid-cols-[minmax(0,1fr)_minmax(6rem,0.30fr)_minmax(6rem,0.30fr)_minmax(7rem,0.34fr)_minmax(5rem,0.26fr)_1rem] @min-[44rem]/import-list:items-center"
 
 /** 用文字和图标共同表达状态，避免仅依赖颜色。 */
-function StatusBadge({ label, tone }: { label: string; tone: StatusTone }) {
+export function StatusBadge({ label, tone }: { label: string; tone: StatusTone }) {
   const style = {
     active: "bg-blue-500/10 text-blue-600 dark:text-blue-400",
     success: "bg-emerald-500/10 text-emerald-700 dark:text-emerald-400",
     warning: "bg-amber-500/10 text-amber-700 dark:text-amber-400",
-    muted: "bg-muted text-muted-foreground",
+    muted: "text-muted-foreground",
   }[tone]
   const Icon = tone === "active" ? Loader2 : tone === "success" ? Check : tone === "warning" ? AlertCircle : Clock3
   return (
-    <span className={`inline-flex w-fit items-center gap-1.5 rounded-md px-2 py-1 text-xs font-medium ${style}`}>
-      <Icon aria-hidden="true" className={`size-3.5 shrink-0 ${tone === "active" ? "animate-spin" : ""}`} />
+    <span className={`inline-flex w-fit items-center gap-1 rounded px-1.5 py-0.5 text-xs leading-4 ${style} ${tone === "muted" ? "-ml-1.5" : ""}`}>
+      <Icon aria-hidden="true" className={`size-3 shrink-0 ${tone === "active" ? "animate-spin" : ""}`} />
       {label}
     </span>
   )
@@ -76,6 +102,7 @@ interface ImportProcessRunRowProps {
   pendingCount: number
   optionalPendingCount?: number
   phase?: string
+  feedback?: ReactNode
   children: ReactNode
   onOpenPage: (path: string) => void
   onExportLog: () => void
@@ -90,6 +117,7 @@ export function ImportProcessRunRow({
   pendingCount,
   optionalPendingCount = 0,
   phase,
+  feedback,
   children,
   onOpenPage,
   onExportLog,
@@ -101,12 +129,14 @@ export function ImportProcessRunRow({
   const optionalFailure = hasOnlyOptionalReviewFailures(run)
   const source = pathParts(run.sourceIdentity)
   const incompleteSteps = Object.entries(run.review?.steps ?? {}).filter(([, result]) => result.status === "incomplete")
+  const generated = generationStatus(run)
+  const writeStatus = matchingWriteStatus(run)
   const writeTone: StatusTone =
-    run.writeStatus === "running"
+    writeStatus === "running"
       ? "active"
-      : run.writeStatus === "complete"
+      : writeStatus === "complete"
         ? "success"
-        : ["partial", "failed", "recovery-required"].includes(run.writeStatus)
+        : ["partial", "failed", "recovery-required"].includes(writeStatus)
           ? "warning"
           : "muted"
   const reviewTone: StatusTone =
@@ -117,12 +147,18 @@ export function ImportProcessRunRow({
         : ["partial", "incomplete"].includes(run.reviewStatus)
           ? "warning"
           : "muted"
+  const unpublishedChecks = Object.entries(run.review?.stepItems ?? {}).map(([step, entries]) => ({
+    step, items: entries.filter((item) => !run.review?.issueIds.includes(item.id)),
+  })).filter(({ items }) => items.length)
   const checksAreCurrent = run.review?.revision === run.revision && !run.review?.historical
   const batches = run.review?.batches ?? []
   const currentBatch = batches.find((batch) => batch.batchId === run.review?.activeBatchId)
   const completedBatches = batches.filter((batch) => batch.status === "complete").length
+  const reviewSummary = run.reviewStatus === "complete" && count > 0
+    ? run.writeStatus !== "complete" ? "仅检查已写页面" : relatedCount === 0 ? unpublishedChecks.length ? "检查记录已保存" : "未发现问题" : ""
+    : ""
   const notice = [
-    (run.writeError ?? run.error) && `${run.writeStatus === "complete" ? "写入后处理" : "写入"}：${run.writeError ?? run.error}`,
+    (run.writeError ?? run.error) && `${generated === "failed" ? "页面生成" : run.writeStatus === "complete" ? "写入后处理" : "匹配写入"}：${run.writeError ?? run.error}`,
     run.reviewError && `审阅：${run.reviewError}`,
     ...incompleteSteps.map(
       ([step, result]) => run.reviewError?.includes(result.reason ?? "\0") ? "" :
@@ -136,49 +172,54 @@ export function ImportProcessRunRow({
       // 子级 details 的事件不应改变整条记录的展开状态。
       if (event.target === event.currentTarget) setOpen(event.currentTarget.open)
     }} className="group/run border-b last:border-b-0 open:bg-muted/10">
-      <summary className="cursor-pointer list-none px-5 py-4 transition-colors hover:bg-muted/30 focus-visible:outline focus-visible:outline-ring [&::-webkit-details-marker]:hidden">
+      <summary className="relative cursor-pointer list-none px-4 py-2 transition-colors hover:bg-muted/30 focus-visible:outline focus-visible:outline-ring [&::-webkit-details-marker]:hidden">
         <div className={IMPORT_ROW_GRID}>
-          <div className="min-w-0">
-            <p className="truncate text-sm font-medium" title={run.sourceIdentity}>
+          <div className={`col-span-2 min-w-0 pr-5 @min-[44rem]/import-list:col-span-1 @min-[44rem]/import-list:pr-0 ${(run.chunk?.total ?? 1) > 1 ? "border-l border-border pl-3" : ""}`}>
+            <p className="truncate text-[0.8125rem] leading-5 font-medium" title={run.sourceIdentity}>
               {(run.chunk?.total ?? 1) > 1 ? `子块 ${run.chunk!.index} · ${run.chunk!.headingPath || source.name}` : source.name}
             </p>
-            <p className="mt-1 truncate text-xs text-muted-foreground" title={source.directory}>
-              {source.directory || "根目录"}
-            </p>
-            <p className="mt-1.5 text-[11px] text-muted-foreground">
-              {new Date(run.createdAt).toLocaleString()} · 第 {run.attempt} 次尝试
-            </p>
-            {run.sourceSkip && <p className="mt-2 text-xs text-muted-foreground">跳过原因：{run.sourceSkip.message}</p>}
-            <button
-              type="button"
-              disabled={exportDisabled}
-              className="mt-2 inline-flex items-center gap-1 text-xs text-muted-foreground hover:text-foreground disabled:opacity-50"
-              onClick={(event) => { event.preventDefault(); event.stopPropagation(); onExportLog() }}
-            >
-              <Download className="size-3" />
-              {exporting ? "导出中…" : "导出日志"}
-            </button>
+            <div className="mt-0.5 flex flex-wrap items-center gap-x-2 text-xs leading-4 text-muted-foreground">
+              <span className="min-w-0 truncate" title={source.directory}>{source.directory || "根目录"}</span>
+              <span>{new Date(run.createdAt).toLocaleString()} · 第 {run.attempt} 次尝试</span>
+              <button
+                type="button"
+                disabled={exportDisabled}
+                className="inline-flex min-h-5 shrink-0 items-center gap-1 hover:text-foreground disabled:opacity-50"
+                onClick={(event) => { event.preventDefault(); event.stopPropagation(); onExportLog() }}
+              >
+                <Download className="size-3" />
+                {exporting ? "导出中…" : "导出日志"}
+              </button>
+            </div>
+            {feedback}
+            {run.sourceSkip && <p className="text-xs text-muted-foreground">跳过原因：{run.sourceSkip.message}</p>}
           </div>
           <ChevronRight
             aria-hidden="true"
-            className="col-start-2 row-start-1 size-4 justify-self-end text-muted-foreground transition-transform group-open/run:rotate-90 lg:col-start-5"
+            className="absolute top-2.5 right-4 size-4 justify-self-end @min-[44rem]/import-list:static @min-[44rem]/import-list:row-start-1 text-muted-foreground transition-transform group-open/run:rotate-90 @min-[44rem]/import-list:col-start-6"
           />
-          <div className="col-span-2 flex flex-wrap items-start gap-x-5 gap-y-3 lg:col-span-3 lg:col-start-2 lg:row-start-1 lg:grid lg:grid-cols-[140px_140px_100px]">
-            <div>
-              <StatusBadge label={WRITE_LABELS[run.writeStatus]} tone={writeTone} />
-              <p className="mt-1.5 pl-2 text-[11px] text-muted-foreground">{count} 页</p>
+          <div className="contents">
+            <div className="min-w-0 @min-[44rem]/import-list:row-start-1 @min-[44rem]/import-list:col-start-2">
+              <p className="text-xs text-muted-foreground @min-[44rem]/import-list:sr-only">页面生成</p>
+              <StatusBadge label={GENERATION_LABELS[generated]} tone={generated === "running" ? "active" : generated === "complete" ? "success" : ["failed", "partial"].includes(generated) ? "warning" : "muted"} />
             </div>
-            <div>
+            <div className="min-w-0 @min-[44rem]/import-list:row-start-1 @min-[44rem]/import-list:col-start-3">
+              <p className="text-xs text-muted-foreground @min-[44rem]/import-list:sr-only">匹配写入</p>
+              <StatusBadge label={WRITE_LABELS[writeStatus]} tone={writeTone} />
+              <p className="text-[11px] leading-4 text-muted-foreground">{count} 页</p>
+            </div>
+            <div className="min-w-0 @min-[44rem]/import-list:row-start-1 @min-[44rem]/import-list:col-start-4">
+              <p className="text-xs text-muted-foreground @min-[44rem]/import-list:sr-only">后置审阅</p>
               <StatusBadge label={optionalFailure ? "重要审阅完成" : REVIEW_LABELS[run.reviewStatus]} tone={reviewTone} />
-              {batches.length > 0 ? <p className="mt-1.5 pl-2 text-[11px] text-muted-foreground">{currentBatch ? `第 ${currentBatch.index}/${batches.length} 批 · ` : ""}{completedBatches}/{batches.length} 批完成</p>
-                : ["pending", "running"].includes(run.writeStatus) && <p className="mt-1.5 pl-2 text-[11px] text-muted-foreground">{run.writeStatus === "pending" ? "等待处理" : "等待写入完成后审阅"}</p>}
-              {run.reviewStatus === "complete" && count > 0 && (
-                <p className="mt-1.5 pl-2 text-[11px] text-muted-foreground">
-                  {run.writeStatus !== "complete" ? "仅检查已写页面" : relatedCount === 0 ? "未发现问题" : ""}
-                </p>
+              {(batches.length > 0 || reviewSummary) && (
+                <div className="flex flex-wrap gap-x-1.5 text-[11px] leading-4 text-muted-foreground">
+                  {batches.length > 0 && <span>{currentBatch ? `第 ${currentBatch.index}/${batches.length} 批 · ` : ""}{completedBatches}/{batches.length} 批完成</span>}
+                  {reviewSummary && <span>{reviewSummary}</span>}
+                </div>
               )}
             </div>
-            <div className="py-1 text-xs text-muted-foreground">
+            <div className="text-xs leading-5 text-muted-foreground @min-[44rem]/import-list:row-start-1 @min-[44rem]/import-list:col-start-5">
+              <p className="@min-[44rem]/import-list:sr-only">人工待办</p>
               {relatedCount > 0 ? (
                 <span className={pendingCount > 0 ? "font-medium text-amber-600 dark:text-amber-400" : ""}>
                   {pendingCount > 0 ? `${pendingCount} 项待处理` : optionalPendingCount > 0 ? "无重要待审项" : "全部已处理"}
@@ -191,7 +232,7 @@ export function ImportProcessRunRow({
           </div>
         </div>
         {notice && (
-          <div className="mt-3 flex items-start gap-2 rounded-md bg-amber-500/10 px-3 py-2 text-xs text-amber-700 group-open/run:hidden dark:text-amber-400">
+          <div className="mt-1.5 flex items-start gap-1.5 rounded-md bg-amber-500/10 px-2 py-1 text-xs text-amber-700 group-open/run:hidden dark:text-amber-400">
             <AlertCircle className="mt-0.5 size-3.5 shrink-0" />
             <span className="line-clamp-2 break-words" title={notice}>
               {notice}
@@ -208,7 +249,7 @@ export function ImportProcessRunRow({
         {!!run.repairAttempts?.length && <details className="rounded-lg border p-3">
           <summary className="cursor-pointer font-medium">自动处理记录（每个问题限一轮）</summary>
           {run.repairAttempts.map((attempt) => <details key={attempt.id} className="mt-3 rounded border p-2">
-            <summary className="cursor-pointer">{STEP_LABELS[attempt.stage] ?? attempt.stage} · {attempt.status === "verified" ? "修复并复查通过" : attempt.status === "approval-required" ? "等待重要档案审核" : attempt.status === "failed" ? "转人工处理" : "核实实际状态中"}</summary>
+            <summary className="cursor-pointer">{STEP_LABELS[attempt.stage] ?? attempt.stage} · {attempt.status === "verified" ? "修复并复查通过" : attempt.status === "approval-required" ? "等待重要档案审核" : attempt.status === "failed" ? "自动处理未完成" : "核实实际状态中"}</summary>
             <p className="mt-2 whitespace-pre-wrap">{attempt.reason}</p>
             {Object.entries(attempt.pages).map(([path, page]) => <details key={path} className="mt-2">
               <summary className="cursor-pointer break-all">{path} · {page.status === "applied" ? "已改变" : page.status === "approval-required" ? "等待审核" : page.status === "failed" ? "提交失败" : "候选稿"}</summary>
@@ -220,6 +261,19 @@ export function ImportProcessRunRow({
             </details>)}
           </details>)}
         </details>}
+        {unpublishedChecks.length > 0 && (
+          <details className="rounded-lg border p-3">
+            <summary className="cursor-pointer font-medium">检查记录</summary>
+            {unpublishedChecks.map(({ step, items }) => <div key={step} className="mt-3 space-y-2">
+              <p className="font-medium">{STEP_LABELS[step] ?? step}</p>
+              {items.map((item) => <div key={item.id} className="rounded border p-2">
+                <p>{item.title}</p>
+                {item.description !== item.title && <p className="mt-1 whitespace-pre-wrap break-words text-muted-foreground">{item.description}</p>}
+                {item.repair?.reason && <p className="mt-1 whitespace-pre-wrap break-words text-muted-foreground">{item.repair.reason}</p>}
+              </div>)}
+            </div>)}
+          </details>
+        )}
         {run.autoRepair && (
           <details className="rounded-lg border p-3">
             <summary className="cursor-pointer font-medium">历史自动修复记录（已停用）</summary>

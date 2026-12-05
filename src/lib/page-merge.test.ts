@@ -8,11 +8,54 @@
  * actual generation model.
  */
 import { describe, it, expect, vi } from "vitest"
-import { mergePageContent, stripMergeScaffolding } from "./page-merge"
+import { applyPageMergeEdits, mergePageContent, recoverTrailingMergeReason, stripMergeScaffolding } from "./page-merge"
 
 const PAGE = (fm: string, body: string) => `---\n${fm}\n---\n\n${body}`
 
 const FIXED_TODAY = () => "2026-04-30"
+
+describe("合并响应末尾游离的 reason", () => {
+  const content = PAGE("title: 已有内容", '保留原文。示例：},"reason":"解释"}')
+  const closed = JSON.stringify({ status: "merged", content })
+  const reason = '关键差异未裁决。保留引号 "与换行"\n。'
+
+  it("只恢复末尾的合法字符串并保留原正文", () => {
+    expect(recoverTrailingMergeReason(closed + ' , "reason" : ' + JSON.stringify(reason) + " }"))
+      .toEqual({ status: "merged", content, reason })
+  })
+
+  it.each([
+    [closed + ', "reason": "截断', "截断的说明"],
+    [closed + ', "reason": false}', "非字符串说明"],
+    [closed + ', "reason": "说明", "extra": true}', "额外字段"],
+    [closed + '\n{"reason": "说明"}', "第二个对象"],
+    [JSON.stringify({ status: "merged", content, reason }) + ', "reason": "覆盖原说明"}', "重复说明"],
+    ['{"status":"merged","content":null}, "reason":"说明"}', "无效正文"],
+  ])("拒绝修补 %s（%s）", (value) => {
+    expect(recoverTrailingMergeReason(value)).toBeUndefined()
+  })
+})
+
+describe("局部正文合并", () => {
+  const old = PAGE("title: 旧内容", "## 方法\n旧内容\n\n## 约束\n保留本节。")
+
+  it("仅编辑命中片段，按原文位置合并并保留元数据和无关正文", () => {
+    const edited = applyPageMergeEdits(old, [
+      { oldText: "保留本节。", newText: "保留本节。\n新增一个条件。" },
+      { oldText: "旧内容", newText: "更新后的事实" },
+    ])
+    expect(edited).toBe(PAGE("title: 旧内容", "## 方法\n更新后的事实\n\n## 约束\n保留本节。\n新增一个条件。"))
+  })
+
+  it.each([
+    [{ oldText: "title: 旧内容", newText: "title: 篡改" }],
+    [{ oldText: "## 方法", newText: "## 一" }, { oldText: "方法\n旧内容", newText: "事实" }],
+    [{ oldText: "不存在的片段", newText: "补充" }],
+  ])("拒绝不能安全应用的修改", (...edits) => {
+    expect(() => applyPageMergeEdits(old, edits)).toThrow("页面合并")
+  })
+})
+
 const baseOpts = {
   sourceFileName: "doc-B.pdf",
   pagePath: "wiki/entities/foo.md",
@@ -127,6 +170,17 @@ describe("mergePageContent — corrected single-source replacement", () => {
 // ──────────────────────────────────────────────────────────────────
 // LLM merge happy path
 // ──────────────────────────────────────────────────────────────────
+
+it("同主题材料没有有效增量时只补来源，保留正文、更新日期和原有相关页", async () => {
+  const old = PAGE('type: entity\ntitle: Foo\nupdated: 2026-04-01\nrelated: [rule]\nsources: ["doc-A.pdf"]', "已有完整说明。")
+  const draft = PAGE('type: entity\ntitle: Foo\nrelated: [duplicate]\nsources: ["doc-B.pdf"]', "已有说明的改写。")
+  const merge = vi.fn().mockResolvedValue({ status: "unchanged", reason: "定义均已覆盖", content: old })
+  const out = await mergePageContent(draft, old, merge, baseOpts)
+  expect(out).toContain('sources: ["doc-A.pdf", "doc-B.pdf"]')
+  expect(out).toContain("updated: 2026-04-01")
+  expect(out).toContain("related: [rule]")
+  expect(out).toContain("已有完整说明。")
+})
 
 describe("mergePageContent — LLM merge", () => {
   it("calls the merger when bodies differ and uses the merged output", async () => {

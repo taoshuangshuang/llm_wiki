@@ -1,5 +1,5 @@
 import { DEFAULT_MAX_CTX } from "@/lib/context-budget"
-import type { AzureModelFamily, CustomLlmPreset } from "@/stores/wiki-store"
+import type { AzureModelFamily, CustomApiMode, CustomLlmPreset } from "@/stores/wiki-store"
 
 /**
  * Curated LLM provider presets.
@@ -9,7 +9,7 @@ import type { AzureModelFamily, CustomLlmPreset } from "@/stores/wiki-store"
  * dispatch code in `src/lib/llm-providers.ts` still branches on the
  * lower-level `provider` field — presets just populate the config.
  */
-export type CustomApiMode = "chat_completions" | "anthropic_messages"
+export type { CustomApiMode } from "@/stores/wiki-store"
 
 export type Provider =
   | "openai"

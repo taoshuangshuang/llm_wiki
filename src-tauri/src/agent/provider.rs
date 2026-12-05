@@ -207,6 +207,9 @@ impl LlmClient {
                 self.generate_openai_like(&url, system, user, images, true)
                     .await
             }
+            "custom" if self.config.api_mode.as_deref() == Some("openai_responses") => {
+                self.generate_openai_responses(system, user, images).await
+            }
             "custom" if self.config.api_mode.as_deref() == Some("anthropic_messages") => {
                 let url = build_anthropic_url(&self.config.custom_endpoint);
                 self.generate_anthropic_like(&url, system, user, images)
@@ -283,6 +286,35 @@ impl LlmClient {
                 self.stream_openai_like(&url, system, user, images, true, on_delta)
                     .await
             }
+            "custom" if self.config.api_mode.as_deref() == Some("openai_responses") => {
+                let response = self.request_openai_responses(system, user, images, true).await?;
+                let mut terminal = None;
+                let mut refused = false;
+                let text = collect_sse_text(response, |data| {
+                    let event: Value = serde_json::from_str(data).ok()?;
+                    match event.get("type")?.as_str()? {
+                        "response.completed" => terminal = Some(Ok(())),
+                        "response.incomplete" | "response.failed" => {
+                            terminal = Some(check_openai_responses_status(&event["response"]));
+                        }
+                        "response.refusal.delta" | "response.refusal.done" => {
+                            refused = true;
+                        }
+                        "response.output_text.delta" => {
+                            return event.get("delta")?.as_str().map(str::to_string);
+                        }
+                        _ => {}
+                    }
+                    None
+                }, on_delta).await;
+                if refused {
+                    return Err("OpenAI Responses request was refused".to_string());
+                }
+                match terminal {
+                    Some(status) => status.and(text),
+                    None => text.and(Err("OpenAI Responses stream did not complete".to_string())),
+                }
+            }
             "custom" if self.config.api_mode.as_deref() == Some("anthropic_messages") => {
                 let url = build_anthropic_url(&self.config.custom_endpoint);
                 self.stream_anthropic_like(&url, system, user, images, on_delta)
@@ -326,6 +358,72 @@ impl LlmClient {
             "google" => self.stream_google(system, user, images, on_delta).await,
             _ => self.generate_text(system, user, images).await,
         }
+    }
+
+    async fn request_openai_responses(
+        &self,
+        system: &str,
+        user: &str,
+        images: &[AgentImage],
+        stream: bool,
+    ) -> Result<reqwest::Response, String> {
+        let base = self.config.custom_endpoint.trim().trim_end_matches('/');
+        let url = if base.to_ascii_lowercase().ends_with("/responses") {
+            base.to_string()
+        } else {
+            format!("{base}/responses")
+        };
+        let mut parts = vec![json!({ "type": "input_text", "text": user })];
+        for image in images {
+            parts.push(json!({
+                "type": "input_image",
+                "image_url": format!("data:{};base64,{}", image.media_type, image.data_base64),
+                "detail": "auto"
+            }));
+        }
+        let body = json!({
+            "model": self.config.model,
+            "input": [
+                { "role": "system", "content": system },
+                { "role": "user", "content": parts }
+            ],
+            "stream": stream,
+            "store": false,
+            "max_output_tokens": self.max_output_tokens()
+        });
+        let response = self.client.post(&url)
+            .headers(openai_headers(&self.config, &url)?)
+            .json(&body)
+            .send().await
+            .map_err(|err| format!("LLM request failed: {err}"))?;
+        let status = response.status();
+        if !status.is_success() {
+            let text = response.text().await
+                .map_err(|err| format!("Failed to read LLM response: {err}"))?;
+            return Err(format!("LLM HTTP {status}: {}", trim_error_body(&text)));
+        }
+        Ok(response)
+    }
+
+    async fn generate_openai_responses(
+        &self,
+        system: &str,
+        user: &str,
+        images: &[AgentImage],
+    ) -> Result<AgentLlmResponse, String> {
+        let response = self.request_openai_responses(system, user, images, false).await?;
+        let parsed: Value = response.json().await.map_err(|err| format!("Invalid LLM JSON: {err}"))?;
+        check_openai_responses_status(&parsed)?;
+        let content = parsed["output"].as_array().into_iter().flatten()
+            .filter(|item| item["type"].as_str() == Some("message"))
+            .flat_map(|item| item["content"].as_array().into_iter().flatten())
+            .filter(|part| part["type"].as_str() == Some("output_text"))
+            .filter_map(|part| part["text"].as_str())
+            .collect::<String>();
+        if content.trim().is_empty() {
+            return Err("LLM response did not contain assistant content".to_string());
+        }
+        Ok(AgentLlmResponse::from_payload(content.trim().to_string(), &parsed))
     }
 
     fn openai_like_body(
@@ -778,9 +876,21 @@ fn anthropic_user_content(user: &str, images: &[AgentImage]) -> Value {
     Value::Array(user_content)
 }
 
+fn check_openai_responses_status(response: &Value) -> Result<(), String> {
+    if response["status"].as_str() == Some("completed") {
+        return Ok(());
+    }
+    let reason = response.pointer("/incomplete_details/reason")
+        .or_else(|| response.pointer("/error/message"))
+        .or_else(|| response.get("status"))
+        .and_then(Value::as_str)
+        .unwrap_or("missing status");
+    Err(format!("OpenAI Responses request did not complete: {reason}"))
+}
+
 async fn collect_sse_text<F>(
     response: reqwest::Response,
-    parse_delta: fn(&str) -> Option<String>,
+    mut parse_delta: impl FnMut(&str) -> Option<String>,
     mut on_delta: F,
 ) -> Result<String, String>
 where
@@ -800,10 +910,10 @@ where
     let mut stream = response.bytes_stream();
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.map_err(|err| format!("LLM stream failed: {err}"))?;
-        collect_sse_chunk_bytes(&mut buffer, &chunk, parse_delta, &mut on_delta, &mut full);
+        collect_sse_chunk_bytes(&mut buffer, &chunk, &mut parse_delta, &mut on_delta, &mut full);
     }
     if !buffer.iter().all(|byte| byte.is_ascii_whitespace()) {
-        collect_sse_line_bytes(&buffer, parse_delta, &mut on_delta, &mut full);
+        collect_sse_line_bytes(&buffer, &mut parse_delta, &mut on_delta, &mut full);
     }
     if full.trim().is_empty() {
         return Err("LLM response did not contain assistant content".to_string());
@@ -814,7 +924,7 @@ where
 fn collect_sse_chunk_bytes<F>(
     buffer: &mut Vec<u8>,
     chunk: &[u8],
-    parse_delta: fn(&str) -> Option<String>,
+    mut parse_delta: impl FnMut(&str) -> Option<String>,
     on_delta: &mut F,
     full: &mut String,
 ) where
@@ -829,13 +939,13 @@ fn collect_sse_chunk_bytes<F>(
         if line.last() == Some(&b'\r') {
             line.pop();
         }
-        collect_sse_line_bytes(&line, parse_delta, on_delta, full);
+        collect_sse_line_bytes(&line, &mut parse_delta, on_delta, full);
     }
 }
 
 fn collect_sse_line_bytes<F>(
     line: &[u8],
-    parse_delta: fn(&str) -> Option<String>,
+    parse_delta: impl FnMut(&str) -> Option<String>,
     on_delta: &mut F,
     full: &mut String,
 ) where
@@ -847,7 +957,7 @@ fn collect_sse_line_bytes<F>(
 
 fn collect_sse_line<F>(
     line: &str,
-    parse_delta: fn(&str) -> Option<String>,
+    mut parse_delta: impl FnMut(&str) -> Option<String>,
     on_delta: &mut F,
     full: &mut String,
 ) where
@@ -1656,6 +1766,43 @@ mod tests {
         let error = result.expect_err("输出被截断时必须拒绝把部分内容视为完整结果");
         assert!(error.contains("finish_reason=length"));
         assert!(error.contains("32768"));
+    }
+
+    #[tokio::test]
+    async fn responses_mode_uses_its_native_request_and_text_shapes() {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}/v1", server.server_addr());
+        let worker = std::thread::spawn(move || {
+            for stream in [false, true] {
+                let mut request = server.recv_timeout(Duration::from_secs(10)).unwrap().unwrap();
+                assert_eq!(request.url(), "/v1/responses");
+                let body: Value = serde_json::from_reader(request.as_reader()).unwrap();
+                assert_eq!(body["input"][0]["content"], "system");
+                assert_eq!(body["input"][1]["content"][0]["text"], "user");
+                assert_eq!(body["stream"], json!(stream));
+                assert_eq!(body["store"], json!(false));
+                assert!(body.get("text").is_none());
+                let reply = if stream {
+                    concat!(
+                        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"answer\"}\n\n",
+                        "data: {\"type\":\"response.completed\"}\n\n",
+                    ).to_string()
+                } else {
+                    json!({
+                        "status": "completed",
+                        "output": [{"type": "message", "content": [{"type": "output_text", "text": "answer"}]}]
+                    }).to_string()
+                };
+                request.respond(tiny_http::Response::from_string(reply)).unwrap();
+            }
+        });
+        let mut cfg = config("custom");
+        cfg.custom_endpoint = endpoint;
+        cfg.api_mode = Some("openai_responses".to_string());
+        let client = LlmClient::new(cfg).unwrap();
+        assert_eq!(client.generate_text("system", "user", &[]).await.unwrap(), "answer");
+        assert_eq!(client.generate_text_stream("system", "user", &[], |_| {}).await.unwrap(), "answer");
+        worker.join().unwrap();
     }
 
     #[test]

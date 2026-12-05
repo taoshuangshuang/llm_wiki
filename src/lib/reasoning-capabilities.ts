@@ -118,11 +118,11 @@ export function resolveReasoningCapabilities(config: LlmConfig): ReasoningCapabi
   if (config.provider === "custom") {
     const endpoint = config.customEndpoint.toLowerCase()
     // DeepSeek V4 的 Anthropic Messages 调用支持显式关闭思考，不能将 off 归一化为 auto。
-    if (config.apiMode === "anthropic_messages" && /^deepseek[-_]?v4/i.test(config.model.trim())) {
+    if (config.apiMode === "anthropic_messages" && isDeepSeekV4Model(config.model)) {
       return capabilities(TOGGLE_LEVELS)
     }
     if (isOpenRouterEndpoint(endpoint)) return capabilities(BUDGET_LEVELS)
-    if (/api\.deepseek\.(?:com|cn)(?:[:/]|$)/.test(endpoint)) {
+    if (isDeepSeekV4Model(config.model) || /api\.deepseek\.(?:com|cn)(?:[:/]|$)/.test(endpoint)) {
       return capabilities(DEEPSEEK_LEVELS)
     }
     if (/xiaomimimo\.com(?:[:/]|$)/.test(endpoint)) {
@@ -164,6 +164,10 @@ export function resolveIngestReasoning(config: LlmConfig): ReasoningConfig {
 
 export function isAdaptiveAnthropicModel(config: LlmConfig): boolean {
   return config.provider === "anthropic" && isClaude46OrLater(config.model)
+}
+
+export function isDeepSeekV4Model(model: string): boolean {
+  return /^(?:deepseek\/)?deepseek[-_]?v4(?:[.\-_]|$)/i.test(model.trim())
 }
 
 export function isGeminiThinkingLevelModel(config: LlmConfig): boolean {

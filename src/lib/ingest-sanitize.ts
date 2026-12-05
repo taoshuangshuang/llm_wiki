@@ -55,6 +55,9 @@
  * which means re-ingesting an old file once cleans it up
  * permanently.
  */
+import { parseFrontmatter } from "./frontmatter"
+import { parseFrontmatterArray, writeFrontmatterArray } from "./sources-merge"
+
 export function sanitizeIngestedFileContent(content: string): string {
   let cleaned = content
 
@@ -99,6 +102,7 @@ export function normalizeMalformedWikilinks(content: string): string {
 /** 将可唯一定位的笔记引用统一为实际文件名；保留别名、锚点和无法消歧的原始引用。 */
 export function normalizeWikiFileLinks(
   content: string, knownPaths: readonly string[], titles: ReadonlyMap<string, string> = new Map(),
+  validateAnchor?: (path: string, anchor: string) => boolean,
 ): string {
   const canonicalPath = (path: string) => path.replace(/\\/g, "/").replace(/^(?:\.\/)+/, "").replace(/^wiki\//, "").replace(/\.md$/i, "")
   const paths = new Set(knownPaths.filter((path) => /\.md$/i.test(path)).map(canonicalPath))
@@ -126,21 +130,37 @@ export function normalizeWikiFileLinks(
     const bucket = relaxed.get(comparableWikiName(reference))
     return bucket?.size === 1 ? [...bucket][0] : undefined
   }
-  return mapWikiBodyText(content, (segment) => segment.replace(
+  const normalizeTarget = (target: string): string | undefined => {
+    // 文件名本身可以包含 #；优先完整匹配，再尝试将 # 后的内容解释为锚点。
+    const full = resolve(target.trim())
+    const hash = target.indexOf("#")
+    const reference = hash >= 0 ? target.slice(0, hash).trim() : target.trim()
+    const path = full ?? resolve(reference)
+    if (!path) return undefined
+    const name = path.slice(path.lastIndexOf("/") + 1)
+    const matches = names.get(name)
+    if (matches?.length !== 1) return undefined
+    const anchor = full || hash < 0 ? "" : target.slice(hash)
+    if (anchor && validateAnchor && !validateAnchor(`wiki/${matches[0]}.md`, anchor.slice(1))) return undefined
+    return `${name}${anchor}`
+  }
+  const normalized = mapWikiBodyText(content, (segment) => segment.replace(
     /(?<!!)\[\[([^\]\n|]+)(\|[^\]\n]*)?\]\]/g,
     (match, target: string, alias: string = "") => {
-      // 文件名本身可以包含 #；优先完整匹配，再尝试将 # 后的内容解释为锚点。
-      const full = resolve(target.trim())
-      const hash = target.indexOf("#")
-      const reference = hash >= 0 ? target.slice(0, hash).trim() : target.trim()
-      const path = full ?? resolve(reference)
-      if (!path) return match
-      const name = path.slice(path.lastIndexOf("/") + 1)
-      if (names.get(name)?.length !== 1) return match
-      const anchor = full || hash < 0 ? "" : target.slice(hash)
-      return `[[${name}${anchor}${alias}]]`
+      const replacement = normalizeTarget(target)
+      return replacement === undefined ? match : `[[${replacement}${alias}]]`
     },
   ))
+  const related = parseFrontmatterArray(normalized, "related")
+  if (!related.length) return normalized
+  // 格式异常由审阅记录。只有字段读写器能完整处理原列表时才自动改写。
+  const parsedRelated = parseFrontmatter(normalized).frontmatter?.related
+  if (!Array.isArray(parsedRelated) || parsedRelated.length !== related.length
+    || related.some((entry, index) => entry !== parsedRelated[index] || entry.includes("]"))) return normalized
+  const updated = related.map((entry) => normalizeTarget(entry) ?? entry)
+  return !updated.some((entry) => entry.includes("]")) && updated.some((entry, index) => entry !== related[index])
+    ? writeFrontmatterArray(normalized, "related", [...new Set(updated)])
+    : normalized
 }
 
 /** 引用与文件名、标题的宽松比较键：忽略大小写与所有空白（含全角空格）。 */

@@ -7,6 +7,9 @@ import type { IngestRun } from "@/lib/ingest-run"
 const mocks = vi.hoisted(() => ({
   list: vi.fn(),
   documents: vi.fn(),
+  loadDocument: vi.fn(),
+  loadRun: vi.fn(),
+  queueSummary: vi.fn(),
   retry: vi.fn(),
   cancel: vi.fn(),
   queue: vi.fn(),
@@ -16,7 +19,7 @@ const mocks = vi.hoisted(() => ({
   removeStopped: vi.fn(),
   ignoreAndArchive: vi.fn(),
 }))
-vi.mock("@/lib/ingest-document", () => ({ listIngestDocuments: mocks.documents }))
+vi.mock("@/lib/ingest-document", () => ({ listIngestDocuments: mocks.documents, loadIngestDocument: mocks.loadDocument }))
 vi.mock("@/lib/ingest-review-archive", async (importOriginal) => ({
   ...await importOriginal<typeof import("@/lib/ingest-review-archive")>(),
   ignoreAndArchiveIngestReview: mocks.ignoreAndArchive,
@@ -24,6 +27,7 @@ vi.mock("@/lib/ingest-review-archive", async (importOriginal) => ({
 vi.mock("@/lib/ingest-log-export", () => ({ exportIngestLog: mocks.exportLog }))
 vi.mock("@/lib/ingest-run", () => ({
   listIngestRuns: mocks.list,
+  loadIngestRun: mocks.loadRun,
   updateIngestRun: mocks.update,
 }))
 vi.mock("@/lib/ingest-review-queue", () => ({
@@ -32,6 +36,7 @@ vi.mock("@/lib/ingest-review-queue", () => ({
 }))
 vi.mock("@/lib/ingest-queue", () => ({
   getQueue: mocks.queue,
+  getQueueSummary: mocks.queueSummary,
   cancelTask: mocks.cancel,
   enqueueIngest: mocks.enqueue,
   removeStoppedTasks: mocks.removeStopped,
@@ -81,6 +86,9 @@ beforeEach(() => {
   mocks.update.mockReset()
   mocks.removeStopped.mockReset()
   mocks.ignoreAndArchive.mockReset()
+  mocks.enqueue.mockReset()
+  mocks.retry.mockReset()
+  mocks.queueSummary.mockReturnValue({ paused: false, blockedOnLlmConfig: false })
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true)
   useWikiStore.setState({
     project: { id: "project", name: "project", path: "/project" },
@@ -113,6 +121,10 @@ async function render(run: IngestRun | IngestRun[], expand = true) {
     }
   }
   return JSON.stringify(view!.toJSON())
+}
+
+function button(label: string) {
+  return view!.root.findAllByType("button").find((node) => node.children.includes(label))!
 }
 
 describe("导入过程按需渲染", () => {
@@ -206,6 +218,25 @@ describe("来源父行与子块", () => {
     expect(JSON.stringify(view!.toJSON())).toContain("子块 2")
   })
 
+  it("来源汇总和子块分别显示生成、匹配写入及审阅状态", async () => {
+    const runs = children()
+    Object.assign(runs[0], { generationStatus: "complete", reviewStatus: "running", reviewRequested: true })
+    Object.assign(runs[1], { generationStatus: "running", writeStatus: "pending", reviewStatus: "pending", pages: {} })
+    const output = await render(runs)
+    for (const label of ["页面生成", "匹配写入", "后置审阅"]) expect(output).toContain(label)
+    expect(output).not.toContain("自动审阅")
+    expect(output).toContain("草稿已生成")
+    expect(output).toContain("生成中")
+    expect(output).toContain("完整写入")
+    expect(output).toContain("等待写入")
+    expect(output).toContain("审阅中")
+    expect(output).toContain("等待审阅")
+    const parentSummary = view!.root.findAllByType("summary")[0].findAllByType("div")
+      .flatMap((node) => node.children.filter((child) => typeof child === "string")).join(" ")
+    expect(parentSummary).toContain("1/2 完成 · 子块 2 执行中")
+    expect(parentSummary).toContain("0/2 完成 · 子块 1 执行中")
+  })
+
   it("父来源归档后隐藏全部子块，不改写子块的审阅结果或归档标记", async () => {
     const runs = children()
     mocks.documents.mockResolvedValue([{ documentRunId: "document-1", archived: true }])
@@ -237,6 +268,17 @@ describe("来源父行与子块", () => {
     const failed = view!.root.findAllByType("button").find((node) => node.children[0] === "写入失败")!
     expect(active.findByType("span").children.join("")).toBe("0")
     expect(failed.findByType("span").children.join("")).toBe("1")
+  })
+
+  it("父来源全部写完时，只重试未完成的子块审阅", async () => {
+    const runs = children()
+    runs[1].reviewStatus = "incomplete"
+    mocks.loadDocument.mockResolvedValue({ chunks: runs.map(({ runId }) => ({ runId })) })
+    mocks.loadRun.mockImplementation((_path, runId) => runs.find((run) => run.runId === runId))
+    await render(runs)
+    await act(async () => button("继续未完成工作").props.onClick())
+    expect(mocks.retry).toHaveBeenCalledExactlyOnceWith("/project", runs[1].runId)
+    expect(mocks.enqueue).not.toHaveBeenCalled()
   })
 
   it("轮询刷新不覆盖父行的人工折叠选择", async () => {
@@ -517,7 +559,7 @@ describe("导入过程状态与动作", () => {
     expect(text).toContain("新正文")
   })
 
-  it("部分写入完成审阅时明确范围；审阅重试不重新入库", async () => {
+  it("部分写入完成审阅时明确范围，继续只提交补写", async () => {
     const text = await render({
       ...fixture(),
       writeStatus: "partial",
@@ -525,9 +567,76 @@ describe("导入过程状态与动作", () => {
     })
     expect(text).toContain("仅检查已写页面")
     expect(text).not.toContain("未发现问题")
-    const button = view!.root.findAllByType("button").find((node) => node.children.includes("重新审阅"))!
-    await act(async () => button.props.onClick())
-    expect(mocks.retry).toHaveBeenCalledWith("/project", "run-1")
+    expect(text).not.toContain("重新审阅")
+    await act(async () => button("继续未完成工作").props.onClick())
+    expect(mocks.enqueue).toHaveBeenCalledWith("project", "raw/sources/a.md")
+    expect(mocks.retry).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    ["incomplete", "继续未完成工作"],
+    ["cancelled", "继续未完成工作"],
+    ["complete", "重新审阅"],
+  ] as const)("写入完整且审阅为 %s 时，%s 只提交审阅", async (reviewStatus, label) => {
+    const run = { ...fixture(), reviewStatus, reviewRequested: false }
+    await render(run)
+    mocks.retry.mockImplementationOnce(async () => {
+      mocks.list.mockResolvedValue([{ ...run, reviewStatus: "pending", reviewRequested: true }])
+    })
+    await act(async () => button(label).props.onClick())
+    expect(mocks.retry).toHaveBeenCalledWith("/project", run.runId)
+    expect(mocks.enqueue).not.toHaveBeenCalled()
+    expect(view!.root.findAllByProps({ role: "status" }).some((node) => node.children.includes("审阅已排队"))).toBe(true)
+  })
+
+  it("在写入失败筛选内持续显示提交、排队、暂停和正在补写，失败后允许重试", async () => {
+    vi.useFakeTimers()
+    const run = { ...fixture(), documentRunId: "document-1", writeStatus: "failed" as const, reviewRequested: false, pages: {} }
+    const task = { id: "retry-1", sourcePath: "/project/raw/sources/a.md", status: "pending", error: null }
+    let finish!: (id: string) => void
+    mocks.enqueue.mockImplementationOnce(() => new Promise<string>((resolve) => { finish = resolve }))
+    await render(run)
+    await act(async () => button("写入失败").props.onClick())
+    await act(async () => button("继续未完成工作").props.onClick())
+    expect(JSON.stringify(view!.toJSON())).toContain("正在提交")
+    mocks.queue.mockReturnValue([task])
+    await act(async () => finish(task.id))
+    expect(button("继续未完成工作").props.disabled).toBe(true)
+    expect(JSON.stringify(view!.toJSON())).toContain("已排队 · 等待补写")
+    mocks.queueSummary.mockReturnValue({ paused: true, blockedOnLlmConfig: false })
+    await act(async () => { await vi.advanceTimersByTimeAsync(1000) })
+    expect(JSON.stringify(view!.toJSON())).toContain("导入队列已暂停")
+    mocks.queueSummary.mockReturnValue({ paused: false, blockedOnLlmConfig: false })
+    mocks.queue.mockReturnValue([{ ...task, status: "processing", documentRunId: run.documentRunId }])
+    mocks.list.mockResolvedValue([{ ...run, writeStatus: "running" }])
+    await act(async () => { await vi.advanceTimersByTimeAsync(1000) })
+    expect(JSON.stringify(view!.toJSON())).toContain("补写中")
+    expect(JSON.stringify(view!.toJSON())).toContain("a.md")
+    mocks.queue.mockReturnValue([{ ...task, status: "failed", error: "嵌入服务不可用" }])
+    mocks.list.mockResolvedValue([run])
+    await act(async () => { await vi.advanceTimersByTimeAsync(1000) })
+    expect(JSON.stringify(view!.toJSON())).toContain("继续失败：嵌入服务不可用")
+    expect(button("继续未完成工作").props.disabled).toBe(false)
+  })
+
+  it("已有未绑定文档的待补写任务时，最新失败记录显示排队并禁止重复提交", async () => {
+    mocks.queue.mockReturnValue([{ id: "waiting", sourcePath: "/project/raw/sources/a.md", status: "pending" }])
+    const old = { ...fixture(), runId: "old", documentRunId: "document-old", writeStatus: "failed" as const, reviewRequested: false }
+    await render([old, { ...old, runId: "new", documentRunId: "document-new", createdAt: 1 }])
+    const buttons = view!.root.findAllByType("button").filter((node) => node.children.includes("继续未完成工作"))
+    expect(buttons.map((node) => node.props.disabled)).toEqual([false, true])
+    expect(button("全部").findByType("span").children.join("")).toBe("2")
+    expect(mocks.enqueue).not.toHaveBeenCalled()
+  })
+
+  it("提交失败提示留在来源行，轮询恢复后仍可见", async () => {
+    vi.useFakeTimers()
+    mocks.enqueue.mockRejectedValueOnce(new Error("入库队列未能持久化"))
+    await render({ ...fixture(), writeStatus: "failed", reviewRequested: false })
+    await act(async () => button("继续未完成工作").props.onClick())
+    await act(async () => { await vi.advanceTimersByTimeAsync(1000) })
+    const summary = view!.root.findAllByType("summary")[0]
+    expect(summary.findByProps({ role: "alert" }).children.join("")).toContain("入库队列未能持久化")
   })
 
   it("队列绝对路径能关联到相对路径运行记录，取消按钮只取消该导入", async () => {

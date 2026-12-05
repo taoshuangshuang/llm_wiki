@@ -1,5 +1,5 @@
 import { readFile, listDirectory } from "@/commands/fs"
-import type { LlmConfig } from "@/stores/wiki-store"
+import { useWikiStore, type LlmConfig } from "@/stores/wiki-store"
 import type { FileNode } from "@/types/wiki"
 import { useActivityStore } from "@/stores/activity-store"
 import { getFileName, getRelativePath, normalizePath } from "@/lib/path-utils"
@@ -9,10 +9,13 @@ import {
   type StructuralLintPage,
 } from "@/lib/lint-structural-core"
 import type { LintConfig } from "@/lib/lint-config"
-import { reviewIdFor, type ReviewItem } from "@/stores/review-store"
+import { reviewIdFor, useReviewStore, type ReviewItem } from "@/stores/review-store"
+import { extractRelatedReferences, parseFrontmatter } from "@/lib/frontmatter"
+import { mapWikiBodyText } from "@/lib/ingest-sanitize"
+import { isReviewContentPath } from "@/lib/review-checks/types"
 
 export interface LintResult {
-  type: "orphan" | "broken-link" | "no-outlinks" | "structure" | "semantic"
+  type: StructuralLintFinding["type"] | "structure" | "semantic"
   severity: "warning" | "info"
   page: string
   detail: string
@@ -20,10 +23,13 @@ export interface LintResult {
   brokenTarget?: string
   suggestedTarget?: string
   suggestedSource?: string
+  bodyCharCount?: number
   reviewItem?: ReviewItem
 }
 
 const SUGGESTION_TOKEN_WINDOW = 4000
+const LONG_PAGE_THRESHOLD = 30_000
+const LONG_PAGE_REVIEW_PREFIX = "lint:long-page:"
 
 // ── helpers ───────────────────────────────────────────────────────────────────
 
@@ -80,11 +86,42 @@ function tokenizeForSuggestion(text: string): Set<string> {
   return tokens
 }
 
+function suggestPageSplit(content: string): StructuralLintPage["splitSuggestion"] {
+  if (content.length <= LONG_PAGE_THRESHOLD) return
+  const { body } = parseFrontmatter(content.replace(/^\uFEFF/, ""))
+  if (body.length <= LONG_PAGE_THRESHOLD) return
+  let bodyCharCount = 0
+  for (const _character of body) bodyCharCount += 1
+  if (bodyCharCount <= LONG_PAGE_THRESHOLD) return
+
+  const headings = new Map<number, Set<string>>()
+  mapWikiBodyText(body, (line) => {
+    const heading = line.trimEnd().match(/^ {0,3}(#{1,6})[ \t]+(.+?)(?:[ \t]+#+)?$/)
+    if (heading) {
+      const level = heading[1].length
+      const titles = headings.get(level) ?? new Set<string>()
+      if (titles.size < 6) titles.add(heading[2].slice(0, 120))
+      headings.set(level, titles)
+    }
+    return line
+  }, true)
+  const sectionLevel = [...headings.keys()].sort((a, b) => a - b).find((level) => level > 1)
+  const sections = sectionLevel ? headings.get(sectionLevel) : headings.get(1)
+  const candidates = sections && (sectionLevel || sections.size > 1)
+    ? `可先评估这些章节：${[...sections].map((section) => `「${section}」`).join("、")}。`
+    : "可先梳理正文中的章节或主题边界。"
+  return {
+    bodyCharCount,
+    detail: `正文 ${bodyCharCount.toLocaleString("en-US")} 个字符。建议沿章节边界筛选可独立使用的内容，按用途整理成独立页面，例如操作指南、参考资料或故障排查。原页可保留概述和子页入口。${candidates}请人工确认拆分范围。`,
+  }
+}
+
 // ── Structural lint ───────────────────────────────────────────────────────────
 
 export interface StructuralLintOptions {
   signal?: AbortSignal
   onProgress?: (completed: number, total: number) => void
+  onPageChecked?: (page: string) => void
   config?: LintConfig
 }
 
@@ -141,26 +178,31 @@ export async function runStructuralLint(
     return []
   }
 
-  const wikiFiles = flattenMdFiles(tree)
-  // Exclude index.md and log.md from orphan checks
-  const contentFiles = wikiFiles.filter(
-    (f) => f.name !== "index.md" && f.name !== "log.md"
-  )
+  const contentFiles = flattenMdFiles(tree).flatMap((file) => {
+    const shortName = getRelativePath(file.path, wikiRoot)
+    const skipLinkChecks = file.name === "index.md" || file.name === "log.md"
+    const checkLength = isReviewContentPath(`wiki/${shortName}`) && shortName !== "schema.md"
+    return skipLinkChecks && !checkLength ? [] : [{ file, shortName, skipLinkChecks, checkLength }]
+  })
 
   const pages: StructuralLintPage[] = []
 
   for (let index = 0; index < contentFiles.length; index += 1) {
     if (options.signal?.aborted) throw new DOMException("Structural lint cancelled", "AbortError")
-    const f = contentFiles[index]
+    const { file, shortName, skipLinkChecks, checkLength } = contentFiles[index]
     try {
-      const content = await readFile(f.path)
-      const shortName = getRelativePath(f.path, wikiRoot)
+      const content = await readFile(file.path)
       const slug = relativeToSlug(shortName)
       const title = extractTitle(content, shortName)
-      const outlinks = extractWikilinks(content)
+      const outlinks = skipLinkChecks ? [] : [...new Set([
+        ...extractWikilinks(content),
+        ...extractRelatedReferences(content),
+      ])]
       const slugName = getFileName(slug)
-      const tokens = Array.from(tokenizeForSuggestion(`${title}\n${slugName}\n${content.slice(0, SUGGESTION_TOKEN_WINDOW)}`))
-      pages.push({ shortName, slug, title, outlinks, tokens })
+      const tokens = skipLinkChecks ? [] : Array.from(tokenizeForSuggestion(`${title}\n${slugName}\n${content.slice(0, SUGGESTION_TOKEN_WINDOW)}`))
+      const splitSuggestion = checkLength ? suggestPageSplit(content) : undefined
+      pages.push({ shortName, slug, title, outlinks, tokens, skipLinkChecks, splitSuggestion })
+      if (checkLength) options.onPageChecked?.(shortName)
     } catch {
       // skip unreadable files
     }
@@ -174,21 +216,24 @@ export async function runStructuralLint(
 
 // ── Semantic lint ─────────────────────────────────────────────────────────────
 
-/** 本地结构发现（孤儿页/无出链）统一落为审阅项，处理动作收敛到审阅视图。 */
+/** 将本地整理建议落为审阅项，保留已有的人工处理状态。 */
 export async function projectLintFindingsToReview(
   projectPath: string,
   findings: LintResult[],
+  checkedPages: ReadonlySet<string> = new Set(),
 ): Promise<LintResult[]> {
-  const { useReviewStore } = await import("@/stores/review-store")
-  const { saveReviewItems } = await import("./persist")
-  const local = findings.filter((item) => item.type === "orphan" || item.type === "no-outlinks")
-  if (local.length === 0) return findings
-  const reviewItems: ReviewItem[] = local.map((item) => {
+  const { loadStoredReviewItems, saveReviewItems } = await import("./persist")
+  const reviews = new Map<LintResult, ReviewItem>()
+  for (const item of findings) {
+    if (item.type !== "orphan" && item.type !== "no-outlinks" && item.type !== "long-page") continue
+    const longPage = item.type === "long-page"
+    const title = longPage ? "长页拆分建议" : item.type === "orphan" ? "孤儿页" : "页面无出链"
     const base = {
       type: "suggestion" as const,
       logicalId: `lint:${item.type}:${item.page}`,
       evidenceVersion: "v1",
-      title: item.type === "orphan" ? `孤儿页：${item.page}` : `页面无出链：${item.page}`,
+      ...(longPage ? { schemaVersion: 2 as const, historical: false } : {}),
+      title: `${title}：${item.page}`,
       description: item.suggestedSource
         ? `${item.detail}（建议从 ${item.suggestedSource} 链入）`
         : item.suggestedTarget
@@ -200,16 +245,32 @@ export async function projectLintFindingsToReview(
         { label: "跳过", action: "Skip" },
       ],
     }
-    return { ...base, id: reviewIdFor(base), resolved: false, createdAt: Date.now() }
-  })
-  await saveReviewItems(projectPath, reviewItems)
+    reviews.set(item, { ...base, id: reviewIdFor(base), resolved: false, createdAt: Date.now() })
+  }
+  const currentIds = new Set([...reviews.values()].map((review) => review.id))
+  const existing = checkedPages.size ? await loadStoredReviewItems(projectPath) : []
+  const existingById = new Map(existing.map((review) => [review.id, review]))
+  for (const review of reviews.values()) {
+    review.createdAt = existingById.get(review.id)?.createdAt ?? review.createdAt
+  }
+  const retired = existing.filter((review) => review.type === "suggestion" && !review.historical &&
+    !review.resolved && !review.hidden && !review.dismissed && !currentIds.has(review.id) &&
+    review.logicalId?.startsWith(LONG_PAGE_REVIEW_PREFIX) &&
+    checkedPages.has(review.logicalId.slice(LONG_PAGE_REVIEW_PREFIX.length)))
+    .map((review) => ({ ...review, historical: true }))
+  if (!reviews.size && !retired.length) return findings
+  const updates = [...reviews.values(), ...retired]
+  const saved = await saveReviewItems(projectPath, updates)
   const store = useReviewStore.getState()
-  store.addItems(reviewItems)
-  const items = store.items
-  const resolvedIds = new Set(items.filter((item) => item.resolved || item.hidden || item.dismissed).map((item) => item.id))
+  const active = normalizePath(useWikiStore.getState().project?.path ?? "") === normalizePath(projectPath)
+  if (active) {
+    const updatedIds = new Set(updates.map((review) => review.id))
+    store.setItems([...store.items, ...saved.filter((review) => updatedIds.has(review.id))])
+  }
+  const resolvedIds = new Set((active ? useReviewStore.getState().items : saved)
+    .filter((item) => item.resolved || item.hidden || item.dismissed).map((item) => item.id))
   // 已人工解决的发现不再回到检查列表；审阅项由归并逻辑保留解决状态。
-  return findings.filter((item) => !local.includes(item) ||
-    !resolvedIds.has(reviewIdFor(reviewItems[local.indexOf(item)]!)))
+  return findings.filter((item) => !resolvedIds.has(reviews.get(item)?.id ?? ""))
 }
 
 /** 公共审阅事项投影为 Wiki 检查卡片，原始证据及人工状态随卡片保留。 */

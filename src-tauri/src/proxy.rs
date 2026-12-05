@@ -88,11 +88,10 @@ pub fn read_proxy_config_from_store(store_path: &Path) -> Option<ProxyConfig> {
 /// in similar apps does. Documented here so a future Rust
 /// edition that hard-fails on this pattern doesn't surprise us.
 pub fn apply_proxy_env(config: &ProxyConfig) -> String {
-    // Every "disabled" path MUST clear all three env vars, not just
-    // return — otherwise toggling the proxy off after it was on
-    // leaves the previous values in place and reqwest keeps routing
-    // through the now-removed proxy. The same applies to invalid
-    // URLs and unsupported schemes (treat as disabled).
+    apply_proxy_env_with_exceptions(config, system_proxy_exceptions())
+}
+
+fn apply_proxy_env_with_exceptions(config: &ProxyConfig, exceptions: Option<String>) -> String {
     let url = config.url.trim();
     let parsed_url = reqwest::Url::parse(url).ok();
     let supported_url = parsed_url.as_ref().is_some_and(|parsed| {
@@ -107,6 +106,9 @@ pub fn apply_proxy_env(config: &ProxyConfig) -> String {
 
     if !proxy_active {
         clear_proxy_env();
+        if let Some(exceptions) = exceptions {
+            std::env::set_var("NO_PROXY", exceptions);
+        }
         return if !config.enabled {
             "disabled".to_string()
         } else if url.is_empty() {
@@ -138,6 +140,35 @@ pub fn apply_proxy_env(config: &ProxyConfig) -> String {
         config.bypass_local,
         config.accept_invalid_certs,
     )
+}
+
+#[cfg(target_os = "macos")]
+fn system_proxy_exceptions() -> Option<String> {
+    use system_configuration::{
+        core_foundation::{array::CFArray, base::{CFType, TCFType}, string::CFString},
+        dynamic_store::SCDynamicStoreBuilder,
+    };
+
+    let proxies = SCDynamicStoreBuilder::new("llm-wiki").build()?.get_proxies()?;
+    let exceptions = proxies.find(&CFString::new("ExceptionsList"))?
+        .downcast::<CFArray<*const std::ffi::c_void>>()?;
+    let entries = exceptions.get_all_values().into_iter().filter_map(|value| {
+        // The retained CFArray owns each entry while we read it.
+        let value = unsafe { CFType::wrap_under_get_rule(value) };
+        value.downcast::<CFString>().map(|value| value.to_string())
+    }).collect::<Vec<_>>();
+    let bypass = entries.iter().map(|entry| entry.trim()).filter_map(|entry| {
+        // Reqwest understands domain suffixes, but does not support arbitrary glob patterns.
+        let entry = entry.strip_prefix("*.").unwrap_or(entry);
+        (!entry.is_empty() && !entry.contains(['<', '>', ',']) &&
+            (entry == "*" || !entry.contains('*'))).then_some(entry)
+    }).collect::<Vec<_>>().join(",");
+    (!bypass.is_empty()).then_some(bypass)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn system_proxy_exceptions() -> Option<String> {
+    None
 }
 
 /// Apply the process-wide TLS policy to native reqwest clients. This mirrors
@@ -188,6 +219,19 @@ fn clear_proxy_env() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn apply_proxy_env(config: &ProxyConfig) -> String {
+        apply_proxy_env_with_exceptions(config, None)
+    }
+
+    #[test]
+    fn disabled_proxy_applies_system_exceptions() {
+        isolated(|| {
+            apply_proxy_env_with_exceptions(&ProxyConfig::default(), Some("yyrd.com".into()));
+            assert_eq!(std::env::var("NO_PROXY").unwrap(), "yyrd.com");
+            assert!(std::env::var("HTTPS_PROXY").is_err());
+        });
+    }
 
     /// Cargo runs tests in parallel by default and these tests all
     /// touch the same process-wide env vars. Without serializing

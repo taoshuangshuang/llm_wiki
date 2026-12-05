@@ -14,16 +14,13 @@ let project: Awaited<ReturnType<typeof createTempProject>> | undefined
 afterEach(async () => { await project?.cleanup(); project = undefined })
 
 describe("项目级入库提示词", () => {
-  it("生成、修复和会话模板的完整示例均可被真实 FILE 解析器接收", () => {
+  it("生成和修复模板的完整示例均可被真实 FILE 解析器接收", () => {
     // 验证模型会照抄的协议样例：YAML 与文件结束标记均处于代码围栏之外。
     const prompts = [
       buildGenerationPrompt("", "", "", "source.md"),
       buildTruncatedFileRepairPrompt(["wiki/concepts/example.md"], "source.md", {
         schema: "", purpose: "", analysis: "", sourceContext: "", maxContextSize: 128000,
       }).system,
-      renderIngestPromptTemplate(DEFAULT_INGEST_PROMPTS.interactiveGenerationTemplate, {
-        language_rule: "Chinese", schema: "", source_identity: "source.md",
-      }),
     ]
     for (const prompt of prompts) {
       expect(prompt).not.toContain("```")
@@ -40,7 +37,7 @@ describe("项目级入库提示词", () => {
 
   it("新导入不提供完成标记分支，续传只跳过已完成路径", () => {
     const fresh = buildGenerationPrompt("", "", "", "source.md")
-    const resumed = buildGenerationPrompt("", "", "", "source.md", "", "", undefined, undefined, ["wiki/concepts/done.md"])
+    const resumed = buildGenerationPrompt("", "", "", "source.md", "", "", undefined, ["wiki/concepts/done.md"])
     expect(fresh).not.toContain("---RESUME COMPLETE---")
     expect(resumed).toContain("wiki/concepts/done.md")
     expect(resumed).toContain("---RESUME COMPLETE---")
@@ -58,7 +55,7 @@ describe("项目级入库提示词", () => {
     const prompts = await loadProjectIngestPrompts(project.path)
     const analysis = buildAnalysisPrompt("PURPOSE", "旧目录不应注入", "来源正文", "SCHEMA", prompts.analysis, prompts.analysisTemplate)
     const chunk = buildChunkAnalysisSystemPrompt("PURPOSE", "SCHEMA", "旧目录不应注入", "来源正文", prompts.analysis, prompts.chunkAnalysisTemplate)
-    const generation = buildGenerationPrompt("SCHEMA", "PURPOSE", "旧目录不应注入", "source.md", "", "来源正文", prompts.generation, prompts.generationTemplate)
+    const generation = buildGenerationPrompt("SCHEMA", "PURPOSE", "旧目录不应注入", "source.md", "", "来源正文", prompts.generationTemplate)
     for (const output of [analysis, chunk, generation]) {
       expect(output).toContain("PURPOSE")
       expect(output).toContain("SCHEMA")
@@ -124,9 +121,9 @@ describe("项目级入库提示词", () => {
     useWikiStore.getState().setOutputLanguage("English")
     const analysisTemplate = "{{language_rule}}|{{schema_context}}|{{purpose_context}}|{{index_context}}"
     expect(buildAnalysisPrompt("PURPOSE", "INDEX", "", "SCHEMA", "", analysisTemplate))
-      .toBe("English|SCHEMA|PURPOSE|")
+      .toMatch(/^English\|SCHEMA\|PURPOSE\|\n\n分析用于确定主题/)
     expect(buildChunkAnalysisSystemPrompt("PURPOSE", "SCHEMA", "INDEX", "", "", analysisTemplate))
-      .toBe("English|SCHEMA|PURPOSE|")
+      .toMatch(/^English\|SCHEMA\|PURPOSE\|\n\n分析用于确定主题/)
     const reviewTemplate = "{{language_rule}}|{{purpose_context}}|{{index_context}}|{{source_context}}|{{analysis}}|{{source}}|{{generation}}"
     expect(buildReviewSuggestionPrompt("PURPOSE", "INDEX", "source.md", "ANALYSIS", "SOURCE", "GENERATION", 128000, "", reviewTemplate))
       .toBe("English|PURPOSE|INDEX|source.md|ANALYSIS|SOURCE|GENERATION")
@@ -135,8 +132,10 @@ describe("项目级入库提示词", () => {
   it("生成阶段不在自定义模板外追加链接、语言、摘要或续传指令", () => {
     useWikiStore.getState().setOutputLanguage("English")
     const template = "{{language_rule}}|{{schema}}|{{purpose_context}}|{{index_context}}|{{overview_context}}|{{source_identity}}|{{today}}"
-    const prompt = buildGenerationPrompt("SCHEMA", "PURPOSE", "INDEX", "source.md", "OVERVIEW", "", "", template)
-    expect(prompt).toMatch(/^English\|SCHEMA\|PURPOSE\|\|\|source\.md\|\d{4}-\d{2}-\d{2}$/)
+    const prompt = buildGenerationPrompt("SCHEMA", "PURPOSE", "INDEX", "source.md", "OVERVIEW", "", template)
+    const [custom, policy] = prompt.split("\n\n")
+    expect(custom).toMatch(/^English\|SCHEMA\|PURPOSE\|\|\|source\.md\|\d{4}-\d{2}-\d{2}$/)
+    expect(policy).toContain("已知版本、环境、限制和例外写在实际用到的位置")
   })
 
   it("截断补写的完整指令可替换，用户消息仅含预算内的数据", () => {
@@ -144,7 +143,7 @@ describe("项目级入库提示词", () => {
     const prompt = buildTruncatedFileRepairPrompt(["wiki/concepts/a.md"], "source.md", {
       schema: "SCHEMA", purpose: "PURPOSE", analysis: "ANALYSIS", sourceContext: "SOURCE", maxContextSize: 128000,
     }, "CUSTOM_REPAIR {{language_rule}}")
-    expect(prompt.system).toBe("CUSTOM_REPAIR English")
+    expect(prompt.system).toMatch(/^CUSTOM_REPAIR English\n\n正文交付规则：/)
     expect(JSON.parse(prompt.user)).toEqual({ paths: ["wiki/concepts/a.md"], source_identity: "source.md",
       schema: "SCHEMA", purpose: "PURPOSE", analysis: "ANALYSIS", source: "SOURCE" })
   })
@@ -171,7 +170,8 @@ describe("项目级入库提示词", () => {
     await initializeProjectIngestPrompts(project.path)
     const first = await loadProjectIngestPrompts(project.path)
     expect(first.analysis).toBe("只收录源码已验证的知识。")
-    expect(first.generation).toBe("同主题同用途的内容合并到已有页。")
+    expect(first.generationTemplate).toContain("同主题同用途的内容合并到已有页。")
+    expect(first.generationTemplate).not.toContain("{{独立页面写作规则}}")
     expect(first.merge).toBe(DEFAULT_INGEST_PROMPTS.merge)
     expect(first.analysisTemplate).toBe("CUSTOM_ANALYSIS_TEMPLATE")
     expect(await readFileRaw(`${project.path}/prompts/04-02-页面内容合并规则.md`)).toBe(" ")
@@ -253,13 +253,12 @@ describe("项目级入库提示词", () => {
 
   it("业务策略可以替换默认值，默认模板直接包含生成和合并的输出契约", () => {
     const analysis = buildAnalysisPrompt("", "", "", "", "CUSTOM_ANALYSIS_POLICY")
-    const generation = buildGenerationPrompt("## Page Types", "", "", "source.md", undefined, "", "CUSTOM_GENERATION_POLICY")
+    const generation = buildGenerationPrompt("## Page Types", "", "", "source.md", undefined, "", DEFAULT_INGEST_PROMPTS.generationTemplate.replace("## 正文成稿", "CUSTOM_GENERATION_POLICY"))
     const merge = buildPageMergeSystemPrompt("CUSTOM_MERGE_POLICY")
     expect(analysis).toContain("CUSTOM_ANALYSIS_POLICY")
     expect(generation).toContain("CUSTOM_GENERATION_POLICY")
     expect(merge).toContain("CUSTOM_MERGE_POLICY")
     expect(analysis).not.toContain(DEFAULT_INGEST_PROMPTS.analysis.trim())
-    expect(generation).not.toContain(DEFAULT_INGEST_PROMPTS.generation.trim())
     expect(merge).not.toContain(DEFAULT_INGEST_PROMPTS.merge.trim())
     expect(generation).toContain("---END FILE---")
     expect(generation).toContain("frontmatter type 与 FILE 目录保持一致")

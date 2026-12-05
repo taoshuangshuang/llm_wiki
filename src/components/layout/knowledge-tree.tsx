@@ -169,6 +169,9 @@ export function KnowledgeTree() {
     list.push(page)
     grouped.set(page.type, list)
   }
+  if (!selectedSource && typeOrder.includes("case") && !grouped.has("case")) {
+    grouped.set("case", [])
+  }
 
   // 项目声明的类型顺序优先；未声明类型排末尾，无配置时沿用内置顺序。
   function groupOrder(type: string): number {
@@ -234,8 +237,9 @@ export function KnowledgeTree() {
           return (
             <div key={type} className="mb-1">
               <button
+                disabled={items.length === 0}
                 onClick={() => toggleType(type)}
-                className="flex w-full items-center gap-1.5 rounded-md px-2 py-1.5 text-sm hover:bg-accent/50"
+                className="flex w-full items-center gap-1.5 rounded-md px-2 py-1.5 text-sm enabled:hover:bg-accent/50"
               >
                 {isExpanded ? (
                   <ChevronDown className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />

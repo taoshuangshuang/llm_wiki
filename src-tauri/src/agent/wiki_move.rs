@@ -166,14 +166,14 @@ fn rewrite_page(content: &str, page: &str, from: &str, to: &str, matcher: &Delet
                 let value = value.trim(); related = value.is_empty();
                 if value.starts_with('[') && value.ends_with(']') {
                     let items = split_yaml_list(&value[1..value.len() - 1]);
-                    let updated: Vec<_> = items.iter().map(|item| if matcher.contains(item) { serde_json::to_string(to).unwrap() } else { item.to_string() }).collect();
+                    let updated: Vec<_> = items.iter().map(|item| moved_related(item, to, matcher).unwrap_or_else(|| item.to_string())).collect();
                     if items.iter().zip(&updated).any(|(a, b)| *a != b) { output.push_str(&format!("related: [{}]{newline}", updated.join(", "))); continue; }
                 }
             } else if related {
                 if let Some(value) = line.trim_start().strip_prefix("- ") {
-                    if matcher.contains(value) {
+                    if let Some(updated) = moved_related(value, to, matcher) {
                         let indent = &line[..line.len() - line.trim_start().len()];
-                        output.push_str(&format!("{indent}- {}{newline}", serde_json::to_string(to).unwrap())); continue;
+                        output.push_str(&format!("{indent}- {updated}{newline}")); continue;
                     }
                 } else { related = false; }
             }
@@ -190,6 +190,14 @@ fn rewrite_page(content: &str, page: &str, from: &str, to: &str, matcher: &Delet
         output.push_str(&rewrite_body_line(raw, page, from, to, matcher));
     }
     output
+}
+
+fn moved_related(value: &str, to: &str, matcher: &DeletionTargets) -> Option<String> {
+    if !matcher.contains(value) { return None; }
+    let target = value.trim().trim_matches(['\'', '"']).trim_start_matches("[[").trim_end_matches("]]")
+        .split('|').next().unwrap_or_default();
+    let anchor = target.split_once('#').map(|(_, anchor)| format!("#{anchor}")).unwrap_or_default();
+    Some(serde_json::to_string(&format!("{to}{anchor}")).unwrap())
 }
 
 /// 行内代码保持原样；其他正文中的 Wiki 链接保留锚点及显示别名。
@@ -328,20 +336,21 @@ mod tests {
     #[test]
     fn move_migrates_references_and_relative_assets_without_rewriting_code() {
         let p = Project::new();
-        p.write("wiki/concepts/old.md", "---\ntitle: 原标题\nsources: [source.md]\nrelated: [old, keep]\n---\n# 原标题\n![图](../media/a%20b.png)\n[外页](keep.md#一)\n[本页](?preview=1)\n[[old#定义|自己]]\n");
-        p.write("wiki/index.md", "- [[concepts/old|条目]]\n- [[keep]]\n");
-        p.write("wiki/kept.md", "---\nrelated:\n  - concepts/old.md\n  - keep\ntags: [old]\n---\n[[old|显示]] [[原标题]] [[concepts/old#定义]]\n[旧页](concepts/old.md#定义)\n`[[old]]`\n```md\n[[old]]\n```\n");
+        p.write("wiki/concepts/old.md", "---\ntitle: 原标题\nsources: [source.md]\nrelated: [\"old#定义\", keep]\n---\n# 原标题\n## 定义\n![图](../media/a%20b.png)\n[外页](keep.md#一)\n[本页](?preview=1)\n[[old#定义|自己]]\n");
+        p.write("wiki/index.md", "- [[concepts/old#定义|条目]]\n- [[keep]]\n");
+        p.write("wiki/kept.md", "---\nrelated:\n  - \"concepts/old.md#定义\"\n  - keep\ntags: [old]\n---\n[[old|显示]] [[原标题]] [[concepts/old#定义]]\n[旧页](concepts/old.md#定义)\n`[[old]]`\n```md\n[[old]]\n```\n");
         let result = p.move_page("wiki/concepts/old.md", "wiki/data/nested/new.md").unwrap();
         assert!(result.verified); assert!(!p.0.join("wiki/concepts/old.md").exists());
         let moved = p.read("wiki/data/nested/new.md");
         assert!(moved.contains("title: 原标题\nsources: [source.md]"));
+        assert!(moved.contains("related: [\"wiki/data/nested/new.md#定义\", keep]"));
         assert!(moved.contains("![图](../../media/a%20b.png)"));
         assert!(moved.contains("[外页](../../concepts/keep.md#一)"));
         assert!(moved.contains("[本页](?preview=1)"));
         assert!(moved.contains("[[wiki/data/nested/new.md#定义|自己]]"));
-        assert!(p.read("wiki/index.md").contains("[[wiki/data/nested/new.md|条目]]"));
+        assert!(p.read("wiki/index.md").contains("[[wiki/data/nested/new.md#定义|条目]]"));
         let linked = p.read("wiki/kept.md");
-        assert!(linked.contains("- \"wiki/data/nested/new.md\"\n  - keep"));
+        assert!(linked.contains("- \"wiki/data/nested/new.md#定义\"\n  - keep"));
         assert!(linked.contains("[[wiki/data/nested/new.md|显示]] [[wiki/data/nested/new.md|原标题]]"));
         assert!(linked.contains("[旧页](data/nested/new.md#定义)"));
         assert!(linked.contains("`[[old]]`\n```md\n[[old]]\n```"));

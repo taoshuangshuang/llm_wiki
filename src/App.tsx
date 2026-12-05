@@ -15,6 +15,7 @@ import { setupAutoSave } from "@/lib/auto-save"
 import { startClipWatcher } from "@/lib/clip-watcher"
 import { startConversationIngestWatcher } from "@/lib/conversation-ingest"
 import { DEFAULT_SOURCE_WATCH_CONFIG } from "@/lib/source-watch-config"
+import { UPDATE_CHECK_ENABLED } from "@/lib/update-check"
 import { useGlobalShortcut } from "@/hooks/use-global-shortcut"
 import { AppLayout } from "@/components/layout/app-layout"
 import { WelcomeScreen } from "@/components/project/welcome-screen"
@@ -191,7 +192,7 @@ function App() {
   // to clear. Gated on `import.meta.env.DEV` so the helper never
   // ships in production builds.
   useEffect(() => {
-    if (!import.meta.env.DEV) return
+    if (!UPDATE_CHECK_ENABLED || !import.meta.env.DEV) return
     ;(async () => {
       const storeMod = await import("@/stores/update-store")
       const { useUpdateStore } = storeMod
@@ -243,6 +244,7 @@ function App() {
   // first interaction. Silent on failure; the UI in Settings → About
   // lets the user retry manually.
   useEffect(() => {
+    if (!UPDATE_CHECK_ENABLED) return
     let cancelled = false
     const timer = setTimeout(async () => {
       if (cancelled) return
@@ -519,14 +521,25 @@ function App() {
       // Await this before starting file sync: watcher events for raw/sources
       // may enqueue ingest tasks and require an active project queue.
       try {
-        const { restoreIngestReviewQueue } = await import("@/lib/ingest-review-queue")
-        await restoreIngestReviewQueue(proj.path)
-        if (!isCurrentProject(proj)) return
         const { restoreQueue } = await import("@/lib/ingest-queue")
+        if (!isCurrentProject(proj)) return
         await restoreQueue(proj.id, proj.path)
       } catch (err) {
         console.error("Failed to restore ingest queue:", err)
       }
+      // Recovering persisted review runs can be expensive (document run
+      // reconciliation, PDF image extraction), so do it off the startup path.
+      // The review scheduler wakes itself when the scan completes.
+      void (async () => {
+        try {
+          if (!isCurrentProject(proj)) return
+          const { restoreIngestReviewQueue } = await import("@/lib/ingest-review-queue")
+          if (!isCurrentProject(proj)) return
+          await restoreIngestReviewQueue(proj.path)
+        } catch (err) {
+          console.error("Failed to restore ingest review queue:", err)
+        }
+      })()
       // Same handshake for the dedup-merge queue.
       import("@/lib/dedup-queue").then(({ restoreQueue }) => {
         restoreQueue(proj.id, proj.path).catch((err) =>

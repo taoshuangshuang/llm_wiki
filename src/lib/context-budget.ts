@@ -29,7 +29,7 @@
  * (maxCtx - responseReserve) so the LLM has room to answer, and
  * getProviderConfig() derives the default Anthropic `max_tokens` from
  * actual text input (or this reserve for images) so the wire request
- * stays within the shared 16,384-token output limit.
+ * stays within the shared 65,536-token output limit.
  */
 
 /** Result of `computeContextBudget`. All values are character counts. */
@@ -54,7 +54,7 @@ export interface ContextBudget {
 
 export const DEFAULT_MAX_CTX = 524_288
 /** 各阶段共用的输出上限，包含思考与最终正文。 */
-export const MAX_OUTPUT_TOKENS = 16_384
+export const MAX_OUTPUT_TOKENS = 65_536
 const RESPONSE_RESERVE_FRAC = 0.4
 const INDEX_BUDGET_FRAC = 0.05
 const PAGE_BUDGET_FRAC = 0.5
@@ -64,7 +64,7 @@ const PER_PAGE_FLOOR = 5_000
 /**
  * 文本任务按已组装的完整输入计算剩余输出空间，不复用聊天的固定回答比例。
  * 现有配置仍以字符计量；每 token 按 4 字符换算仅是预算估算，并非模型分词计数。
- * 输出最多 16,384 tokens，并固定保留 1K 字符容纳消息封装等开销。
+ * 输出最多 65,536 tokens，并固定保留 1K 字符容纳消息封装等开销。
  * 容量不足时返回 0，不挤掉输入或强塞最低额度。
  */
 export function computeRemainingOutputBudget(maxContextSize: number | undefined, inputChars: number) {

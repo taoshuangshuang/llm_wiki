@@ -1,3 +1,6 @@
+import { referenceContextFromFiles } from "@/test-helpers/reference-context"
+import { ingestStage } from "@/test-helpers/ingest-stage"
+vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn(async (command: string, args) => command === "wiki_reference_context" ? referenceContextFromFiles(args) : undefined) }))
 import { retrieveEvidence } from "./evidence-retrieval"
 /** 从真实入库及队列入口验证合并失败保护；仅模拟模型与向量服务，文件读写使用临时目录。 */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
@@ -18,8 +21,10 @@ vi.mock("./embedding", async (importOriginal) => ({
   fetchEmbedding: vi.fn(async () => [1, 0]),
   vectorSearchChunks: vi.fn(async () => [{ page_id: "concepts/shared", score: 0.9 }]),
   embedPage: vi.fn(async () => true),
+  listIndexedWikiPages: vi.fn(async () => []),
 }))
 
+import { embedPage, listIndexedWikiPages, pageEmbeddingFingerprint } from "./embedding"
 import { listIngestRuns } from "./ingest-run"
 import { autoIngest } from "./ingest"
 import { streamChat } from "./llm-client"
@@ -43,6 +48,8 @@ let mergeCalls: number
 beforeEach(async () => {
   clearQueueState()
   vi.clearAllMocks()
+  vi.mocked(embedPage).mockResolvedValue(true)
+  vi.mocked(listIndexedWikiPages).mockResolvedValue([])
   vi.mocked(retrieveEvidence).mockImplementation(async (request) => ({
     status: "completed", evidence: useWikiStore.getState().embeddingConfig.enabled && request.scope?.includePaths?.includes(targetPath) ? [{ path: targetPath }] : [],
     relations: [], targetResults: [], execution: { warnings: [] },
@@ -62,13 +69,14 @@ beforeEach(async () => {
     embeddingConfig: { ...useWikiStore.getState().embeddingConfig, enabled: false, model: "test", endpoint: "http://embedding.invalid" },
   })
   useWikiStore.getState().setLlmConfig({
-    ...useWikiStore.getState().llmConfig, provider: "openai", apiKey: "test", model: "test", maxContextSize: 128000,
+    ...useWikiStore.getState().llmConfig, provider: "openai", apiKey: "test", model: "test", maxContextSize: 128000, strictJsonSchema: false,
   })
   useActivityStore.setState({ items: [] })
   useReviewStore.setState({ items: [] })
   vi.mocked(streamChat).mockImplementation(async (_config, messages, callbacks) => {
     const system = String(messages[0].content)
-    if (system.startsWith("You are merging ")) {
+    const stage = ingestStage(system)
+    if (stage === "merge") {
       mergeCalls++
       if (failuresRemaining-- > 0) {
         if (failure === "模型报错") {
@@ -86,9 +94,9 @@ beforeEach(async () => {
         return
       }
       callbacks.onToken(merged)
-    } else if (system.startsWith("核对新知识页和候选页")) {
+    } else if (stage === "page-match") {
       callbacks.onToken(JSON.stringify({ decisions: [{ path: targetPath, verdict: "same" }] }))
-    } else if (system.includes("generate wiki files")) {
+    } else if (stage === "generation") {
       callbacks.onToken(`---FILE: ${requestedPath}---\n${incoming}\n---END FILE---`)
     } else {
       callbacks.onToken("Analysis of the incoming source.")
@@ -126,34 +134,111 @@ it("旧模板返回完整正文时只记录协议兼容事件，不虚构合并�
   expect(await readFileRaw(`${project.path}/${targetPath}`)).toContain("Old evidence must survive")
 })
 
+it("合并响应有额外内容时回传解析错误，修复后提交完整合并稿", async () => {
+  await prepareTarget("同路径")
+  const respond = vi.mocked(streamChat).getMockImplementation()!
+  const decision = JSON.stringify({ status: "merged", content: merged })
+  const replies = [`${decision}\n{}`, `\`\`\`JSON\n${decision}\n\`\`\``]
+  vi.mocked(streamChat).mockImplementation(async (...args) => {
+    const [, messages, callbacks] = args
+    if (ingestStage(String(messages[0].content)) !== "merge") return respond(...args)
+    if (replies.length === 1) {
+      expect(JSON.parse(String(messages[1].content)).retry.error).toMatch(/页面合并结构化结果无法解析：.+/)
+      expect(await readFileRaw(`${project.path}/${targetPath}`)).toBe(original)
+    }
+    callbacks.onToken(replies.shift()!)
+    callbacks.onDone()
+  })
+
+  await autoIngest(project.path, `${project.path}/raw/sources/incoming.md`, useWikiStore.getState().llmConfig)
+
+  expect(replies).toHaveLength(0)
+  expect((await listIngestRuns(project.path))[0]).toMatchObject({
+    writeStatus: "complete", repairAttempts: [{ stage: "merge", status: "verified" }],
+  })
+  expect(await readFileRaw(`${project.path}/${targetPath}`)).toContain("Old evidence must survive")
+})
+
+it.each([true, false])("更换端点续跑时保留已提交页面并核对向量指纹（已索引=%s）", async (alreadyIndexed) => {
+  await prepareTarget("同路径")
+  const independent = "wiki/concepts/unrelated.md"
+  const embeddingConfig = { ...useWikiStore.getState().embeddingConfig, enabled: true }
+  useWikiStore.setState({ embeddingConfig })
+  vi.mocked(embedPage).mockResolvedValueOnce(alreadyIndexed)
+  const base = vi.mocked(streamChat).getMockImplementation()!
+  let generations = 0
+  let analyses = 0
+  vi.mocked(streamChat).mockImplementation(async (...args) => {
+    const [, messages, callbacks] = args
+    const system = String(messages[0].content)
+    const stage = ingestStage(system)
+    if (system.includes("## 候选知识页面")) analyses++
+    if (stage === "generation") {
+      generations++
+      callbacks.onToken(`---FILE: ${independent}---\n---\ntype: concept\ntitle: Independent\n---\n# Independent\nOther fact.\n---END FILE---\n---FILE: ${requestedPath}---\n${incoming}\n---END FILE---`)
+      callbacks.onDone()
+    } else if (stage === "page-match") {
+      if (failuresRemaining === 0) {
+        expect(vi.mocked(embedPage).mock.calls.map(([, pageId]) => pageId))
+          .toEqual(alreadyIndexed ? [] : ["concepts/unrelated"])
+      }
+      const { incoming: draft, candidates } = JSON.parse(String(messages[1].content)) as { incoming: string; candidates: { path: string }[] }
+      callbacks.onToken(JSON.stringify({ decisions: candidates.map(({ path }) => ({
+        path, verdict: path === targetPath && draft.includes("New evidence from the incoming source.") ? "same" : "different",
+      })) }))
+      callbacks.onDone()
+    } else if (stage === "merge" && args[4]?.structuredOutput) {
+      callbacks.onToken(JSON.stringify({
+        status: "merged", reason: "保留双方已经证实的事实", content: merged, edits: null, unresolvedConflict: null,
+      }))
+      callbacks.onDone()
+    } else await base(...args)
+  })
+  const source = `${project.path}/raw/sources/incoming.md`
+  const config = useWikiStore.getState().llmConfig
+  await expect(autoIngest(project.path, source, config)).rejects.toThrow("Ingest incomplete")
+  const untouched = await readFileRaw(`${project.path}/${independent}`)
+  expect(vi.mocked(embedPage).mock.calls.map(([, pageId]) => pageId)).toEqual(["concepts/unrelated"])
+  if (alreadyIndexed) {
+    const fingerprint = await pageEmbeddingFingerprint("Independent", untouched, embeddingConfig)
+    vi.mocked(listIndexedWikiPages).mockResolvedValue([{ pageId: "concepts/unrelated", fingerprint, chunks: 1 }])
+  }
+  vi.mocked(embedPage).mockClear()
+  failuresRemaining = 0
+  await autoIngest(project.path, source, { ...config, provider: "custom", customEndpoint: "https://other-endpoint.invalid/v1", strictJsonSchema: true })
+  expect(generations).toBe(1)
+  expect(analyses).toBe(1)
+  expect(await readFileRaw(`${project.path}/${independent}`)).toBe(untouched)
+  expect(await readFileRaw(`${project.path}/${targetPath}`)).toContain("New evidence from the incoming source.")
+  expect((await listIngestRuns(project.path))[0].writeStatus).toBe("complete")
+})
+
 describe.each(targetKinds)("%s合并失败的磁盘契约", (kind) => {
   it.each(failureKinds)("%s一轮修复仍失败后保留旧页与完整新稿", async (mode) => {
     await prepareTarget(kind)
     failure = mode
-    const written = await autoIngest(project.path, `${project.path}/raw/sources/incoming.md`, useWikiStore.getState().llmConfig)
+    await expect(autoIngest(project.path, `${project.path}/raw/sources/incoming.md`, useWikiStore.getState().llmConfig)).rejects.toThrow("Ingest incomplete")
     expect(await readFileRaw(`${project.path}/${targetPath}`)).toBe(original)
     const [run] = await listIngestRuns(project.path)
-    const independent = Object.values(run.pages).find((page) => page.mode === "independent")!
-    expect(independent).toBeDefined()
-    expect(written).toContain(independent.path)
-    expect(independent.before).toBeNull()
-    expect(independent.after).toContain("New evidence from the incoming source")
+    expect(run.writeStatus).toBe("failed")
+    expect(run.pages).toEqual({})
+    expect(run.generation?.raw).toContain("New evidence from the incoming source")
     expect(run.repairAttempts).toMatchObject([{ stage: "merge", status: "failed" }])
-    expect(run.events.filter((event) => event.reviewRequired)).toMatchObject([{ kind: "merge", outcome: expect.stringContaining("保留旧页与完整新稿") }])
+    expect(run.events.filter((event) => event.reviewRequired)).toEqual([])
     expect(mergeCalls).toBe(2)
   })
 })
 
 describe.each(targetKinds.slice(0, 3))("%s合并失败的队列恢复", (kind) => {
-  it("队列不因合并失败反复重新入库，保留失败账本及独立新稿", async () => {
+  it("队列有限重试后保留失败账本和待恢复任务", async () => {
     await prepareTarget(kind)
     await restoreQueue("merge-failure", project.path)
     await enqueueIngest("merge-failure", "raw/sources/incoming.md")
-    await vi.waitFor(() => { expect(mergeCalls).toBe(2); expect(getQueue()).toHaveLength(0) })
+    await vi.waitFor(() => { expect(mergeCalls).toBe(3); expect(getQueue()[0]?.status).toBe("failed") })
     await pauseQueue()
     const [run] = await listIngestRuns(project.path)
     expect(run.repairAttempts?.[0].status).toBe("failed")
-    expect(Object.values(run.pages).some((page) => page.mode === "independent")).toBe(true)
+    expect(run.pages).toEqual({})
     expect(await readFileRaw(`${project.path}/${targetPath}`)).toBe(original)
   })
 

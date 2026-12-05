@@ -1,14 +1,14 @@
 import { readFile } from "@/commands/fs"
 /** 导入过程只读取持久化历史并发出操作，任务执行独立于视图生命周期。 */
 import { useEffect, useState } from "react"
-import { Archive, FileText, Search, Trash2 } from "lucide-react"
+import { Archive, Download, FileText, Search, Trash2 } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { useWikiStore } from "@/stores/wiki-store"
 import { useReviewStore } from "@/stores/review-store"
 import { listIngestRuns, updateIngestRun, type IngestRun } from "@/lib/ingest-run"
 import { cancelIngestReview, retryIngestReview } from "@/lib/ingest-review-queue"
 import { canIgnoreAndArchiveIngestReview, ignoreAndArchiveIngestReview } from "@/lib/ingest-review-archive"
-import { cancelTask, enqueueIngest, getQueue, removeStoppedTasks, type IngestTask } from "@/lib/ingest-queue"
+import { cancelTask, enqueueIngest, getQueue, getQueueSummary, removeStoppedTasks, type IngestTask } from "@/lib/ingest-queue"
 import { ActivityPanel } from "@/components/layout/activity-panel"
 import { normalizePath } from "@/lib/path-utils"
 import { useActivityStore } from "@/stores/activity-store"
@@ -17,7 +17,7 @@ import { ImportProcessDocumentRow } from "./import-process-document-row"
 import { withIngestPipeline } from "@/lib/ingest-pipeline"
 import { listIngestDocuments, loadIngestDocument, updateIngestDocument } from "@/lib/ingest-document"
 import { loadIngestRun } from "@/lib/ingest-run"
-import { ImportProcessRunRow, IMPORT_ROW_GRID } from "./import-process-run-row"
+import { ImportProcessRunRow, IMPORT_ROW_GRID, StatusBadge } from "./import-process-run-row"
 import { exportIngestLog } from "@/lib/ingest-log-export"
 import { hasOnlyOptionalReviewFailures, needsReviewAttention, reviewImportance } from "@/lib/review-priority"
 
@@ -31,6 +31,27 @@ const FILTERS = {
 }
 type RunFilter = keyof typeof FILTERS
 type RunStatus = Exclude<RunFilter, "all">
+type ContinueAction = "write" | "review"
+type ContinueRequest = { action: ContinueAction; previousStatus: RunStatus; taskId?: string; error?: string }
+
+const RETRYABLE_WRITE_STATUSES = ["pending", "failed", "partial", "cancelled"]
+
+function isActiveTask(task: IngestTask) {
+  return task.status === "pending" || task.status === "processing"
+}
+
+function isReviewActive(run: IngestRun) {
+  return run.reviewStatus === "running" || (run.reviewStatus === "pending" && run.reviewRequested && Object.keys(run.pages).length > 0)
+}
+
+function canRetryReview(run: IngestRun) {
+  return run.writeStatus === "complete" && !isReviewActive(run)
+    && ["pending", "partial", "incomplete", "cancelled"].includes(run.reviewStatus) && Object.keys(run.pages).length > 0
+}
+
+function groupKey(run: IngestRun) {
+  return run.documentRunId && (run.chunk?.total ?? 1) > 1 ? run.documentRunId : run.runId
+}
 // 取消同样属于未完成写入，单条删除和批量清理使用相同范围。
 const REMOVABLE_WRITE_STATUSES = ["failed", "partial", "recovery-required", "cancelled"]
 const REMOVABLE_TASK_STATUSES = ["failed", "cancelled"]
@@ -51,8 +72,7 @@ function runStatus(run: IngestRun, needsAttention: boolean): RunStatus {
   if (run.writeStatus !== "complete") return "writeFailed"
   if (run.writeError ?? run.error) return "attention"
   // 失败记录可能仍保留默认 pending；只有已请求且具备页面的审阅才实际排队。
-  const reviewQueued = run.reviewStatus === "pending" && run.reviewRequested && Object.keys(run.pages).length > 0
-  if (run.reviewStatus === "running" || reviewQueued) return "active"
+  if (isReviewActive(run)) return "active"
   if (!needsAttention && (run.reviewStatus === "complete" || hasOnlyOptionalReviewFailures(run))) return "completed"
   return "attention"
 }
@@ -81,6 +101,7 @@ export function ImportProcessView() {
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState("")
   const [busy, setBusy] = useState<string>()
+  const [continuations, setContinuations] = useState<Record<string, ContinueRequest>>({})
   const [filter, setFilter] = useState<RunFilter>("all")
   const [search, setSearch] = useState("")
   const [exporting, setExporting] = useState<string>()
@@ -94,6 +115,7 @@ export function ImportProcessView() {
     setLoading(Boolean(project))
     setError("")
     setBusy(undefined)
+    setContinuations({})
     setFilter("all")
     setSearch("")
     setExporting(undefined)
@@ -128,7 +150,7 @@ export function ImportProcessView() {
     }
   }, [project?.id, project?.path])
 
-  async function act(id: string, operation: () => Promise<unknown>) {
+  async function act(id: string, operation: () => Promise<unknown>, onError: (message: string) => void = setError) {
     setBusy(id)
     try {
       await operation()
@@ -140,7 +162,7 @@ export function ImportProcessView() {
         }
       }
     } catch (failure) {
-      if (useWikiStore.getState().project?.path === project?.path) setError(String(failure))
+      if (useWikiStore.getState().project?.path === project?.path) onError(String(failure))
     } finally {
       if (useWikiStore.getState().project?.path === project?.path) setBusy(undefined)
     }
@@ -160,20 +182,17 @@ export function ImportProcessView() {
     }
   }
   if (!project) return null
-  const path = project.path
+  const { id: projectId, path } = project
+  const relativePath = (sourcePath: string) => {
+    const normalized = normalizePath(sourcePath)
+    const prefix = `${normalizePath(path)}/`
+    return normalized.startsWith(prefix) ? normalized.slice(prefix.length) : normalized
+  }
   const sourceMatches = (task: IngestTask, run: IngestRun) => {
     if (task.documentRunId) return task.documentRunId === run.documentRunId
     if (run.documentRunId && ["pending", "processing"].includes(task.status)) return false
-    return normalizePath(task.sourcePath) === normalizePath(run.sourcePath) || normalizePath(task.sourcePath) === `${normalizePath(path)}/${run.sourcePath}`
+    return relativePath(task.sourcePath) === relativePath(run.sourcePath)
   }
-  const pendingTasks = tasks.filter(
-    (task) =>
-      !runs.some(
-        (run) =>
-          sourceMatches(task, run) &&
-          (Boolean(run.documentRunId) || run.writeStatus === "running" || !["pending", "processing"].includes(task.status)),
-      ),
-  )
   const rows = runs.map((run) => {
     const related = items.filter((item) => item.runIds?.includes(run.runId) && !item.historical)
     const pendingCount = related.filter(needsReviewAttention).length
@@ -191,18 +210,74 @@ export function ImportProcessView() {
   const query = search.trim().toLocaleLowerCase()
   const grouped = new Map<string, typeof rows>()
   for (const row of rows) {
-    const key = row.run.documentRunId && (row.run.chunk?.total ?? 1) > 1 ? row.run.documentRunId : row.run.runId
+    const key = groupKey(row.run)
     grouped.set(key, [...(grouped.get(key) ?? []), row])
   }
+  const latestBySource = new Map<string, IngestRun>()
+  for (const run of runs) {
+    const source = relativePath(run.sourcePath)
+    const latest = latestBySource.get(source)
+    if (!latest || run.createdAt > latest.createdAt) latestBySource.set(source, run)
+  }
+  const { paused, blockedOnLlmConfig } = getQueueSummary()
   const groups = [...grouped.entries()].map(([id, children]) => {
     children.sort((a, b) => (a.run.chunk?.index ?? 0) - (b.run.chunk?.index ?? 0))
-    const active = children.some(({ run }) => run.writeStatus === "running" || run.reviewStatus === "running") || tasks.some((task) => task.status === "processing" && sourceMatches(task, children[0].run))
-    const failed = children.some(({ run }) => !["complete", "skipped", "pending"].includes(run.writeStatus))
-    const status: RunStatus = children.length === 1 && !children[0].run.documentRunId ? children[0].status : active ? "active" : failed ? "writeFailed" : children.some((row) => row.status === "attention" || row.run.writeStatus === "pending") ? "attention" : children.every((row) => row.status === "skipped") ? "skipped" : children.some((row) => row.status === "active") ? "active" : "completed"
+    const records = children.map(({ run }) => run)
+    const first = records[0]
+    const source = relativePath(first.sourcePath)
+    const request = continuations[id]
+    const latest = latestBySource.get(source)
+    const missingChunks = (first.chunk?.total ?? 1) > records.length
+    const needsWrite = (missingChunks || records.some((run) => RETRYABLE_WRITE_STATUSES.includes(run.writeStatus)))
+      && records.every((run) => run.writeStatus !== "recovery-required")
+    const activeTask = tasks.find((task) => {
+      if (!isActiveTask(task)) return false
+      if (task.id === request?.taskId) return true
+      if (task.documentRunId) return sourceMatches(task, first)
+      // 未绑定文档的任务先在同路径最新的待补写记录显示进度。
+      return latest && groupKey(latest) === id
+        && (needsWrite || (!first.documentRunId && first.writeStatus === "running")) && relativePath(task.sourcePath) === source
+    })
+    const taskFailure = tasks.find((task) => task.id === request?.taskId && task.status === "failed")?.error
+    const reviewActive = records.some(isReviewActive)
+    const reviewing = records.some((run) => run.reviewStatus === "running")
+    const writing = records.some((run) => run.generationStatus === "running" || run.writeStatus === "running")
+    const active = Boolean(activeTask) || writing || reviewActive
+    const submitting = Boolean(request && !request.error && busy === `continue:${id}`)
+    const reviewError = request?.action === "review" && !submitting && !reviewActive
+      ? records.find((run) => canRetryReview(run) && run.reviewError)?.reviewError : undefined
+    const failure = request?.error ?? taskFailure ?? reviewError
+    const failed = records.some((run) => !["complete", "skipped", "pending"].includes(run.writeStatus))
+    let feedback: string | undefined
+    if (failure) feedback = `继续失败：${failure}`
+    else if (submitting) feedback = "正在提交…"
+    else if (request || (activeTask && failed)) {
+      if (activeTask?.status === "pending") {
+        feedback = paused ? "已排队 · 导入队列已暂停"
+          : blockedOnLlmConfig ? "已排队 · 请配置导入模型" : "已排队 · 等待补写"
+      } else if (reviewActive && !writing && !needsWrite) feedback = reviewing ? "审阅中" : "审阅已排队"
+      else if (activeTask?.status === "processing" || writing) feedback = "补写中"
+    }
+    const status: RunStatus = children.length === 1 ? children[0].status
+      : writing || reviewing ? "active"
+      : failed ? "writeFailed"
+      : children.some((row) => row.status === "attention" || row.run.writeStatus === "pending") ? "attention"
+      : records.every((run) => run.writeStatus === "skipped") ? "skipped"
+      : children.some((row) => row.status === "active") ? "active" : "completed"
+    const continuation: ContinueAction | undefined = needsWrite ? "write"
+      : records.every((run) => ["complete", "skipped"].includes(run.writeStatus)) && records.some(canRetryReview) ? "review" : undefined
     const related = [...new Map(children.flatMap((row) => row.related).map((item) => [item.id, item])).values()]
-    return { id, children, status, pendingCount: related.filter(needsReviewAttention).length }
+    return { id, children, status, continuation, active, activeTask, feedback, failure, submitting, request, pendingCount: related.filter(needsReviewAttention).length }
   })
-  const visibleGroups = groups.filter((group) => matchesFilter(group.status) && group.children.some(({ run }) => `${run.sourceIdentity} ${run.sourcePath} ${run.chunk?.headingPath ?? ""} ${Object.keys(run.pages).join(" ")}`.toLocaleLowerCase().includes(query)))
+  const attachedTasks = new Set(groups.flatMap(({ activeTask }) => activeTask ? [activeTask.id] : []))
+  const pendingTasks = tasks.filter((task) => !attachedTasks.has(task.id) && !runs.some((run) =>
+    sourceMatches(task, run) && (Boolean(run.documentRunId) || run.writeStatus === "running" || !isActiveTask(task)),
+  ))
+  type Group = (typeof groups)[number]
+  const groupMatches = (group: Group, category: RunStatus) =>
+    group.status === category || (category === "active" && (group.activeTask || (group.request && group.active)))
+    || (group.request?.previousStatus === category && (group.active || group.submitting || Boolean(group.failure)))
+  const visibleGroups = groups.filter((group) => (filter === "all" || groupMatches(group, filter)) && group.children.some(({ run }) => `${run.sourceIdentity} ${run.sourcePath} ${run.chunk?.headingPath ?? ""} ${Object.keys(run.pages).join(" ")}`.toLocaleLowerCase().includes(query)))
   const visibleRows = visibleGroups.flatMap((group) => group.children)
   const visibleTasks = pendingTasks.filter(
     (task) =>
@@ -212,27 +287,28 @@ export function ImportProcessView() {
   const counts = {
     all: groups.length + pendingTasks.length,
     active:
-      groups.filter(({ status }) => status === "active").length +
+      groups.filter((group) => groupMatches(group, "active")).length +
       pendingTasks.filter((task) => taskStatus(task) === "active").length,
     writeFailed:
-      groups.filter(({ status }) => status === "writeFailed").length +
+      groups.filter((group) => groupMatches(group, "writeFailed")).length +
       pendingTasks.filter((task) => taskStatus(task) === "writeFailed").length,
     attention:
-      groups.filter(({ status }) => status === "attention").length +
+      groups.filter((group) => groupMatches(group, "attention")).length +
       pendingTasks.filter((task) => taskStatus(task) === "attention").length,
     completed:
-      groups.filter(({ status }) => status === "completed").length +
+      groups.filter((group) => groupMatches(group, "completed")).length +
       pendingTasks.filter((task) => taskStatus(task) === "completed").length,
-    skipped: groups.filter(({ status }) => status === "skipped").length,
+    skipped: groups.filter((group) => groupMatches(group, "skipped")).length,
   }
   const completedRuns = groups.filter(({ status }) => status === "completed").flatMap((group) => group.children.map((row) => row.run))
   const canArchive = completedRuns.length > 0
+  const activeTaskFor = (run: IngestRun) => groups.find((group) => group.id === groupKey(run))?.activeTask
   const canRemoveRun = (run: IngestRun) =>
     (run.chunk?.total ?? 1) <= 1 &&
     REMOVABLE_WRITE_STATUSES.includes(run.writeStatus) &&
     run.reviewStatus !== "running" &&
     !(run.reviewStatus === "pending" && run.reviewRequested && Object.keys(run.pages).length > 0) &&
-    !tasks.some((task) => sourceMatches(task, run) && ["pending", "processing"].includes(task.status))
+    !activeTaskFor(run) && !getQueue().some((task) => sourceMatches(task, run) && isActiveTask(task))
   const removableRuns = visibleRows.filter(({ status, run }) => status === "writeFailed" && canRemoveRun(run)).map(({ run }) => run)
   const removableTaskIds = visibleTasks.filter((task) => REMOVABLE_TASK_STATUSES.includes(task.status)).map((task) => task.id)
   const removableCount = removableRuns.length + removableTaskIds.length
@@ -263,9 +339,43 @@ export function ImportProcessView() {
     })
   }
 
-  const renderRun = ({ run, related, pendingCount, status }: (typeof rows)[number]) => {
+  function continueWork(group: Group, recheck?: IngestRun) {
+    const action = recheck ? "review" : group.continuation
+    if (!action || busy || group.active) return
+    const { id, status, children } = group
+    const first = children[0].run
+    const request: ContinueRequest = { action, previousStatus: status }
+    setContinuations((current) => ({ ...current, [id]: request }))
+    void act(`continue:${id}`, async () => {
+      if (action === "write") {
+        const existing = getQueue().find((task) => isActiveTask(task) && relativePath(task.sourcePath) === relativePath(first.sourcePath))
+        if (existing?.documentRunId && !sourceMatches(existing, first)) throw new Error("该来源的另一次导入仍在执行")
+        const taskId = existing?.id ?? await enqueueIngest(projectId, first.sourcePath)
+        if (useWikiStore.getState().project?.path === path) {
+          setContinuations((current) => ({ ...current, [id]: { ...request, taskId } }))
+        }
+        return
+      }
+      if (recheck || id === first.runId) {
+        await retryIngestReview(path, (recheck ?? first).runId)
+        return
+      }
+      const document = await loadIngestDocument(path, id)
+      const records = await Promise.all(document.chunks.map((chunk) => loadIngestRun(path, chunk.runId)))
+      if (records.some((run) => !["complete", "skipped"].includes(run.writeStatus))) throw new Error("来源仍有页面未写入，请刷新后继续")
+      const reviewRuns = records.filter(canRetryReview)
+      if (reviewRuns.length > 0 && document.cancelled) await updateIngestDocument(path, id, (record) => { record.cancelled = false })
+      for (const run of reviewRuns) await retryIngestReview(path, run.runId)
+    }, (error) => setContinuations((current) => ({ ...current, [id]: { ...request, error } })))
+  }
+
+  function continuationFeedback(group: Group) {
+    return group.feedback && <p role={group.failure ? "alert" : "status"} className={`mt-1 wrap-anywhere text-xs leading-5 ${group.failure ? "text-destructive" : "text-muted-foreground"}`}>{group.feedback}</p>
+  }
+
+  const renderRun = ({ run, related, pendingCount, status }: (typeof rows)[number], group: Group, child = false) => {
     const count = Object.keys(run.pages).length
-    const task = tasks.find((task) => sourceMatches(task, run) && task.status === "processing")
+    const task = child ? undefined : group.activeTask
     const phase =
       run.writeStatus === "running"
         ? activities.find(
@@ -283,6 +393,7 @@ export function ImportProcessView() {
         pendingCount={pendingCount}
         optionalPendingCount={related.filter((item) => reviewImportance(item) === "optional" && !item.resolved && !item.hidden).length}
         phase={phase}
+        feedback={child ? undefined : continuationFeedback(group)}
         onExportLog={() => void exportLog(run.runId, run.sourcePath, run)}
         exporting={exporting === run.runId}
         exportDisabled={Boolean(exporting)}
@@ -309,14 +420,20 @@ export function ImportProcessView() {
               查看事项
             </Button>
           )}
-          {["partial", "failed", "cancelled", "skipped"].includes(run.writeStatus) && (
+          {!child && group.continuation && (
             <Button
               size="sm"
               variant="outline"
-              disabled={Boolean(busy)}
-              onClick={() => void act(run.runId, () => enqueueIngest(project.id, run.sourcePath))}
+              disabled={Boolean(busy) || group.active}
+              onClick={() => continueWork(group)}
             >
-              {run.writeStatus === "skipped" ? "重新导入" : "继续补写"}
+              继续未完成工作
+            </Button>
+          )}
+          {run.writeStatus === "skipped" && (
+            <Button size="sm" variant="outline" disabled={Boolean(busy) || group.active}
+              onClick={() => void act(run.runId, () => enqueueIngest(project.id, run.sourcePath))}>
+              重新导入
             </Button>
           )}
           {run.writeStatus === "skipped" && (
@@ -332,14 +449,14 @@ export function ImportProcessView() {
               删除记录
             </Button>
           )}
-          {["complete", "partial", "incomplete", "cancelled"].includes(run.reviewStatus) && count > 0 && (
+          {group.continuation !== "write" && run.writeStatus === "complete" && run.reviewStatus === "complete" && count > 0 && (
             <Button
               size="sm"
-              variant="outline"
-              disabled={Boolean(busy)}
-              onClick={() => void act(run.runId, () => retryIngestReview(path, run.runId))}
+              variant="ghost"
+              disabled={Boolean(busy) || group.active}
+              onClick={() => continueWork(group, run)}
             >
-              {run.reviewStatus === "complete" ? "重新审阅" : "重试审阅"}
+              重新审阅
             </Button>
           )}
           {status === "attention" && (run.chunk?.total ?? 1) <= 1 && canIgnoreAndArchiveIngestReview(run) && (
@@ -357,7 +474,7 @@ export function ImportProcessView() {
             <Button
               size="sm"
               variant="outline"
-              disabled={busy === run.runId}
+              disabled={Boolean(busy)}
               onClick={() => void act(run.runId, () => cancelTask(task.id))}
             >
               取消导入
@@ -380,22 +497,18 @@ export function ImportProcessView() {
   }
 
   return (
-    <div className="h-full overflow-y-auto px-5 py-6 lg:px-8">
+    <div lang="zh-CN" className="h-full overflow-y-auto px-4 py-5 font-[system-ui,sans-serif] sm:px-6">
       <div className="mx-auto max-w-7xl">
-        <div className="mb-6 flex flex-wrap items-start justify-between gap-3">
+        <header className="mb-5 flex flex-wrap items-center justify-between gap-x-5 gap-y-3">
           <div>
-            <h1 className="text-xl font-semibold tracking-tight">导入过程</h1>
-            <p className="mt-2 text-xs text-muted-foreground">
-              查看写入进度、自动审阅与待处理事项。切换页面不会中断任务。
-            </p>
-            <p className="mt-1 text-xs text-muted-foreground">
-              空内容、仅标题、仅符号或空的排版结构会在调用模型前自动跳过，可在“已跳过”中查看原因。
-            </p>
+            <h1 className="text-[1.375rem] leading-7 font-semibold">导入过程</h1>
+            <p className="mt-1 text-[0.8125rem] leading-5 text-muted-foreground">查看导入进度和待办。切换页面不会中断任务。</p>
           </div>
           <div className="flex flex-wrap gap-2">
             <Button
               variant="outline"
               size="sm"
+              className="h-8 font-normal text-muted-foreground"
               disabled={Boolean(busy) || removableCount === 0}
               title="仅清理当前筛选和搜索范围内的失败记录，保留原始文件、Wiki 页面和日志"
               onClick={() => void act("remove-failures", () => removeFailureRecords(removableTaskIds, removableRuns))}
@@ -407,6 +520,7 @@ export function ImportProcessView() {
             <Button
               variant="ghost"
               size="sm"
+              className="h-8 font-normal text-muted-foreground"
               disabled={Boolean(busy) || !canArchive}
               onClick={() =>
                 void act("archive", async () => {
@@ -424,7 +538,7 @@ export function ImportProcessView() {
               归档已完成记录
             </Button>
           </div>
-        </div>
+        </header>
         {error && (
           <p role="alert" className="mb-3 text-sm text-destructive">
             {error}
@@ -432,15 +546,15 @@ export function ImportProcessView() {
         )}
         {exportMessage && <p role="status" className="mb-3 break-all text-xs text-muted-foreground">{exportMessage}</p>}
         {exportError && <p role="alert" className="mb-3 break-all text-sm text-destructive">{exportError}</p>}
-        <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
-          <div className="flex flex-wrap gap-1 rounded-lg bg-muted/50 p-1" role="group" aria-label="任务筛选">
+        <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap gap-1" role="group" aria-label="任务筛选">
             {(Object.keys(FILTERS) as RunFilter[]).map((key) => (
               <button
                 key={key}
                 type="button"
                 aria-pressed={filter === key}
                 onClick={() => setFilter(key)}
-                className={`flex items-center gap-2 rounded-md px-3 py-1.5 text-xs transition-colors focus-visible:outline focus-visible:outline-ring ${filter === key ? "bg-background font-medium text-foreground shadow-sm" : "text-muted-foreground hover:text-foreground"}`}
+                className={`flex items-center gap-1.5 rounded-md px-2.5 py-2 text-xs leading-4 transition-colors focus-visible:outline focus-visible:outline-ring ${filter === key ? "bg-muted font-medium text-foreground" : "text-muted-foreground hover:text-foreground"}`}
               >
                 {FILTERS[key]}
                 <span
@@ -451,7 +565,7 @@ export function ImportProcessView() {
               </button>
             ))}
           </div>
-          <label className="flex h-8 w-full items-center gap-2 rounded-lg border px-3 text-muted-foreground focus-within:ring-2 focus-within:ring-ring/50 sm:w-64">
+          <label className="flex h-8 w-full items-center gap-2 rounded-md border px-2.5 text-muted-foreground focus-within:ring-2 focus-within:ring-ring/50 sm:w-64">
             <Search className="size-3.5 shrink-0" />
             <input
               aria-label="搜索来源或页面"
@@ -462,85 +576,111 @@ export function ImportProcessView() {
             />
           </label>
         </div>
-        <div className="overflow-hidden rounded-xl border bg-card">
+        {filter === "skipped" && (
+          <p className="mb-3 text-xs leading-5 text-muted-foreground">空内容、仅标题、仅符号或空排版的来源会自动跳过，展开记录可查看原因。</p>
+        )}
+        <div className="@container/import-list overflow-hidden rounded-lg border bg-card">
           <div
-            className={`${IMPORT_ROW_GRID} hidden border-b bg-muted/30 px-5 py-3 text-xs text-muted-foreground lg:grid`}
+            className={`${IMPORT_ROW_GRID} hidden border-b bg-muted/25 px-4 py-2 text-xs leading-5 text-muted-foreground @min-[44rem]/import-list:grid`}
           >
             <span>来源 / 导入时间</span>
-            <span>写入</span>
-            <span>自动审阅</span>
+            <span>页面生成</span>
+            <span>匹配写入</span>
+            <span>后置审阅</span>
             <span>人工待办</span>
             <span />
           </div>
           {visibleTasks.map((task) => (
             <div
               key={task.id}
-              className="flex flex-wrap items-center justify-between gap-3 border-b px-5 py-4 last:border-b-0"
+              className={`${IMPORT_ROW_GRID} border-b border-border/70 px-4 py-2 last:border-b-0 hover:bg-muted/15`}
             >
-              <div className="min-w-0 flex-1">
-                <p className="truncate text-sm font-medium" title={task.sourcePath}>
+              <div className="col-span-2 min-w-0 @min-[44rem]/import-list:col-span-1">
+                <p className="truncate text-[0.8125rem] leading-5 font-medium" title={task.sourcePath}>
                   {pathParts(task.sourcePath).name}
                 </p>
-                <p className="mt-1 break-all text-xs text-muted-foreground">
-                  {task.status === "processing"
-                    ? "读取来源或生成页面"
-                    : task.status === "pending"
-                      ? "等待导入"
-                      : task.status === "cancelled"
-                        ? "已取消导入"
-                        : (task.error ?? (task.status === "done" ? "已完成" : "写入失败"))}
-                </p>
+                <div className="mt-0.5 flex flex-wrap items-center gap-x-2">
+                  <p className="min-w-0 wrap-anywhere text-xs leading-5 text-muted-foreground">
+                    {task.status === "processing"
+                      ? "读取来源或生成页面"
+                      : task.status === "pending"
+                        ? "等待导入"
+                        : task.status === "cancelled"
+                          ? "已取消导入"
+                          : (task.error ?? (task.status === "done" ? "已完成" : "写入失败"))}
+                  </p>
+                  <div className="flex flex-wrap gap-x-1">
+                    <Button size="xs" variant="ghost" className="px-1.5 font-normal text-muted-foreground" disabled={Boolean(exporting)} onClick={() => void exportLog(task.id, task.sourcePath, undefined, task)}>
+                      <Download aria-hidden="true" />
+                      {exporting === task.id ? "导出中…" : "导出日志"}
+                    </Button>
+                    {["failed", "cancelled"].includes(task.status) && (
+                      <Button
+                        size="xs"
+                        className="px-1.5 font-normal text-muted-foreground"
+                        variant="ghost"
+                        disabled={Boolean(busy)}
+                        onClick={() => void act(task.id, () => enqueueIngest(project.id, task.sourcePath, task.folderContext))}
+                      >
+                        重新导入
+                      </Button>
+                    )}
+                    {REMOVABLE_TASK_STATUSES.includes(task.status) && (
+                      <Button size="xs" variant="ghost" className="px-1.5 font-normal text-muted-foreground" disabled={Boolean(busy)}
+                        title="只删除此失败或已取消记录，保留原始文件和已生成页面"
+                        onClick={() => void act(task.id, () => removeFailureRecords([task.id], []))}>
+                        删除记录
+                      </Button>
+                    )}
+                    {["pending", "processing"].includes(task.status) && (
+                      <Button
+                        disabled={Boolean(busy)}
+                        size="xs"
+                        variant="ghost"
+                        className="px-1.5 font-normal text-muted-foreground"
+                        onClick={() => void act(task.id, () => cancelTask(task.id))}
+                      >
+                        取消导入
+                      </Button>
+                    )}
+                  </div>
+                </div>
               </div>
-              <Button size="sm" variant="outline" disabled={Boolean(exporting)} onClick={() => void exportLog(task.id, task.sourcePath, undefined, task)}>
-                {exporting === task.id ? "导出中…" : "导出日志"}
-              </Button>
-              {["failed", "cancelled"].includes(task.status) && (
-                <Button
-                  size="sm"
-                  variant="outline"
-                  disabled={Boolean(busy)}
-                  onClick={() => void act(task.id, () => enqueueIngest(project.id, task.sourcePath, task.folderContext))}
-                >
-                  重新导入
-                </Button>
-              )}
-              {REMOVABLE_TASK_STATUSES.includes(task.status) && (
-                <Button size="sm" variant="ghost" disabled={Boolean(busy)}
-                  title="只删除此失败或已取消记录，保留原始文件和已生成页面"
-                  onClick={() => void act(task.id, () => removeFailureRecords([task.id], []))}>
-                  删除记录
-                </Button>
-              )}
-              {["pending", "processing"].includes(task.status) && (
-                <Button
-                  disabled={Boolean(busy)}
-                  size="sm"
-                  variant="ghost"
-                  onClick={() => void act(task.id, () => cancelTask(task.id))}
-                >
-                  取消导入
-                </Button>
-              )}
+              <div>
+                <p className="text-xs text-muted-foreground @min-[44rem]/import-list:sr-only">页面生成</p>
+                <StatusBadge
+                  label={task.status === "processing" ? "准备来源" : task.status === "pending" ? "等待生成" : task.status === "done" ? "已完成" : "未形成草稿记录"}
+                  tone={task.status === "processing" ? "active" : task.status === "done" ? "success" : "muted"}
+                />
+              </div>
+              <div className="text-xs leading-5 text-muted-foreground">
+                <p className="@min-[44rem]/import-list:sr-only">匹配写入</p>
+                {task.status === "done" ? "已完成" : "未开始"}
+              </div>
+              <div className="text-xs leading-5 text-muted-foreground">
+                <p className="@min-[44rem]/import-list:sr-only">后置审阅</p>
+                未见审阅记录
+              </div>
+              <div className="text-xs leading-5 text-muted-foreground">
+                <p className="@min-[44rem]/import-list:sr-only">人工待办</p>
+                —
+              </div>
             </div>
           ))}
           {visibleGroups.map((group) => group.children.length === 1 && (group.children[0].run.chunk?.total ?? 1) <= 1
-            ? renderRun(group.children[0])
+            ? renderRun(group.children[0], group)
             : <ImportProcessDocumentRow key={group.id} runs={group.children.map((row) => row.run)} status={group.status} pendingCount={group.pendingCount} busy={Boolean(busy)}
                 onExport={() => void exportLog(group.id, group.children[0].run.sourcePath, group.children[0].run)}
-                onContinue={() => void act(group.id, async () => {
-                  const document = await loadIngestDocument(path, group.id)
-                  await updateIngestDocument(path, group.id, (record) => { record.cancelled = false })
-                  const records = await Promise.all(document.chunks.map((chunk) => loadIngestRun(path, chunk.runId)))
-                  if (records.some((record) => record.writeStatus !== "complete")) await enqueueIngest(project.id, document.sourcePath)
-                  else for (const record of records) if (record.reviewStatus !== "complete") await retryIngestReview(path, record.runId)
-                })}
+                feedback={continuationFeedback(group)}
+                active={group.active}
+                onContinue={group.continuation ? () => continueWork(group) : undefined}
                 onCancel={() => void act(group.id, async () => {
                   await updateIngestDocument(path, group.id, (record) => { record.cancelled = true })
-                  for (const task of tasks) if (sourceMatches(task, group.children[0].run) && ["pending", "processing"].includes(task.status)) await cancelTask(task.id)
+                  if (group.activeTask) await cancelTask(group.activeTask.id)
                   for (const row of group.children) if (["pending", "running"].includes(row.run.reviewStatus) && row.run.reviewRequested) await cancelIngestReview(path, row.run.runId)
                 })}
                 onArchive={() => void act(group.id, () => archiveDocument(group.id, group.children[0].run))}>
-                {group.children.map(renderRun)}
+                {group.children.map((row) => renderRun(row, group, true))}
               </ImportProcessDocumentRow>)}
           {loading && <p role="status" className="px-5 py-4 text-sm text-muted-foreground">正在加载导入记录…</p>}
           {!loading && !error && !visibleRows.length && !visibleTasks.length && (

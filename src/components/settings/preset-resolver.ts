@@ -17,6 +17,7 @@ export function disabledLlmConfig(fallback: LlmConfig): LlmConfig {
     ...fallback,
     provider: "openai",
     apiKey: "",
+    strictJsonSchema: undefined,
   }
 }
 
@@ -54,6 +55,7 @@ export function resolveConfig(
   // the previous provider's disabled state. Missing means legacy/default on.
   const streamingEnabled = ov.streamingEnabled
   const streamingConfig = streamingEnabled === undefined ? {} : { streamingEnabled }
+  const schemaConfig = ov.strictJsonSchema === true ? { strictJsonSchema: true } : {}
 
   if (preset.provider === "custom") {
     return {
@@ -70,6 +72,7 @@ export function resolveConfig(
       requestTimeoutMinutes,
       customHeaders,
       ...streamingConfig,
+      ...schemaConfig,
     }
   }
 
@@ -87,6 +90,7 @@ export function resolveConfig(
       requestTimeoutMinutes,
       customHeaders,
       ...streamingConfig,
+      ...schemaConfig,
     }
   }
 
@@ -106,6 +110,7 @@ export function resolveConfig(
       requestTimeoutMinutes,
       customHeaders,
       ...streamingConfig,
+      ...schemaConfig,
     }
   }
 
@@ -125,6 +130,7 @@ export function resolveConfig(
       codexCliTimeoutMinutes: preset.provider === "codex-cli" ? codexCliTimeoutMinutes : undefined,
       requestTimeoutMinutes,
       ...streamingConfig,
+      ...schemaConfig,
     }
   }
 
@@ -144,5 +150,6 @@ export function resolveConfig(
     requestTimeoutMinutes,
     customHeaders,
     ...streamingConfig,
+    ...schemaConfig,
   }
 }

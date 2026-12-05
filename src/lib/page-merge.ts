@@ -55,13 +55,83 @@ const LOCKED_FIELDS = ["type", "title", "created"] as const
 const BODY_SHRINK_THRESHOLD = 0.7
 const HTTP_URL_RE = /https?:\/\/[^\s<>"'\])]+/gi
 
-/** 模型已返回但正文不可信，允许调用方采用可追溯写入降级；环境错误仍透传。 */
+/** 模型已返回但正文不可信，调用方保留原页和草稿以待重试。 */
 export class MergeQualityError extends Error {}
 
+// 两种 API 都要求关闭额外字段。所有字段必填，未使用的字段用 null 表示。
+export const PAGE_MERGE_OUTPUT_SCHEMA = {
+  name: "page_merge",
+  schema: {
+    type: "object",
+    additionalProperties: false,
+    required: ["status", "reason", "content", "edits", "unresolvedConflict"],
+    properties: {
+      status: { type: "string", enum: ["merged", "unchanged", "patch", "deferred", "failed", "use-incoming"] },
+      reason: { type: ["string", "null"], description: "判断依据。仅旧 merged 协议允许缺省理由。" },
+      content: { type: ["string", "null"], description: "merged 或 use-incoming 的完整页面，其余状态填 null。" },
+      edits: {
+        type: ["array", "null"],
+        description: "patch 或 deferred 的局部修改，其余状态填 null。",
+        items: {
+          type: "object",
+          additionalProperties: false,
+          required: ["oldText", "newText"],
+          properties: { oldText: { type: "string" }, newText: { type: "string" } },
+        },
+      },
+      unresolvedConflict: {
+        type: ["object", "null"],
+        description: "deferred 的双方正文逐字引文，无此证据时填 null。",
+        additionalProperties: false,
+        required: ["existingQuote", "incomingQuote"],
+        properties: { existingQuote: { type: "string" }, incomingQuote: { type: "string" } },
+      },
+    },
+  },
+}
+
 export interface MergeDecision {
-  status: "merged" | "use-incoming" | "legacy"
+  status: "merged" | "unchanged" | "deferred" | "use-incoming" | "legacy"
   content: string
   reason?: string
+}
+
+/** Recover the observed early closing brace, without dropping the model's reason. */
+export function recoverTrailingMergeReason(json: string): MergeDecision | undefined {
+  const suffix = /,\s*"reason"\s*:\s*"(?:[^"\\]|\\[\s\S])*"\s*\}$/.exec(json)
+  if (!suffix) return
+  try {
+    const body = JSON.parse(json.slice(0, suffix.index))
+    if (body?.status !== "merged" || typeof body.content !== "string" || Object.keys(body).length !== 2) return
+    const { reason } = JSON.parse("{" + suffix[0].slice(1))
+    if (typeof reason !== "string" || !reason.trim()) return
+    return { status: "merged", content: body.content, reason }
+  } catch {
+    return undefined
+  }
+}
+
+/** 合并局部事实时只替换原正文中可唯一定位的片段。 */
+export function applyPageMergeEdits(existing: string, edits: unknown): string {
+  const frontmatter = existing.match(/^---[ \t]*\r?\n[\s\S]*?\r?\n---[ \t]*(?:\r?\n|$)/)
+  if (!frontmatter || !Array.isArray(edits) || !edits.length) throw new MergeQualityError("页面合并缺少有效正文修改")
+  const header = frontmatter[0]
+  const body = existing.slice(header.length)
+  const replacements = edits.map((edit) => {
+    if (!edit || typeof edit.oldText !== "string" || !edit.oldText.trim() ||
+        typeof edit.newText !== "string" || edit.oldText === edit.newText) throw new MergeQualityError("页面合并包含无效的正文修改")
+    const start = body.indexOf(edit.oldText)
+    if (start < 0 || body.indexOf(edit.oldText, start + 1) >= 0) throw new MergeQualityError("页面合并的原文片段无法唯一定位")
+    return { start, end: start + edit.oldText.length, text: edit.newText as string }
+  }).sort((a, b) => a.start - b.start)
+  let offset = 0
+  let result = header
+  for (const edit of replacements) {
+    if (edit.start < offset) throw new MergeQualityError("页面合并的正文修改范围重叠")
+    result += body.slice(offset, edit.start) + edit.text
+    offset = edit.end
+  }
+  return result + body.slice(offset)
 }
 
 export interface MergeFn {
@@ -167,6 +237,11 @@ export async function mergePageContent(
     throw new MergeQualityError(decision.reason || "合并未保留旧页，拒绝以新增稿覆盖")
   }
 
+  if (decision.status === "unchanged") {
+    return mergeArrayFieldsIntoContent(existingContent, arrayMerged, ["sources"])
+  }
+  if (decision.status === "deferred" && decision.content === existingContent) return existingContent
+
   let llmOutput = decision.content
 
   // Sanity 1: LLM output must parse as a frontmatter-bearing wiki
@@ -180,7 +255,7 @@ export async function mergePageContent(
   // 仅调整校验计数，不修改正文中的空白，保留表格、代码块等原始格式。
   const [oldBodyLen, newBodyLen, llmBodyLen] = [oldParsed.body, arrayMergedParsed.body, llmParsed.body]
     .map((body) => body.replace(/\s/g, "").length)
-  const minThreshold = Math.max(oldBodyLen, newBodyLen) * BODY_SHRINK_THRESHOLD
+  const minThreshold = (decision.status === "deferred" ? oldBodyLen : Math.max(oldBodyLen, newBodyLen)) * BODY_SHRINK_THRESHOLD
   if (llmBodyLen < minThreshold) {
     throw new MergeQualityError(`页面合并结果正文缩减过多：${opts.pagePath}（${llmBodyLen} < ${minThreshold.toFixed(0)} 非空白字符）`)
   }

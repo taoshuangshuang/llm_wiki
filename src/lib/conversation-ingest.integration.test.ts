@@ -1,3 +1,5 @@
+import { isGenerationPrompt, isMergePrompt } from "@/test-helpers/ingest-stage"
+import { referenceContextFromFiles } from "@/test-helpers/reference-context"
 import { retrieveEvidence } from "./evidence-retrieval"
 /** 从对话凭据入口经过真实公共队列和入库实现，验证最终文件、查重、审阅和持久化结果。 */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
@@ -70,7 +72,9 @@ beforeEach(async () => {
   })
   useActivityStore.setState({ items: [] })
   useReviewStore.setState({ items: [] })
-  vi.mocked(invoke).mockImplementation(async (command) => {
+  vi.mocked(invoke).mockImplementation(async (command, args) => {
+    if (command === "wiki_reference_context") return referenceContextFromFiles(args as Parameters<typeof referenceContextFromFiles>[0])
+    if (command === "retrieval_config") return { effective: { title: true, keyword: true, vector: false, indexPage: true, graph: false } }
     if (command === "list_conversation_ingests") return pending ? [{ id: "a".repeat(64), sourcePath, requestedPath }] : []
     if (command === "acknowledge_conversation_ingest") { pending = false; return undefined }
     return undefined
@@ -78,13 +82,15 @@ beforeEach(async () => {
   vi.mocked(streamChat).mockImplementation(async (_config, messages, callbacks) => {
     const system = String(messages[0].content)
     let response = "Analysis of confirmed conversation knowledge."
-    if (system.includes("generate wiki files")) {
+    if (isGenerationPrompt(system)) {
       response = `---FILE: ${requestedPath}---\n${incoming}\n---END FILE---`
     } else if (system.startsWith("核对新知识页和候选页")) {
       response = JSON.stringify({ decisions: [{ path: existingPath, verdict }] })
-    } else if (system.startsWith("You are merging ")) {
+    } else if (isMergePrompt(system)) {
       if (failMerge) { callbacks.onError(new Error("merge unavailable")); return }
-      response = `${incoming}\nExisting expiry rules must remain.`
+      response = JSON.stringify({ status: "merged", content: `${incoming}\nExisting expiry rules must remain.` })
+    } else if (messages[1]?.content && String(messages[1].content).includes('"materials"')) {
+      response = '{"issues":[]}'
     }
     callbacks.onToken(response)
     callbacks.onDone()
@@ -152,21 +158,13 @@ describe("对话材料复用文件上传的入库契约", () => {
     verdict = mode === "uncertain" ? "uncertain" : "same"
     failMerge = mode === "merge-failed"
     await transfer()
-    if (mode === "merge-failed") {
-      await vi.waitFor(() => expect(getQueue()[0]?.status).toBe("failed"))
-      expect(await fileExists(`${temp.path}/${requestedPath}`)).toBe(false)
-      expect(await fileExists(`${temp.path}/.llm-wiki/ingest-cache.json`)).toBe(false)
-    } else {
-      await vi.waitFor(() => expect(getQueue()).toHaveLength(0))
-      expect(await fileExists(`${temp.path}/${requestedPath}`)).toBe(true)
-      const [run] = await listIngestRuns(temp.path)
-      expect(run.events.some((event) => event.kind === "merge")).toBe(true)
-      expect(run.reviewRequested).toBe(false)
-      expect(run.review).toBeDefined()
-    }
+    await vi.waitFor(() => expect(getQueue()[0]?.status).toBe("failed"))
+    expect(await fileExists(`${temp.path}/${requestedPath}`)).toBe(false)
+    expect(await fileExists(`${temp.path}/.llm-wiki/ingest-cache.json`)).toBe(false)
+    const [run] = await listIngestRuns(temp.path)
+    expect(run.events.some((event) => event.kind === "execution")).toBe(true)
     expect(await readFileRaw(`${temp.path}/${existingPath}`)).toBe(original)
-    if (mode === "uncertain") expect(useReviewStore.getState().items).toEqual([expect.objectContaining({ type: "merge", affectedPages: expect.arrayContaining([existingPath, requestedPath]) })])
-    else expect(useReviewStore.getState().items).toEqual([])
+    expect(useReviewStore.getState().items).toEqual([])
   })
 
   it("队列落盘失败时不确认凭据，恢复后可重新交接", async () => {

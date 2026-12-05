@@ -2,7 +2,7 @@ import { useRef, useEffect, useCallback, useMemo, useState } from "react"
 import { useTranslation } from "react-i18next"
 import { convertFileSrc, invoke } from "@tauri-apps/api/core"
 import { listen } from "@tauri-apps/api/event"
-import { BookOpen, Plus, Trash2, MessageSquare, X, Maximize2, FolderOpen, FileText, ListTree, ChevronDown, ChevronRight } from "lucide-react"
+import { Plus, Trash2, MessageSquare, X, Maximize2, FolderOpen, FileText, ListTree, ChevronDown, ChevronRight } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { ChatMessage, StreamingMessage, useSourceFiles, type ChatReferencePreview } from "./chat-message"
 import { ChatInput, type ChatSendOptions } from "./chat-input"
@@ -11,7 +11,6 @@ import { useWikiStore } from "@/stores/wiki-store"
 import { resolveTaskLlmConfig } from "@/lib/llm-task-routing"
 import { isReasoningOnlyResponseError, streamChat } from "@/lib/llm-client"
 import { supportsImageInput } from "@/lib/llm-providers"
-import { executeIngestWrites } from "@/lib/ingest"
 import { deleteFile, openPathInProject, readFile } from "@/commands/fs"
 import { getFileName, isAbsolutePath, normalizePath } from "@/lib/path-utils"
 import { hasConfiguredAnyTxt } from "@/lib/anytxt-search"
@@ -463,7 +462,6 @@ export function ChatPanel({ compact = false }: { compact?: boolean }) {
   const reviewContext = useChatStore((state) => state.conversations.find((conversation) => conversation.id === state.activeConversationId)?.reviewContext)
   const activeStream = useChatStore((state) => state.conversationStreams[state.activeConversationId ?? ""])
   const streamingContent = activeStream?.content ?? ""
-  const mode = useChatStore((s) => s.mode)
   const addMessageToConversation = useChatStore((s) => s.addMessageToConversation)
   const finalizeStreamForConversation = useChatStore((s) => s.finalizeStreamForConversation)
   const createConversation = useChatStore((s) => s.createConversation)
@@ -1431,20 +1429,6 @@ export function ChatPanel({ compact = false }: { compact?: boolean }) {
     return true
   }, [handleSend, activeStreaming])
 
-  const handleWriteToWiki = useCallback(async () => {
-    if (!project) return
-    const pp = normalizePath(project.path)
-    try {
-      await executeIngestWrites(pp, llmConfig, undefined, undefined)
-      await refreshProjectFileTree(pp, { bumpDataVersion: true })
-    } catch (err) {
-      console.error("Failed to write to wiki:", err)
-    }
-  }, [project, llmConfig])
-
-  const hasAssistantMessages = activeMessages.some((m) => m.role === "assistant")
-  const showWriteButton = mode === "ingest" && !activeStreaming && hasAssistantMessages
-
   return (
     <div className="relative flex h-full min-w-0 flex-row overflow-hidden">
       {!compact && <ConversationSidebar
@@ -1517,20 +1501,6 @@ export function ChatPanel({ compact = false }: { compact?: boolean }) {
                   <div ref={bottomRef} />
                 </div>
               </div>
-
-            {showWriteButton && (
-              <div className="border-t px-3 py-2">
-                <Button
-                  variant="outline"
-                  size="sm"
-                  onClick={handleWriteToWiki}
-                  className="w-full gap-2"
-                >
-                  <BookOpen className="h-4 w-4" />
-                  {t("chat.writeToWiki")}
-                </Button>
-              </div>
-            )}
           </>
         )}
 
@@ -1555,11 +1525,7 @@ export function ChatPanel({ compact = false }: { compact?: boolean }) {
           onSelectedContextFilesChange={setSelectedContextFiles}
           anyTxtAvailable={anyTxtAvailable}
           imageInputAvailable={imageInputAvailable}
-          placeholder={
-            mode === "ingest"
-              ? t("chat.ingestPlaceholder")
-              : t("chat.typeAMessage")
-          }
+          placeholder={t("chat.typeAMessage")}
         />
       </div>
 

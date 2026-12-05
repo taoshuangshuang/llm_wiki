@@ -26,6 +26,7 @@ import {
   type ChatMessage,
   type ContentBlock,
 } from "./llm-providers"
+import { PAGE_MERGE_OUTPUT_SCHEMA } from "./page-merge"
 import type { LlmConfig } from "@/stores/wiki-store"
 
 it.each([128_000, 524_288, 1_000_000])("Anthropic 默认输出按上下文 %i 和实际输入动态计算", (maxContextSize) => {
@@ -34,8 +35,8 @@ it.each([128_000, 524_288, 1_000_000])("Anthropic 默认输出按上下文 %i �
   let previous = Infinity
   for (const count of [2_000, 40_000]) {
     const body = provider.buildBody([{ role: "system", content: "规则" }, { role: "user", content: "甲".repeat(count) }]) as { max_tokens: number }
-    expect(body.max_tokens).toBe(Math.min(16_384, Math.floor((maxContextSize - count - 2 - 1024) / 4)))
-    expect(body.max_tokens).toBeLessThanOrEqual(16_384)
+    expect(body.max_tokens).toBe(Math.min(65_536, Math.floor((maxContextSize - count - 2 - 1024) / 4)))
+    expect(body.max_tokens).toBeLessThanOrEqual(65_536)
     expect(body.max_tokens).toBeLessThanOrEqual(previous)
     previous = body.max_tokens
   }
@@ -660,11 +661,11 @@ describe("reasoning controls", () => {
     expect(body.reasoning).toBeUndefined()
   })
 
-  it("maps DeepSeek V4 reasoning off to thinking disabled for structured tasks", () => {
+  it.each(["https://api.deepseek.com/v1", "https://gateway.example/v1"])("maps DeepSeek V4 reasoning off to thinking disabled for structured tasks on %s", (customEndpoint) => {
     const cfg = mkConfig({
       provider: "custom",
-      model: "deepseek-v4-flash",
-      customEndpoint: "https://api.deepseek.com/v1",
+      model: "deepseek-v4.1-flash",
+      customEndpoint,
       apiMode: "chat_completions",
     })
     const body = getProviderConfig(cfg).buildBody(
@@ -980,5 +981,52 @@ describe("reasoning controls", () => {
     ) as Record<string, unknown>
 
     expect(body.reasoning_effort).toBeUndefined()
+  })
+})
+
+describe("页面合并严格结构化输出", () => {
+  const messages: ChatMessage[] = [{ role: "user", content: "合并两段示例" }]
+  const overrides = { max_tokens: 4096, structuredOutput: PAGE_MERGE_OUTPUT_SCHEMA }
+  const config = { provider: "custom", customEndpoint: "https://gateway.example/v1" } as const
+  const openAiFormat = { type: "json_schema", ...PAGE_MERGE_OUTPUT_SCHEMA, strict: true }
+  const anthropicFormat = { type: "json_schema", schema: PAGE_MERGE_OUTPUT_SCHEMA.schema }
+
+  it("Chat Completions 使用 response_format.json_schema", () => {
+    const provider = getProviderConfig(mkConfig({ ...config, strictJsonSchema: true }))
+    expect(provider.url).toBe("https://gateway.example/v1/chat/completions")
+    expect(provider.buildBody(messages, overrides)).toMatchObject({
+      messages, max_tokens: 4096,
+      response_format: { type: "json_schema", json_schema: { ...PAGE_MERGE_OUTPUT_SCHEMA, strict: true } },
+    })
+  })
+
+  it("Responses 使用 text.format 和独立的请求字段", () => {
+    const provider = getProviderConfig(mkConfig({ ...config, apiMode: "openai_responses", strictJsonSchema: true }))
+    expect(provider.url).toBe("https://gateway.example/v1/responses")
+    expect(provider.buildBody(messages, overrides)).toEqual({
+      model: "gpt-4o", input: messages, max_output_tokens: 4096, store: false, stream: true,
+      text: { format: openAiFormat },
+    })
+  })
+
+  it("Anthropic Messages 使用 output_config.format 并保留 effort", () => {
+    const provider = getProviderConfig(mkConfig({ provider: "anthropic", model: "claude-opus-4-6", strictJsonSchema: true }))
+    expect(provider.buildBody(messages, { ...overrides, reasoning: { mode: "high" } })).toMatchObject({
+      output_config: { effort: "high", format: anthropicFormat },
+    })
+  })
+
+  it.each(["chat_completions", "openai_responses", "anthropic_messages"] as const)(
+    "%s 在通道未确认时使用原请求体",
+    (apiMode) => {
+      const provider = getProviderConfig(mkConfig({ ...config, apiMode }))
+      expect(provider.buildBody(messages, overrides)).toEqual(provider.buildBody(messages, { max_tokens: 4096 }))
+    },
+  )
+
+  it("开启能力后，未提交 schema 的调用仍使用原请求体", () => {
+    const enabled = getProviderConfig(mkConfig({ ...config, strictJsonSchema: true }))
+    const disabled = getProviderConfig(mkConfig(config))
+    expect(enabled.buildBody(messages)).toEqual(disabled.buildBody(messages))
   })
 })

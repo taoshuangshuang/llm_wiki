@@ -21,7 +21,7 @@ import { useChatStore } from "@/stores/chat-store"
 import { FileApprovalPanel } from "@/components/review/file-approval-panel"
 import { reviewTypeConfig } from "@/components/review/review-type-config"
 import { isLegacyMergeNotice, isPageTargetFailure, pageTargetFailureNote } from "@/lib/merge-review"
-import { retryIngestReview } from "@/lib/ingest-review-queue"
+import { retryConflictReview, retryIngestReview } from "@/lib/ingest-review-queue"
 import { needsReviewAttention, reviewImportance } from "@/lib/review-priority"
 import { runReviewCodeAnalysis } from "@/lib/review-code-analysis"
 import { CodeAnalysisDetails } from "./code-analysis-details"
@@ -96,6 +96,14 @@ export function ReviewView() {
         const state = useWikiStore.getState()
         await runReviewCodeAnalysis(pp, item, state.llmConfig, state.outputLanguage)
       } catch (error) { setReviewError(id, error) }
+      finally { setReviewWorking(id, false) }
+      return
+    }
+    if (action === "__retry_conflict__" && project && item) {
+      setReviewWorking(id, true)
+      setReviewError(id, null)
+      try { await retryConflictReview(pp, id) }
+      catch (error) { setReviewError(id, error) }
       finally { setReviewWorking(id, false) }
       return
     }
@@ -225,7 +233,7 @@ export function ReviewView() {
 
   // 未处理的冲突、结构规范和内容遗漏置顶，同一优先级保留原有顺序。
   const priority: Record<ReviewItem["type"], number> = { merge: 0, contradiction: 1, coverage: 2, structure: 3, "missing-page": 4, duplicate: 5, suggestion: 6, confirm: 7 }
-  const scopedItems = items.filter((item) => !item.hidden && (!runFilter || item.runIds?.includes(runFilter)))
+  const scopedItems = items.filter((item) => !item.hidden && !item.supersededBy && (!runFilter || item.runIds?.includes(runFilter)))
   const outsideImportantCount = items.filter(needsReviewAttention).length - scopedItems.filter(needsReviewAttention).length
   const importanceItems = scopedItems.filter((item) => reviewImportance(item) === importance)
   // 类型过滤在重要程度之内生效；计数只统计待处理项。
@@ -240,7 +248,8 @@ export function ReviewView() {
   const pending = filteredItems
     .filter((item) => !item.resolved && !item.historical)
     .sort((a, b) => priority[a.type] - priority[b.type])
-  const resolved = filteredItems.filter((item) => (item.resolved || item.historical) && !item.dismissed)
+  const resolved = filteredItems.filter((item) => item.resolved && !item.dismissed)
+  const archivedEvidence = filteredItems.filter((item) => item.historical && !item.resolved)
   const selectedPendingIds = useMemo(
     () => pending.map((item) => item.id).filter((id) => selectedReviewIds.has(id)),
     [pending, selectedReviewIds],
@@ -384,7 +393,7 @@ export function ReviewView() {
       )}
 
       <div className="flex-1 overflow-y-auto">
-        {pending.length === 0 && resolved.length === 0 ? (
+        {pending.length === 0 && resolved.length === 0 && archivedEvidence.length === 0 ? (
           <div className="flex flex-col items-center justify-center gap-2 p-8 text-center text-sm text-muted-foreground">
             <CheckCircle2 className="h-8 w-8 text-muted-foreground/30" />
             <p>{t("review.categoryClear", "本分类暂无待审阅事项")}</p>
@@ -422,11 +431,29 @@ export function ReviewView() {
                 recheckQueued={queuedReviewIds.has(item.id)}
               />
             ))}
+            {archivedEvidence.length > 0 && <details className="rounded border p-2 text-xs">
+              <summary className="cursor-pointer">{t("review.previousEvidence")}（{archivedEvidence.length}）</summary>
+              {archivedEvidence.map((item) => <div className="py-2" key={item.id}>
+                <p className="font-medium">{item.title}</p>
+                <p className="text-muted-foreground">{item.description}</p>
+                <EvidenceDetails evidence={item.evidence} label={t("review.previousEvidence")} />
+              </div>)}
+            </details>}
           </div>
         )}
       </div>
     </div>
   )
+}
+
+function EvidenceDetails({ evidence, label }: { evidence?: ReviewItem["evidence"]; label: string }) {
+  if (!evidence?.length) return null
+  return <details className="mb-3 rounded border p-2 text-xs"><summary className="cursor-pointer">{label}（{evidence.length}）</summary>
+    {evidence.map((entry, index) => <div key={index} className="mt-2">
+      <p className="break-all text-muted-foreground"><ReviewDocumentLink path={entry.path} />:{entry.startLine}-{entry.endLine} · {entry.snapshot?.side ?? "消费正文"} · {entry.revision}</p>
+      <pre className="mt-1 max-h-64 overflow-auto whitespace-pre-wrap">{entry.text}</pre>
+    </div>)}
+  </details>
 }
 
 function ReviewCard({
@@ -488,8 +515,9 @@ function ReviewCard({
           )}
           <span className={`inline-flex shrink-0 items-center gap-1 rounded border bg-muted/30 px-1.5 py-0.5 text-[11px] ${legacyMerge ? "text-muted-foreground" : config.color}`}>
             <Icon className="h-3.5 w-3.5" aria-hidden="true" />
-            {legacyMerge ? "合并记录待核查" : t(`review.types.${item.type}`)}{item.subtype && `：${item.subtype}`}{item.historical && " · 历史证据"}
+            {legacyMerge ? "合并记录待核查" : t(`review.types.${item.type}`)}{item.subtype && `：${item.subtype}`}
           </span>
+          {!item.resolved && item.recheck && <span className="text-xs text-amber-600">{t(item.recheck.status === "failed" ? "review.recheckFailed" : "review.recheckPending")}</span>}
           <span className="font-medium">{legacyMerge ? item.title.replace(/^合并问题：/, "合并记录：") : item.title}</span>
         </div>
         <button
@@ -509,7 +537,9 @@ function ReviewCard({
       </p>}
       {!legacyMerge && item.risk && <p className="mb-2 text-xs text-amber-600">风险：{targetFailure ? "自动合并未执行，是否适合合并仍待核实；尚未证实存在内容冲突。" : item.risk}</p>}
       {legacyMerge && <p className="mb-2 text-xs text-muted-foreground">{item.evidence?.length ? "下方为已保存的页面快照，不代表已定位到歧义原文。" : "未保存该页面的合并前后证据，不能还原当时的合并判断。"}</p>}
-      {item.evidence?.length ? <details className="mb-3 rounded border p-2 text-xs"><summary className="cursor-pointer">查看证据（{item.evidence.length}）</summary>{item.evidence.map((evidence, index) => <div key={index} className="mt-2"><p className="break-all text-muted-foreground"><ReviewDocumentLink path={evidence.path} />:{evidence.startLine}-{evidence.endLine} · {evidence.snapshot?.side ?? "消费正文"} · {evidence.revision}</p><pre className="mt-1 max-h-64 overflow-auto whitespace-pre-wrap">{evidence.text}</pre></div>)}</details> : null}
+      {item.recheck?.error && !item.resolved && <p className="mb-2 text-xs text-muted-foreground">{item.recheck.error}</p>}
+      {!item.recheck && <EvidenceDetails evidence={item.evidence} label={t("review.viewEvidence")} />}
+      <EvidenceDetails evidence={[...(item.recheck ? item.evidence ?? [] : []), ...item.evidenceHistory?.flat() ?? []]} label={t("review.previousEvidence")} />
       {item.codeAnalysis && <CodeAnalysisDetails analysis={item.codeAnalysis} />}
       {item.affectedPages && item.affectedPages.length > 0 && (
         <div className="mb-3 text-xs text-muted-foreground">
@@ -525,8 +555,10 @@ function ReviewCard({
             </div>
           )}
           <div className="flex flex-wrap gap-1.5">
-          {conversationButton}
-          {(item.type === "contradiction" || item.type === "confirm") && !!item.evidence?.length && <Button variant="outline" size="sm"
+          {item.recheck && <Button variant="outline" size="sm" className="h-7 text-xs" disabled={!project || working || item.recheck.status === "pending"}
+            onClick={() => onResolve(item.id, "__retry_conflict__")}>{t("review.retryConflict")}</Button>}
+          {!item.recheck && conversationButton}
+          {!item.recheck && (item.type === "contradiction" || item.type === "confirm") && !!item.evidence?.length && <Button variant="outline" size="sm"
             className="h-7 text-xs" disabled={!project || working || item.historical} onClick={() => onResolve(item.id, "__verify_code__")}>
             {working ? "正在核验…" : item.codeAnalysis ? "重新核验源码" : "源码核验"}
           </Button>}
@@ -534,7 +566,7 @@ function ReviewCard({
             重新核查
           </Button> : null}
           {recheckQueued && <span className="self-center text-xs text-muted-foreground">已加入核查队列，可在导入过程查看进度。</span>}
-          {item.options.filter((opt) => opt.kind !== "research" && !actionLooksLikeResearch(opt.action)).map((opt) => (
+          {!item.recheck && item.options.filter((opt) => opt.kind !== "research" && !actionLooksLikeResearch(opt.action)).map((opt) => (
             <Button
               key={opt.action}
               variant="outline"

@@ -1145,7 +1145,7 @@ async fn run_scoped_search(project_path: &str, query: &str, top_k: usize, scope:
         project_path: project_path.into(), scene: "qa".into(),
         targets: vec![search::evidence::Target { id: "question".into(), text: query.into(), title: None, path: None }],
         scope: Some(search::evidence::Scope { corpus: if scope == "sources" { "sources" } else { "wiki" }.into(), ..Default::default() }),
-        channels: Some(channels), budget: None, checkpoint: None,
+        channels: Some(channels), budget: None, checkpoint: None, candidate_paths_only: false,
     }, None, None).await?;
     let mut references: Vec<AgentReference> = Vec::new();
     for evidence in result["evidence"].as_array().into_iter().flatten().take(top_k.clamp(1, 5)) {

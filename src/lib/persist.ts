@@ -13,19 +13,22 @@ async function ensureDir(projectPath: string): Promise<void> {
   await createDirectory(`${projectPath}/.llm-wiki/chats`).catch(() => {})
 }
 
-export async function saveReviewItems(projectPath: string, items: ReviewItem[]): Promise<void> {
+export async function saveReviewItems(projectPath: string, items: ReviewItem[]): Promise<ReviewItem[]> {
   const pp = normalizePath(projectPath)
   await ensureDir(pp)
-  await mergeReviewItems(pp, items)
+  return mergeReviewItems(pp, items)
+}
+
+export async function loadStoredReviewItems(projectPath: string): Promise<ReviewItem[]> {
+  try {
+    const content = await readFile(`${normalizePath(projectPath)}/.llm-wiki/review.json`)
+    return normalizeReviewItems(JSON.parse(content) as ReviewItem[])
+  } catch { return [] }
 }
 
 export async function loadReviewItems(projectPath: string): Promise<ReviewItem[]> {
   const pp = normalizePath(projectPath)
-  let items: ReviewItem[] = []
-  try {
-    const content = await readFile(`${pp}/.llm-wiki/review.json`)
-    items = normalizeReviewItems(JSON.parse(content) as ReviewItem[])
-  } catch { /* 没有旧审查文件时，仍继续加载历史报告中的待审阅项。 */ }
+  let items = await loadStoredReviewItems(pp)
   const legacyItems = items.filter((item) => item.type === "confirm" &&
     item.options.some((option) => option.action === "已人工修正，需重试验收"))
   const reports = await listDirectory(`${pp}/.llm-wiki/acceptance`).catch(() => [])

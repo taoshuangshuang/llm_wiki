@@ -16,7 +16,7 @@ import type { OutputLanguage } from "@/lib/output-language-options"
  * etc.), so this field is ignored for them. `undefined` defaults to
  * `chat_completions` for backward compatibility with pre-0.3.7 configs.
  */
-export type CustomApiMode = "chat_completions" | "anthropic_messages"
+export type CustomApiMode = "chat_completions" | "openai_responses" | "anthropic_messages"
 export type AzureModelFamily = "auto" | "gpt5"
 export type ReasoningMode = "auto" | "off" | "low" | "medium" | "high" | "max" | "custom"
 
@@ -57,6 +57,8 @@ interface LlmConfig {
   requestTimeoutMinutes?: number
   /** Defaults to true. HTTP providers use a non-streaming wire when false. */
   streamingEnabled?: boolean
+  /** 当前通道已确认支持严格 JSON Schema。 */
+  strictJsonSchema?: boolean
   /** Optional headers added to every HTTP request for this provider preset. */
   customHeaders?: Record<string, string>
 }
@@ -244,6 +246,7 @@ export function createDefaultGraphUiState(): GraphUiState {
     colorMode: "type",
     filters: {
       ...DEFAULT_GRAPH_FILTERS,
+      visibleTypes: new Set(["module", "topic"]),
       hiddenTypes: new Set(),
       hiddenNodeIds: new Set(),
     },
@@ -340,6 +343,8 @@ export interface ProviderOverride {
   codexCliTimeoutMinutes?: number
   requestTimeoutMinutes?: number
   streamingEnabled?: boolean
+  /** 当前通道已确认支持严格 JSON Schema。 */
+  strictJsonSchema?: boolean
   customHeaders?: Record<string, string>
 }
 

@@ -2,7 +2,7 @@
 import { invoke } from "@tauri-apps/api/core"
 import { compareAndWriteFile, readFile } from "@/commands/fs"
 import { parseFrontmatterArray, writeFrontmatterArray } from "./sources-merge"
-import { parseFrontmatter } from "./frontmatter"
+import { extractRelatedReferences } from "./frontmatter"
 import { mapWikiBodyText, normalizeWikiFileLinks } from "./ingest-sanitize"
 import { commitIngestPage, contentRevision } from "./ingest-run"
 import type { RetrievalRelation } from "./evidence-retrieval"
@@ -58,14 +58,17 @@ export function hasWikiSection(content: string, anchor: string): boolean {
   return !!key && headings.has(key)
 }
 
+/** 返回目前确实可打开的入站定位，旧库已经损坏的引用留给格式检查。 */
+export async function referencedWikiAnchors(projectPath: string, path: string, content: string): Promise<string[]> {
+  const context = await referenceContext(projectPath, [path], [path])
+  return [...new Set(context.relations.flatMap((relation) =>
+    relation.toPath === path && relation.anchor && hasWikiSection(content, relation.anchor) ? [relation.anchor] : [],
+  ))].sort()
+}
+
 /** 未知目标保留原文；正文和 related 使用同一套引用提取约定。 */
 export function wikiReferences(content: string): string[] {
-  const related = parseFrontmatter(content).frontmatter?.related
-  // 历史 related 可能包含完整 wikilink；格式仍由格式检查报告，查找目标时只消费页面标识。
-  const references = (Array.isArray(related) ? related : parseFrontmatterArray(content, "related")).map((value) => {
-    const wrapped = value.trim().match(/^\[\[([^\]\n|]+)(?:\|[^\]\n]*)?\]\]$/)
-    return (wrapped?.[1] ?? value).trim()
-  }).filter(Boolean)
+  const references = extractRelatedReferences(content)
   mapWikiBodyText(content, (segment) => {
     for (const match of segment.matchAll(/(?<!!)\[\[([^\]\n|]+)(?:\|[^\]\n]*)?\]\]/g)) references.push(match[1].trim())
     return segment
@@ -111,7 +114,8 @@ export async function maintainWikiReferences(
         const target = mapping.get(canonical(name))
         if (!target) return raw
         const anchor = hash < 0 ? "" : raw.slice(hash + 1)
-        return `${paths.filter((path) => stem(path) === stem(target)).length === 1 ? stem(target) : canonical(target)}${anchor && hasWikiSection(targetContents.get(target)!, anchor) ? `#${anchor}` : ""}`
+        if (anchor && !hasWikiSection(targetContents.get(target)!, anchor)) return raw
+        return `${paths.filter((path) => stem(path) === stem(target)).length === 1 ? stem(target) : canonical(target)}${anchor ? `#${anchor}` : ""}`
       }
       let after = mapWikiBodyText(before, (segment) => segment.replace(
         /(?<!!)\[\[([^\]\n|]+)(\|[^\]\n]*)?\]\]/g,
@@ -121,11 +125,17 @@ export async function maintainWikiReferences(
         },
       ))
       const related = parseFrontmatterArray(after, "related")
-      // 指向本页自身的 related 条目没有意义，合并稿常把它原样带回来。
+      const redirected = related.map(rewrite)
+      if (redirected.some((entry, index) => entry !== related[index])) after = writeFrontmatterArray(after, "related", redirected)
+      if (writtenPaths.includes(path)) after = normalizeWikiFileLinks(after, paths, titles, (target, anchor) => {
+        const text = targetContents.get(target)
+        return text === undefined || hasWikiSection(text, anchor)
+      })
+      // 在目标归一化后去除自引用，以覆盖指向本页的旧标题和路径写法。
+      const normalizedRelated = parseFrontmatterArray(after, "related")
       const self = stem(path).toLowerCase()
-      const updated = [...new Set(related.map(rewrite))].filter((entry) => entry.trim().toLowerCase() !== self)
-      if (JSON.stringify(related) !== JSON.stringify(updated)) after = writeFrontmatterArray(after, "related", updated)
-      if (writtenPaths.includes(path)) after = normalizeWikiFileLinks(after, paths, titles)
+      const updated = [...new Set(normalizedRelated)].filter((entry) => entry.trim().toLowerCase() !== self)
+      if (updated.length !== normalizedRelated.length) after = writeFrontmatterArray(after, "related", updated)
       if (before === after) continue
       // 写入前再次核对目标，不能依据已被并发替换的章节执行降级。
       for (const [target, content] of targetContents) if (await readFile(`${projectPath}/${target}`) !== content) throw new Error(`引用目标已变化：${target}`)
@@ -140,22 +150,27 @@ export async function maintainWikiReferences(
   return changed
 }
 
-/** 格式阶段仅报告缺页或重名，不能生成占位页或请求模型补写；页面存在但章节缺失时视为整页链接，不计失效。 */
+/** 格式阶段记录缺失目标及定位，避免生成占位页或猜测映射。 */
 export async function inspectWikiReferences(projectPath: string, pages: ReviewMaterial[]): Promise<PageCheckIssue[]> {
   if (!pages.length) return []
   const context = await referenceContext(projectPath, pages.map((page) => page.path))
   const resolve = resolver(context.pages)
   const issues: PageCheckIssue[] = []
   const reported = new Set<string>()
+  const targetContents = new Map(pages.map((page) => [page.path, page.text]))
   for (const page of pages) for (const reference of wikiReferences(page.text)) {
     const { page: name, anchor } = splitWikilinkTarget(reference)
-    if (!name && anchor) continue // 当前页锚点按现状处理。
-    const target = resolve(reference, page.path) ?? resolve(name, page.path)
-    if (target) continue
-    const key = `${page.path}\0${name}`
+    const fullTarget = resolve(reference, page.path)
+    const target = fullTarget ?? resolve(name, page.path)
+    if (fullTarget) continue
+    if (target && anchor) {
+      if (!targetContents.has(target)) targetContents.set(target, await readFile(`${projectPath}/${target}`))
+      if (hasWikiSection(targetContents.get(target)!, anchor)) continue
+    } else if (target) continue
+    const key = `${page.path}\0${target ? reference : name}`
     if (reported.has(key)) continue
     reported.add(key)
-    issues.push({ kind: "structure", manual: true, description: `失效引用 [[${name}]]：目标页面不存在或名称不唯一`, sourceEvidence: "", pageEvidence: name, pages: [page.path] })
+    issues.push({ kind: "structure", manual: true, description: target ? `失效引用 [[${reference}]]：目标章节或块不存在` : `失效引用 [[${name}]]：目标页面不存在或名称不唯一`, sourceEvidence: "", pageEvidence: target ? reference : name, pages: [page.path] })
   }
   return issues
 }

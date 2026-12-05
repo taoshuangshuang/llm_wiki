@@ -72,7 +72,7 @@ describe.skipIf(!enabled)("冲突上下文真实模型回放", () => {
     const materials = [first, second].map((text, index) => ({ id: `material-${index}`, path: `wiki/designs/limit-${index}.md`, revision: `sha256:fixture-${index}`, text: `# 珊瑚引擎并发规则\n${text}`, startLine: 1, endLine: 2 }))
     const evidence = materials.map((material, index) => ({ ...material, text: index ? second : first, startLine: 2, endLine: 2 }))
     const verdict = await runCase(id, { title: "并发上限不同", description: "核对是否存在相同适用范围内的事实冲突", evidence }, materials)
-    expect(verdict.sameSubject && verdict.sameVersion && verdict.sameConditions && verdict.incompatible && !verdict.explainedDifference).toBe(conflict)
+    expect(verdict.decision === "conflict" || verdict.decision === "declared-conflict").toBe(conflict)
   }, 120_000)
 
   it("真实任务快照走完整审阅入口，页面正文不变且冲突步骤不再卡住", async () => {

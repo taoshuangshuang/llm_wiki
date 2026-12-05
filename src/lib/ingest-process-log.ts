@@ -108,6 +108,7 @@ export class IngestProcessLog {
     return {
       request: async (url, body) => { this.record("llm-request", { callId, url, body }, call.stage) },
       httpStatus: (status) => { this.record("llm-http-status", { callId, status }, call.stage) },
+      transportError: (error, attempt) => { this.record("llm-transport-error", { callId, error, attempt }, call.stage) },
       rawResponse: (text) => { receivedChars += text.length; transportTail = (transportTail + text).slice(-65536) },
       token: (text) => { output += text },
       done: (value) => { completion = value },

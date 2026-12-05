@@ -76,7 +76,7 @@ export async function retrieveReviewBatch(projectPath: string, run: IngestRun, b
   const result = await prepareReviewMaterials({ projectPath,
     targets: refs.map((ref) => ({ id: ref.targetId, path: ref.path, revision: ref.revision, text: run.pages[ref.path].after, startLine: 1, endLine: run.pages[ref.path].after.split("\n").length })),
     scope: { corpus: "wiki", excludePaths: [] }, checkpoint: previous?.execution.channelResults ? { configVersion: previous.execution.configVersion, corpusVersion: previous.execution.corpusVersion, channelResults: previous.execution.channelResults } : undefined,
-    budget: { timeLimitMs: 60_000, candidateLimit: 320, queryLimit: 32, contextCharLimit: Math.max(0, contextCharLimit - retainedChars) }, processLog: log,
+    budget: { timeLimitMs: 60_000, candidateLimit: 500, queryLimit: 32, contextCharLimit: Math.max(0, contextCharLimit - retainedChars) }, processLog: log,
   })
   // 旧协议的整轮完成结论原样保留；有目标分项时，缺项必须标为未执行。
   const returned = new Set(result.targetResults.map((target) => target.targetId))
@@ -94,11 +94,23 @@ export async function retrieveReviewBatch(projectPath: string, run: IngestRun, b
   return { ...result, execution: { ...result.execution, queries: [...retainedQueries, ...result.execution.queries], channelStates: [...retainedStates, ...result.execution.channelStates], channelResults: result.execution.channelResults ? [...retainedChannels, ...result.execution.channelResults] : undefined }, targetResults, evidence: [...evidence.values()], relations: [...new Map([...(previous?.relations ?? []), ...result.relations].map((entry) => [entry.id, entry])).values()] }
 }
 
+/** 候选截断属于正常上限，保留检索现场供日志查看。 */
+export function reviewRetrievalComplete(retrieval?: RetrievalResult): boolean {
+  if (!retrieval) return false
+  if (retrieval.status === "completed") return true
+  const { budgetReached, channelStates, warnings } = retrieval.execution
+  return retrieval.status === "partial" &&
+    budgetReached.length > 0 && budgetReached.every((reason) => reason === "candidateLimit") &&
+    !warnings.length && !channelStates.some((state) => state.status === "failed" || state.status === "unavailable") &&
+    retrieval.targetResults.every((target) => target.status === "matched" || target.status === "no_match" ||
+      (target.status === "not_run" && target.reason === "candidateLimit"))
+}
+
 /** 中文摘要保留失败目标及通道原因，内部重复预算标记不直接堆给用户。 */
 export function reviewBatchError(batch: IngestReviewBatch, total: number, retrieval: RetrievalResult): string {
   const incomplete = retrieval.targetResults.filter((target) => target.status === "incomplete").length
   const notRun = retrieval.targetResults.filter((target) => target.status === "not_run").length
   const reasons = [...new Set(retrieval.execution.channelStates.filter((state) => ["failed", "unavailable"].includes(state.status)).map((state) => `${state.channel === "vector" ? "向量" : state.channel}通道：${state.reason ?? state.status}`))]
-  const timedOut = retrieval.execution.budgetReached.some((reason) => /timeLimit|task-budget/.test(reason))
+  const timedOut = retrieval.execution.budgetReached.includes("timeLimit")
   return `第 ${batch.index}/${total} 批检索${timedOut ? "超时" : "未完成"}：${incomplete} 页检查不完整，${notRun} 页未执行${reasons.length ? `；${reasons.join("；")}` : ""}`
 }

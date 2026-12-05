@@ -6,7 +6,7 @@ vi.mock("react-i18next", async (original) => ({ ...await original<typeof import(
 vi.mock("@/components/review/file-approval-panel", () => ({ FileApprovalPanel: () => null }))
 vi.mock("@/lib/review-chat", () => ({ openReviewConversation: vi.fn() }))
 vi.mock("@/lib/review-create-page", () => ({ createPagesFromReview: vi.fn() }))
-vi.mock("@/lib/ingest-review-queue", () => ({ retryIngestReview: vi.fn(async () => {}) }))
+vi.mock("@/lib/ingest-review-queue", () => ({ retryIngestReview: vi.fn(async () => {}), retryConflictReview: vi.fn(async () => {}) }))
 vi.mock("@/lib/project-file-tree-refresh", () => ({ refreshProjectFileTree: vi.fn() }))
 vi.mock("@/commands/fs", () => ({ readFile: vi.fn(), deleteFile: vi.fn(), clipServerStatus: vi.fn(async () => "ok") }))
 vi.mock("@/components/ui/tooltip", () => ({
@@ -20,7 +20,7 @@ import { ReviewView } from "./review-view"
 import { readFile } from "@/commands/fs"
 import { useReviewStore } from "@/stores/review-store"
 import { useWikiStore } from "@/stores/wiki-store"
-import { retryIngestReview } from "@/lib/ingest-review-queue"
+import { retryConflictReview, retryIngestReview } from "@/lib/ingest-review-queue"
 import { IconSidebar } from "@/components/layout/icon-sidebar"
 
 let view: ReactTestRenderer | undefined
@@ -154,4 +154,22 @@ describe("审阅研究入口移除", () => {
     await act(async () => { acknowledge.props.onClick() })
     expect(useReviewStore.getState().items[0].resolved).toBe(true)
   })
+})
+
+it("待复核可以重试，未解决的旧条目只出现在折叠证据中", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true)
+  useWikiStore.setState({ project: { id: "p", name: "项目", path: "/project" }, activeView: "review", reviewRunFilter: null })
+  const common = { type: "contradiction" as const, description: "规则不一致", options: [], resolved: false, createdAt: 0 }
+  useReviewStore.setState({ items: [
+    { ...common, id: "current", title: "当前冲突", recheck: { status: "failed", revisions: {}, error: "请求失败" } },
+    { ...common, id: "old", title: "旧版条目", historical: true },
+  ] })
+  await act(async () => { view = create(createElement(ReviewView)) })
+  const output = JSON.stringify(view!.toJSON())
+  expect(output).toContain("review.recheckFailed")
+  expect(output).toContain("review.previousEvidence")
+  expect(output).not.toContain("review.resolvedDivider")
+  const retry = view!.root.findAllByType("button").find((node) => node.children.includes("review.retryConflict"))!
+  await act(async () => { await retry.props.onClick() })
+  expect(retryConflictReview).toHaveBeenCalledWith("/project", "current")
 })

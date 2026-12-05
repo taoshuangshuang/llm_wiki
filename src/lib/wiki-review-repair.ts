@@ -27,7 +27,7 @@ async function issueKey(issue: ReviewItem): Promise<string> {
   return contentRevision(JSON.stringify({ type: issue.type, description: issue.type === "structure" ? issue.description : undefined, pages: [...issue.affectedPages ?? []].sort(), evidence: (issue.evidence ?? []).map((entry) => [entry.path, entry.revision, entry.text]).sort() }))
 }
 
-/** 一次方案、一次提交和独立复核。失败保留实际状态，重复运行不重放方案。 */
+/** 候选稿先独立复核，通过后才提交。重复运行不重放方案。 */
 export async function repairWikiReviewIssues(
   projectPath: string, stage: "format" | "knowledge", items: ReviewItem[], config: LlmConfig, schema: string,
   knownPaths: string[], signal?: AbortSignal, onChanged?: (paths: string[], revisions?: Record<string, string>) => void,
@@ -106,6 +106,10 @@ export async function repairWikiReviewIssues(
     }
     if (!Object.keys(attempt.pages).length) throw new Error("方案没有实际修改")
     attempt.reason = plan.reason
+    await withProjectLock(projectPath, saveAttempt)
+    const verification = await repairRequest(config, VERIFY_RULES, { stage, issues: fresh, pages: attempt.pages, source: "", beforePages: pages }, signal) as { passed?: boolean; reason?: string }
+    if (verification.passed !== true || typeof verification.reason !== "string" || !verification.reason.trim()) throw new Error(verification.reason || "关键事实保留复核未通过")
+    attempt.reason = verification.reason
     await withProjectLock(projectPath, async () => {
       signal?.throwIfAborted()
       const manualNow = [...await loadReviewItems(projectPath), ...(useWikiStore.getState().project?.path === projectPath ? useReviewStore.getState().items : [])]
@@ -125,10 +129,8 @@ export async function repairWikiReviewIssues(
       })
       if (!indexed) throw new Error(`正文已提交，但索引未同步：${path}`)
     }
-    const verification = await repairRequest(config, VERIFY_RULES, { stage, issues: fresh, pages: attempt.pages, source: "", beforePages: pages }, signal) as { passed?: boolean; reason?: string }
-    if (verification.passed !== true || !verification.reason?.trim()) throw new Error(verification.reason || "关键事实保留复核未通过")
-    for (const [path, page] of Object.entries(attempt.pages)) if (await readFile(`${projectPath}/${path}`) !== page.proposed) throw new Error(`复核期间页面已变化：${path}`)
-    attempt.status = "verified"; attempt.reason = verification.reason
+    for (const [path, page] of Object.entries(attempt.pages)) if (await readFile(`${projectPath}/${path}`) !== page.proposed) throw new Error(`提交后页面已变化：${path}`)
+    attempt.status = "verified"
   } catch (error) {
     attempt.status = "failed"; attempt.reason = error instanceof Error ? error.message : String(error)
   }
@@ -145,7 +147,7 @@ export async function repairWikiReviewIssues(
       if (!page || await readFile(`${projectPath}/${entry.path}`) !== page.proposed) return entry
       return { path: entry.path, revision: await contentRevision(page.proposed), text: page.proposed, startLine: 1, endLine: page.proposed.split("\n").length }
     })),
-    repair: { status: "unresolved" as const, reason: attempt.reason ?? "自动处理未完成" }, outcome: "已尝试一轮自动处理；实际修改与原文保存在 Wiki 修复记录中，未自动回滚。",
+    repair: { status: "unresolved" as const, reason: attempt.reason ?? "自动处理未完成" }, outcome: changed.length ? "已提交的修改与原文保存在 Wiki 修复记录中。" : "自动处理未提交页面，候选稿和失败原因保存在 Wiki 修复记录中。",
   })))
   return [...pending, ...failed]
 }

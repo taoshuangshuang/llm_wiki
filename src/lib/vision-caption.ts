@@ -202,7 +202,7 @@ export async function captionImage(
   const tokens: string[] = []
   let streamError: Error | null = null
   const { maxCtx, responseReserve } = computeContextBudget(llmConfig.maxContextSize)
-  // 图片消耗不能按 Base64 长度计算；输出按预留区估算，最多 16,384 tokens。
+  // 图片消耗不能按 Base64 长度计算；输出按预留区估算，最多 65,536 tokens。
   const maxTokens = options?.maxTokens ?? requireRemainingOutputTokens(
     llmConfig.maxContextSize, Math.max(promptText.length, maxCtx - responseReserve),
   )

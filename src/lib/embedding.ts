@@ -379,7 +379,7 @@ interface PreparedPageEmbedding {
 }
 
 /** 内容和影响向量语义的配置共同决定版本；密钥轮换和并发调整不触发重算。 */
-async function pageEmbeddingFingerprint(title: string, content: string, cfg: EmbeddingConfig): Promise<string> {
+export async function pageEmbeddingFingerprint(title: string, content: string, cfg: EmbeddingConfig): Promise<string> {
   const configFingerprint = await embeddingConfigFingerprint(cfg)
   return `${configFingerprint}:${await sha256(JSON.stringify({ title, content }))}`
 }
@@ -408,6 +408,10 @@ interface IndexedPage {
   fingerprint: string | null
   chunks: number
   backendRevision?: string | null
+}
+
+export async function listIndexedWikiPages(projectPath: string, cfg: EmbeddingConfig): Promise<IndexedPage[]> {
+  return await invoke<IndexedPage[]>("vector_indexed_pages", { projectPath: normalizePath(projectPath), cfg }) ?? []
 }
 
 type PageEmbeddingPreparation =
@@ -833,11 +837,11 @@ async function embedAllPagesInner(
 
   // 先扫描内容指纹，只把实际变化和删除纳入进度总数。
   try {
-    const pages = await invoke<IndexedPage[]>("vector_indexed_pages", { projectPath: pp, cfg })
+    const pages = await listIndexedWikiPages(pp, cfg)
     const configFingerprint = await embeddingConfigFingerprint(cfg)
-    const configChanged = (pages ?? []).some((page) => page.fingerprint?.startsWith("ts-v1:")
+    const configChanged = pages.some((page) => page.fingerprint?.startsWith("ts-v1:")
       && !page.fingerprint.startsWith(`${configFingerprint}:`))
-    const existing = new Map((pages ?? []).map((page) => [page.pageId, page]))
+    const existing = new Map(pages.map((page) => [page.pageId, page]))
     const currentIds = new Set(mdFiles.map((file) => file.id))
     const deleted = [...existing.keys()].filter((id) => !currentIds.has(id))
     const changes: Array<{ id: string; title: string; content: string }> = []

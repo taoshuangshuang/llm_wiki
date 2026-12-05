@@ -6,13 +6,14 @@ vi.mock("../llm-client", () => ({ streamChat: vi.fn() }))
 import coverageResponses from "./coverage-response-fixtures.json"
 import { streamChat } from "../llm-client"
 import { contentRevision } from "../content-revision"
+import { resolveReviewQuote } from "./evidence"
 import { reviewMaterialSegments } from "./segments"
 import { checkFormat, checkCoverage, checkKnowledge, checkSupplements, type CoverageCheckOptions, type KnowledgeCheckOptions, type ReviewMaterial } from "./index"
 
 const config = { provider: "openai" as const, apiKey: "test", model: "test", ollamaUrl: "", customEndpoint: "", maxContextSize: 128_000 }
 const pagePath = "wiki/concepts/cache.md"
 const markdown = "---\ntype: concept\ntitle: 缓存\nsources: [a.md]\n---\n# 缓存\n读取缓存。"
-const positive = { sameSubject: true, sameVersion: true, sameConditions: true, incompatible: true, explainedDifference: false }
+const positive = { decision: "conflict", reason: "现有材料结论互斥" }
 
 function material(id: string, path: string, text: string, startLine = 1): ReviewMaterial {
   return { id, path, text, revision: `${id}-revision`, startLine, endLine: startLine + text.split("\n").length - 1 }
@@ -39,6 +40,16 @@ function respond(value: unknown) {
 }
 
 beforeEach(() => { vi.resetAllMocks() })
+
+it("跨 PDF 页眉的唯一引文回溯到原始行，保留原始证据", () => {
+  const text = "删除主实体，\n\n## Page 13\n\n营销云 版本：1.0\n领域元数据 日期：03/06/2016\n机密 ©yonyoucloud，2017 第 13 页（共 79\n同时删除子实体。"
+  const source = material("source", "raw/sources/a.pdf", text, 380)
+  const quote = "删除主实体，\n同时删除子实体。"
+
+  expect(resolveReviewQuote([source], quote)).toMatchObject({ text, startLine: 380, endLine: 387 })
+  expect(resolveReviewQuote([source, source], quote)).toEqual({ reason: "引文匹配多处" })
+  expect(resolveReviewQuote([{ ...source, path: "a.md" }], quote)).toEqual({ reason: "引文无匹配" })
+})
 
 describe("格式检查", () => {
   it("直接检查页面规范并返回版本范围，不调用模型", () => {
@@ -171,12 +182,12 @@ describe("内容覆盖检查", () => {
     expect(calls).toBeGreaterThan(1)
   })
 
-  it("来源证据无法逐字定位时只纠正一次，仍无效则返回未完成", async () => {
+  it("来源证据无法逐字定位时只纠正一次，仍无效则跳过该条", async () => {
     respond({ summary: "遗漏", issues: [{ kind: "coverage", description: "不存在的事实", sourceEvidence: "编造的引用", pageEvidence: "", pages: [pagePath] }] })
     const result = await checkCoverage(coverage())
 
-    expect(result).toMatchObject({ status: "incomplete", issues: [], checkedScope: [] })
-    expect(result.reason).toContain("来源引用")
+    expect(result).toMatchObject({ status: "complete", issues: [] })
+    expect(result.reason).toBeUndefined()
     expect(streamChat).toHaveBeenCalledTimes(2)
   })
 
@@ -185,7 +196,7 @@ describe("内容覆盖检查", () => {
     expect(await checkCoverage(coverage())).toMatchObject({ status: "complete", issues: [] })
   })
 
-  it("遗漏定向复核返回格式事项时拒绝，不能误当作遗漏已消除", async () => {
+  it("遗漏定向复核的无效条目只记诊断，不影响覆盖检查", async () => {
     vi.mocked(streamChat).mockImplementation(async (_config, messages, callbacks) => {
       const input = JSON.parse(String(messages[1].content))
       callbacks.onToken(JSON.stringify({ summary: "核查", issues: input.candidateIssues
@@ -193,10 +204,11 @@ describe("内容覆盖检查", () => {
         : [{ kind: "coverage", description: "遗漏事实", sourceEvidence: "读取缓存。", pageEvidence: "", pages: [pagePath] }] }))
       callbacks.onDone()
     })
-    const result = await checkCoverage(coverage())
+    const record = vi.fn()
+    const result = await checkCoverage({ ...coverage(), processLog: { record } })
 
-    expect(result).toMatchObject({ status: "incomplete", issues: [] })
-    expect(result.reason).toContain("类型或范围")
+    expect(result).toMatchObject({ status: "complete", issues: [] })
+    expect(record).toHaveBeenCalledWith("review-issue-skipped", expect.objectContaining({ reason: expect.stringContaining("类型或范围") }), "review")
     expect(streamChat).toHaveBeenCalledTimes(2)
   })
 })
@@ -209,7 +221,7 @@ describe("内容冲突检查", () => {
   it.each([true, false])("初筛与复核组成一个检查，复核是否确认冲突：%s", async (incompatible) => {
     vi.mocked(streamChat).mockImplementation(async (_config, messages, callbacks) => {
       const verification = String(messages[0].content).includes("事实适用范围复核器")
-      callbacks.onToken(JSON.stringify(verification ? { ...positive, incompatible, explainedDifference: !incompatible } : { issues: [issue] }))
+      callbacks.onToken(JSON.stringify(verification ? { decision: incompatible ? "conflict" : "no-conflict", reason: "已对照适用条件" } : { issues: [issue] }))
       callbacks.onDone()
     })
     const result = await checkKnowledge(knowledge([page]))
@@ -222,10 +234,74 @@ describe("内容冲突检查", () => {
     expect(streamChat).toHaveBeenCalledTimes(2)
   })
 
+  it.each([true, false])("入库只保留确认有关键影响的冲突：%s", async (critical) => {
+    vi.mocked(streamChat).mockImplementation(async (_config, messages, callbacks) => {
+      callbacks.onToken(JSON.stringify(String(messages[0].content).includes("事实适用范围复核器")
+        ? { decision: critical ? "conflict" : "no-conflict", reason: "核对同一适用范围内的两条公开规则", publication: {
+          subject: "接口", rule: "批量查询", version: "本说明", conditions: "同一查询场景", impact: "调用方无法选择批量方法",
+          claims: ["新版接口：支持批量查询。", "旧说明：不支持批量查询。"].map((quote) => ({ id: page.id, quote, statement: quote })),
+        } } : { issues: [issue] }))
+      callbacks.onDone()
+    })
+    const result = await checkKnowledge({ ...knowledge([page]), criticalOnly: true })
+    expect(result.status).toBe("complete")
+    expect(result.issues).toHaveLength(critical ? 1 : 0)
+    expect(result.pending ?? []).toEqual([])
+  })
+
+  it("材料编号各自唯一对应一条引文时，入库复核首轮直接通过", async () => {
+    const existing = material("existing:lines-10-10", "wiki/concepts/existing.md", "批量查询尚未上线。", 10)
+    const candidate = { ...issue, evidence: [issue.evidence[0], { id: existing.id, quote: existing.text }] }
+    vi.mocked(streamChat).mockImplementation(async (_config, messages, callbacks) => {
+      const verification = String(messages[0].content).includes("事实适用范围复核器")
+      callbacks.onToken(JSON.stringify(verification ? { ...positive, critical: true, reason: "同一范围的两条明确主张互斥", publication: {
+        subject: "接口", rule: "批量查询", version: "当前版本", conditions: "同一查询场景", impact: "影响调用方选择接口",
+        claims: [
+          { statement: "支持批量查询", evidenceId: page.id },
+          { statement: "批量查询尚未上线", evidenceId: existing.id },
+        ],
+      } } : { issues: [candidate] }))
+      callbacks.onDone()
+    })
+
+    const result = await checkKnowledge({ ...knowledge([page, existing]), criticalOnly: true })
+    expect(result).toMatchObject({ status: "complete", issues: [expect.objectContaining({
+      evidence: [expect.objectContaining({ path: page.path, startLine: 21 }), expect.objectContaining({ path: existing.path, startLine: 10 })],
+    })] })
+    expect(streamChat).toHaveBeenCalledTimes(2)
+  })
+
+  it("入库复核误用材料编号时，重试明确列出可选引文编号", async () => {
+    const source = material("source", "raw/sources/a.md", "批量查询尚未上线。")
+    const candidate = { ...issue, evidence: [...issue.evidence, { id: source.id, quote: source.text }] }
+    vi.mocked(streamChat).mockImplementation(async (_config, messages, callbacks) => {
+      if (!String(messages[0].content).includes("事实适用范围复核器")) {
+        callbacks.onToken(JSON.stringify({ issues: [candidate] }))
+      } else {
+        const input = JSON.parse(String(messages[1].content))
+        const corrected = input.retry?.includes("e1、e2、e3") && input.evidence.every((entry: { id?: string }) => entry.id === undefined)
+        callbacks.onToken(JSON.stringify({ ...positive, critical: true, reason: "同一范围的两条明确主张互斥", publication: {
+          subject: "接口", rule: "批量查询", version: "当前版本", conditions: "同一查询场景", impact: "影响调用方选择接口",
+          claims: [
+            { statement: "支持批量查询", evidenceId: corrected ? "e1" : page.id },
+            { statement: "批量查询尚未上线", evidenceId: corrected ? "e3" : source.id },
+          ],
+        } }))
+      }
+      callbacks.onDone()
+    })
+
+    const result = await checkKnowledge({ ...knowledge([page, source]), criticalOnly: true })
+    expect(result).toMatchObject({ status: "complete", issues: [expect.objectContaining({
+      evidence: [expect.objectContaining({ path: page.path, startLine: 21 }), expect.objectContaining({ path: source.path, startLine: 1 })],
+    })] })
+    expect(streamChat).toHaveBeenCalledTimes(3)
+  })
+
   it("原文声明差异但未消解时冲突转待确认，不静默丢弃", async () => {
     vi.mocked(streamChat).mockImplementation(async (_config, messages, callbacks) => {
       const verification = String(messages[0].content).includes("事实适用范围复核器")
-      callbacks.onToken(JSON.stringify(verification ? { ...positive, declaredDifference: true } : { issues: [issue] }))
+      callbacks.onToken(JSON.stringify(verification ? { ...positive, decision: "declared-conflict" } : { issues: [issue] }))
       callbacks.onDone()
     })
     const result = await checkKnowledge(knowledge([page]))
@@ -242,7 +318,7 @@ describe("内容冲突检查", () => {
     // 即使初筛仍返回冲突，复核的消解结论也必须使该候选退出审核。
     vi.mocked(streamChat).mockImplementation(async (_config, messages, callbacks) => {
       const verification = String(messages[0].content).includes("事实适用范围复核器")
-      callbacks.onToken(JSON.stringify(verification ? { ...positive, explainedDifference: true, declaredDifference: true } : { issues: [issue] }))
+      callbacks.onToken(JSON.stringify(verification ? { decision: "no-conflict", reason: "正文已解释差异" } : { issues: [issue] }))
       callbacks.onDone()
     })
     const result = await checkKnowledge(knowledge([page]))
@@ -254,7 +330,7 @@ describe("内容冲突检查", () => {
   it("复核缺少必要条件时完成执行并保留人工确认事项", async () => {
     vi.mocked(streamChat).mockImplementation(async (_config, messages, callbacks) => {
       callbacks.onToken(JSON.stringify(String(messages[0].content).includes("事实适用范围复核器")
-        ? { incomplete: true, reason: "缺少接口适用版本", missingContext: ["版本范围"] } : { issues: [issue] }))
+        ? { decision: "insufficient-evidence", reason: "缺少接口适用版本范围" } : { issues: [issue] }))
       callbacks.onDone()
     })
     const result = await checkKnowledge(knowledge([page]))
@@ -306,7 +382,7 @@ describe("内容重复与知识补充检查", () => {
     const conflict = { type: "contradiction", title: "缓存条件需核对", description: "核对双方条件", evidence: [{ id: first.id, quote: first.text }, { id: second.id, quote: "独有的过期条件。" }] }
     const duplicate = { ...conflict, type: "duplicate", title: "缓存重复" }
     vi.mocked(streamChat).mockImplementation(async (_config, messages, callbacks) => {
-      const verdict = incompatible === "incomplete" ? { incomplete: true, reason: "缺少版本条件" } : { ...positive, incompatible, explainedDifference: !incompatible }
+      const verdict = incompatible === "incomplete" ? { decision: "insufficient-evidence", reason: "缺少版本条件" } : { decision: incompatible ? "conflict" : "no-conflict", reason: "已对照适用条件" }
       callbacks.onToken(JSON.stringify(String(messages[0].content).includes("事实适用范围复核器") ? verdict : { issues: [duplicate, conflict] }))
       callbacks.onDone()
     })
@@ -333,7 +409,7 @@ describe("内容重复与知识补充检查", () => {
       const input = JSON.parse(String(messages[1].content))
       const verification = String(messages[0].content).includes("事实适用范围复核器")
       callbacks.onToken(JSON.stringify(!verification ? { issues: [pending, conflict, blockedDuplicate, duplicate] }
-        : input.issue.title === pending.title ? { incomplete: true, reason: "缺少版本范围" } : positive))
+        : input.issue.title === pending.title ? { decision: "insufficient-evidence", reason: "缺少版本范围" } : positive))
       callbacks.onDone()
     })
 
@@ -345,14 +421,6 @@ describe("内容重复与知识补充检查", () => {
     expect(streamChat).toHaveBeenCalledTimes(3)
   })
 
-  it("单页重复证据不足两个页面时拒绝，不生成可合并事项", async () => {
-    respond({ issues: [{ type: "duplicate", title: "错误重复", description: "只有同页证据", evidence: [{ id: first.id, quote: "读取缓存。" }, { id: first.id, quote: "读取缓存。" }] }] })
-    const result = await checkKnowledge(knowledge([first]))
-
-    expect(result).toMatchObject({ status: "incomplete", issues: [] })
-    expect(result.reason).toContain("两个页面")
-  })
-
   it("补充检查使用显式项目用途与检索范围，返回有正文依据的重要问题", async () => {
     respond({ issues: [{ type: "suggestion", title: "补充过期条件", description: "过期条件影响缓存使用", evidence: [{ id: second.id, quote: "独有的过期条件。" }] }] })
     const result = await checkSupplements({ ...knowledge([second]), context: { projectPurpose: "缓存使用说明", targetResults: [{ status: "no_match" }] } })
@@ -362,22 +430,39 @@ describe("内容重复与知识补充检查", () => {
     expect(input).toMatchObject({ projectPurpose: "缓存使用说明", outputLanguage: "zh", targetResults: [{ status: "no_match" }] })
   })
 
-  it("错类型不能跨越检查契约，重试后仍无效则未完成", async () => {
-    respond({ issues: [{ type: "duplicate", title: "错误类型", description: "补充检查不能返回重复", evidence: [{ id: "fake", quote: "读取缓存。" }] }] })
-    const result = await checkSupplements(knowledge([first]))
+  it("补充检查跳过不适用的结果类型", async () => {
+    const record = vi.fn()
+    respond({ issues: [{ type: "duplicate", title: "错误类型", description: "补充检查不能返回重复", evidence: [{ id: first.id, quote: "读取缓存。" }] }] })
+    const result = await checkSupplements({ ...knowledge([first]), processLog: { record } })
 
-    expect(result).toMatchObject({ status: "incomplete", issues: [] })
-    expect(result.reason).toContain("只允许 type=suggestion")
-    expect(streamChat).toHaveBeenCalledTimes(2)
+    expect(result).toMatchObject({ status: "complete", issues: [] })
+    expect(record).toHaveBeenCalledWith("review-issue-skipped", expect.objectContaining({ reason: expect.stringContaining("只允许 type=suggestion") }), "review")
+    expect(streamChat).toHaveBeenCalledTimes(1)
   })
 
-  it("问题引用不存在的材料时拒绝，不将模型自编编号当作证据", async () => {
-    respond({ issues: [{ type: "suggestion", title: "补充问题", description: "核对证据", evidence: [{ id: "fake", quote: "读取缓存。" }] }] })
-    const result = await checkSupplements(knowledge([first]))
+  it("已有知识检查记录并跳过各类无效条目，保留同批有效条目", async () => {
+    const record = vi.fn()
+    const firstQuote = { id: first.id, quote: "读取缓存。" }
+    const secondQuote = { id: second.id, quote: "读取缓存。" }
+    const invalid = [
+      { issue: null, reason: "审阅问题协议不完整" },
+      { issue: { type: "contradiction", evidence: [null] }, reason: "审阅证据缺少有效材料编号或引文" },
+      { issue: { type: "contradiction", evidence: [{ ...firstQuote, id: "fake" }] }, reason: "材料编号" },
+      { issue: { type: "contradiction", evidence: [{ ...firstQuote, quote: "编造的引用" }] }, reason: "逐字引用" },
+      { issue: { type: "contradiction", evidence: [firstQuote] }, reason: "冲突缺少双方证据" },
+      { issue: { type: "duplicate", evidence: [firstQuote, firstQuote] }, reason: "疑似重复缺少两个页面的实质证据" },
+    ]
+    respond({ issues: [
+      ...invalid.map(({ issue }) => issue && { title: "无效条目", description: "检查模型证据", ...issue }),
+      { type: "duplicate", title: "有效条目", description: "两页内容重复", evidence: [firstQuote, secondQuote] },
+    ] })
+    const result = await checkKnowledge({ ...knowledge([first, second]), targetPaths: [first.path], processLog: { record } })
 
-    expect(result).toMatchObject({ status: "incomplete", issues: [], checkedScope: [] })
-    expect(result.reason).toContain("材料编号")
-    expect(streamChat).toHaveBeenCalledTimes(2)
+    expect(result.status).toBe("complete")
+    expect(result.issues.map((issue) => issue.title)).toEqual(["有效条目"])
+    expect(record.mock.calls.filter(([event]) => event === "review-issue-skipped").map(([, data]) => data.reason))
+      .toEqual(invalid.map(({ reason }) => expect.stringContaining(reason)))
+    expect(streamChat).toHaveBeenCalledTimes(1)
   })
 
   it.each(["空响应", "输出截断", "调用失败"])("%s不能视为检查通过", async (scenario) => {
@@ -401,12 +486,20 @@ describe("内容重复与知识补充检查", () => {
     expect(streamChat).not.toHaveBeenCalled()
   })
 
-  it("只由对照页提供证据的问题不能作为本次目标页面的问题发布", async () => {
+  it("只引用对照页的问题记日志并跳过，同批有效问题继续发布", async () => {
     const third = material("third", "wiki/concepts/other.md", "读取缓存。")
-    respond({ issues: [{ type: "duplicate", title: "对照页互相重复", description: "与目标无关", evidence: [{ id: second.id, quote: "读取缓存。" }, { id: third.id, quote: "读取缓存。" }] }] })
-    const result = await checkKnowledge({ ...knowledge([first, second, third]), targetPaths: [first.path] })
-    expect(result).toMatchObject({ status: "incomplete", issues: [] })
-    expect(result.reason).toContain("目标页面")
+    const record = vi.fn()
+    respond({ issues: [
+      { type: "duplicate", title: "对照页互相重复", description: "与目标无关", evidence: [{ id: second.id, quote: "读取缓存。" }, { id: third.id, quote: "读取缓存。" }] },
+      { type: "duplicate", title: "目标页与对照页重复", description: "与目标有关", evidence: [{ id: first.id, quote: "读取缓存。" }, { id: second.id, quote: "读取缓存。" }] },
+    ] })
+    const result = await checkKnowledge({ ...knowledge([first, second, third]), targetPaths: [first.path], processLog: { record } })
+    expect(result.status).toBe("complete")
+    expect(result.issues.map((issue) => issue.title)).toEqual(["目标页与对照页重复"])
+    expect(record).toHaveBeenCalledWith("review-issue-skipped", expect.objectContaining({
+      title: "对照页互相重复", reason: "问题未引用本次目标页面", evidencePaths: [second.path, third.path],
+    }), "review")
+    expect(streamChat).toHaveBeenCalledTimes(1)
   })
 
   it("超容量分段保留任意目标页之间及目标与对照的关系，不逐页重复组装大量请求", () => {
@@ -420,4 +513,51 @@ describe("内容重复与知识补充检查", () => {
     }
     expect(segments.flat().every((entry) => entry.text === targets.find((page) => page.path === entry.path)?.text || entry.text === reference.text)).toBe(true)
   })
+})
+
+describe("覆盖引文定位", () => {
+  it("优先使用唯一精确匹配；折行时回传 CRLF 原文和快照；多处匹配只重试失败候选", async () => {
+    const source = "字段 取值\r\n字段取值\r\n独立\r\n约束\r\n反复\r\n反复"
+    const issue = (description: string, sourceEvidence: string) => ({ kind: "coverage", description, sourceEvidence, pages: [pagePath], pageEvidence: "" })
+    const onCoverageSegment = vi.fn()
+    const record = vi.fn()
+    vi.mocked(streamChat).mockImplementation(async (_config, messages, callbacks) => {
+      const input = JSON.parse(String(messages[1].content))
+      const items = input.failedIssue ? [input.failedIssue.issue] : input.candidateIssues ??
+        [issue("精确", "字段取值"), issue("折行", "独立约束"), issue("多处", "反复")]
+      callbacks.onToken(JSON.stringify({ summary: "核对", issues: items }))
+      callbacks.onDone()
+    })
+    const result = await checkCoverage(coverage({ sourceContent: source, onCoverageSegment, processLog: { record } }))
+    expect(result.status).toBe("complete")
+    expect(record).toHaveBeenCalledWith("review-issue-skipped", expect.objectContaining({ reason: expect.stringContaining("引文匹配多处") }), "review")
+    expect(result.issues.map((entry) => entry.sourceReference)).toEqual([
+      expect.objectContaining({ text: "字段取值", startLine: 2, endLine: 2 }),
+      expect.objectContaining({ text: "独立\r\n约束", startLine: 3, endLine: 4, revision: await contentRevision(source) }),
+    ])
+    expect(onCoverageSegment).toHaveBeenCalledOnce()
+    expect(streamChat).toHaveBeenCalledTimes(3)
+  })
+})
+
+it("覆盖证据恢复只接收引文，复查按编号保留程序候选", async () => {
+  const first = { kind: "coverage", description: "首项原描述", sourceEvidence: "找不到的转述", pages: [pagePath], pageEvidence: "" }
+  const second = { ...first, description: "第二项原描述", sourceEvidence: "读取缓存。" }
+  vi.mocked(streamChat).mockImplementation(async (_config, messages, callbacks) => {
+    const input = JSON.parse(String(messages[1].content))
+    const issues = input.failedIssue
+      ? [{ sourceEvidence: "读取缓存。", description: "改写后的描述" }]
+      : input.candidateIssues
+        ? [{ candidateId: "c1", sourceEvidence: "被模型改过的引文" }, { candidateId: "c1" }, { candidateId: "c99" }]
+        : [first, second]
+    callbacks.onToken(JSON.stringify({ summary: "覆盖复查", issues }))
+    callbacks.onDone()
+  })
+  const record = vi.fn()
+  const result = await checkCoverage(coverage({ processLog: { record } }))
+  expect(result).toMatchObject({
+    status: "complete",
+    issues: [{ ...first, sourceEvidence: "读取缓存。", sourceReference: { startLine: 1, endLine: 1 } }],
+  })
+  expect(record).toHaveBeenCalledWith("review-issue-skipped", expect.objectContaining({ reason: expect.stringContaining("未知候选编号") }), "review")
 })

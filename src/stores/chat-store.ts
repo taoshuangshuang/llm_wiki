@@ -68,8 +68,6 @@ interface ChatState {
   isStreaming: boolean
   streamingContent: string
   conversationStreams: Record<string, ConversationStream>
-  mode: "chat" | "ingest"
-  ingestSource: string | null
   maxHistoryMessages: number
   useWebSearch: boolean
   useAnyTxtSearch: boolean
@@ -96,8 +94,6 @@ interface ChatState {
   setStreamEvents: (conversationId: string, events: ChatAgentEvent[] | ((previous: ChatAgentEvent[]) => ChatAgentEvent[])) => void
   finalizeStream: (content: string, references?: MessageReference[], agentSteps?: ChatAgentStep[], userInputRequest?: ChatUserInputRequest, agentFileChanges?: ChatAgentFileChange[]) => void
   finalizeStreamForConversation: (conversationId: string, content: string, references?: MessageReference[], agentSteps?: ChatAgentStep[], userInputRequest?: ChatUserInputRequest, agentFileChanges?: ChatAgentFileChange[]) => void
-  setMode: (mode: ChatState["mode"]) => void
-  setIngestSource: (path: string | null) => void
   clearMessages: () => void
   setMaxHistoryMessages: (n: number) => void
   setUseWebSearch: (enabled: boolean) => void
@@ -147,8 +143,6 @@ export const useChatStore = create<ChatState>((set, get) => ({
   isStreaming: false,
   streamingContent: "",
   conversationStreams: {},
-  mode: "chat",
-  ingestSource: null,
   maxHistoryMessages: 10,
   useWebSearch: false,
   useAnyTxtSearch: false,
@@ -349,9 +343,6 @@ export const useChatStore = create<ChatState>((set, get) => ({
       }
     }),
 
-  setMode: (mode) => set({ mode }),
-
-  setIngestSource: (ingestSource) => set({ ingestSource }),
 
   clearMessages: () =>
     set((state) => ({

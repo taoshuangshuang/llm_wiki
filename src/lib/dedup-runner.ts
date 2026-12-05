@@ -15,6 +15,7 @@ import {
 } from "@/lib/dedup_embedding"
 import { loadEmbeddingConfig } from "@/lib/project-store"
 import { normalizePath } from "@/lib/path-utils"
+import { withProjectLock } from "@/lib/project-mutex"
 import type { EmbeddingConfig, LlmConfig } from "@/stores/wiki-store"
 import type { FileNode } from "@/types/wiki"
 
@@ -138,15 +139,10 @@ export async function loadAllWikiPages(
   projectPath: string,
 ): Promise<{ path: string; content: string }[]> {
   const pp = normalizePath(projectPath)
-  const tree = await listDirectory(pp)
+  const tree = await listDirectory(`${pp}/wiki`)
   const out: { path: string; content: string }[] = []
   for (const node of walkMd(tree, "wiki")) {
-    try {
-      const content = await readFile(node.path)
-      out.push({ path: toWikiRelative(pp, node.path), content })
-    } catch {
-      // ignore
-    }
+    out.push({ path: toWikiRelative(pp, node.path), content: await readFile(node.path) })
   }
   return out
 }
@@ -358,10 +354,8 @@ function isEmbeddingCoverageError(err: unknown): boolean {
  *      dedup-<timestamp>/
  *   4. Write canonical content
  *   5. Apply cross-reference rewrites
- *   6. Delete merged-away files
- *   7. Apply index.md rewrite (separate pass — index isn't in
- *      otherWikiPages because removing references is a different
- *      operation than slug-rewriting them)
+ *   6. Apply index.md rewrite
+ *   7. Delete merged-away files after all references are updated
  */
 export async function executeMerge(
   projectPath: string,
@@ -374,30 +368,24 @@ export async function executeMerge(
 
   // 1. Resolve each group slug to its actual on-disk path + content
   const allPages = await loadAllWikiPages(pp)
-  const pathBySlug = new Map<string, string>()
-  for (const p of allPages) {
-    const base = p.path.split("/").pop() ?? ""
-    if (base.endsWith(".md")) {
-      pathBySlug.set(base.slice(0, -3), p.path)
-    }
+  const pagesBySlug = new Map<string, typeof allPages>()
+  for (const page of allPages) {
+    const slug = page.path.split("/").pop()!.slice(0, -3)
+    const peers = pagesBySlug.get(slug) ?? []
+    peers.push(page)
+    pagesBySlug.set(slug, peers)
   }
   const groupPages: { slug: string; path: string; content: string }[] = []
   for (const slug of group.slugs) {
-    const relPath = pathBySlug.get(slug)
-    if (!relPath) {
-      throw new Error(
-        `Slug "${slug}" not found on disk — was the page deleted between detection and merge?`,
-      )
-    }
-    const page = allPages.find((p) => p.path === relPath)
-    if (!page) {
-      throw new Error(`Internal: page lookup miss for ${relPath}`)
-    }
-    groupPages.push({ slug, path: relPath, content: page.content })
+    const pages = pagesBySlug.get(slug)
+    if (!pages?.length) throw new Error(`合并页已不存在：${slug}`)
+    if (pages.length !== 1) throw new Error(`存在多个同名候选，请先消歧：${slug}`)
+    groupPages.push({ slug, ...pages[0] })
   }
 
   const groupPaths = new Set(groupPages.map((p) => p.path))
-  const otherPages = allPages.filter((p) => !groupPaths.has(p.path))
+  const indexEntry = allPages.find((page) => page.path === "wiki/index.md")
+  const otherPages = allPages.filter((page) => !groupPaths.has(page.path) && page !== indexEntry)
 
   // 完整合并正文按实际输入后的剩余容量生成，截断时在写入和删除前停止。
   const llm = buildDedupLlmCall(llmConfig)
@@ -411,46 +399,34 @@ export async function executeMerge(
     { signal: options.signal },
   )
 
-  // 2. Snapshot backup before any writes. If a write fails partway
-  //    through, the user has the pre-merge state intact in
-  //    .llm-wiki/page-history/.
-  const stamp = new Date().toISOString().replace(/[:.]/g, "-")
-  const backupDir = `${pp}/.llm-wiki/page-history/dedup-${stamp}`
-  for (const b of result.backup) {
-    const sanitized = b.path.replace(/[/\\]/g, "_")
-    await writeFile(`${backupDir}/${sanitized}`, b.content)
-  }
-
-  // 3. Write canonical
-  await writeFile(`${pp}/${result.canonicalPath}`, result.canonicalContent)
-
-  // 4. Apply rewrites
-  for (const r of result.rewrites) {
-    await writeFile(`${pp}/${r.path}`, r.newContent)
-  }
-
-  // 5. Delete merged-away pages
-  for (const dead of result.pagesToDelete) {
-    try {
-      await deleteFile(`${pp}/${dead}`)
-    } catch (err) {
-      // Surface as a warning — backup is still safe.
-      console.warn(`[dedup] failed to delete ${dead}: ${err}`)
-    }
-  }
-
-  // 6. Rewrite index.md to drop merged-away entries.
-  const indexPath = `${pp}/wiki/index.md`
-  const indexEntry = allPages.find((p) => p.path === "wiki/index.md")
   if (indexEntry) {
-    const removed = new Set(
-      group.slugs.filter((s) => s !== canonicalSlug),
-    )
-    const rewritten = rewriteIndexMd(indexEntry.content, removed)
-    if (rewritten !== indexEntry.content) {
-      await writeFile(indexPath, rewritten)
+    const removed = new Set(group.slugs.filter((slug) => slug !== canonicalSlug))
+    const newContent = rewriteIndexMd(indexEntry.content, removed)
+    if (newContent !== indexEntry.content) {
+      result.backup.push(indexEntry)
+      result.rewrites.push({ path: indexEntry.path, newContent })
     }
   }
+
+  await withProjectLock(pp, async () => {
+    options.signal?.throwIfAborted()
+    for (const { path, content } of result.backup) {
+      if (await readFile(`${pp}/${path}`) !== content) throw new Error(`页面在合并期间已变化：${path}`)
+    }
+    const stamp = new Date().toISOString().replace(/[:.]/g, "-")
+    const backupDir = `${pp}/.llm-wiki/page-history/dedup-${stamp}`
+    for (const page of result.backup) {
+      const sanitized = page.path.replace(/[/\\]/g, "_")
+      await writeFile(`${backupDir}/${sanitized}`, page.content)
+    }
+    await writeFile(`${pp}/${result.canonicalPath}`, result.canonicalContent)
+    for (const { path, newContent } of result.rewrites) await writeFile(`${pp}/${path}`, newContent)
+    for (const path of result.pagesToDelete) {
+      const previous = result.backup.find((page) => page.path === path)
+      if (await readFile(`${pp}/${path}`) !== previous?.content) throw new Error(`页面在合并期间已变化：${path}`)
+      await deleteFile(`${pp}/${path}`)
+    }
+  })
 
   return result
 }

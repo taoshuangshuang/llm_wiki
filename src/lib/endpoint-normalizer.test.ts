@@ -185,3 +185,9 @@ describe("normalizeEndpoint — URL well-formedness catches", () => {
     expect(r.warning).toBeUndefined()
   })
 })
+
+it("OpenAI Responses 接受完整请求 URL 并保存通道基址", () => {
+  expect(normalizeEndpoint("https://gateway.example/v1/responses/", "openai_responses")).toMatchObject({
+    normalized: "https://gateway.example/v1", changed: true,
+  })
+})

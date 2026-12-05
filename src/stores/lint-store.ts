@@ -1,31 +1,14 @@
 import { create } from "zustand"
 import type { LintResult } from "@/lib/lint"
 
-export interface LintItem {
+export interface LintItem extends LintResult {
   id: string
-  type: LintResult["type"]
-  severity: LintResult["severity"]
-  page: string
-  detail: string
-  affectedPages?: string[]
-  brokenTarget?: string
-  suggestedTarget?: string
-  suggestedSource?: string
-  reviewItem?: LintResult["reviewItem"]
   createdAt: number
 }
 
 function lintResultToItem(result: LintResult): LintItem {
   return {
-    type: result.type,
-    severity: result.severity,
-    page: result.page,
-    detail: result.detail,
-    affectedPages: result.affectedPages,
-    brokenTarget: result.brokenTarget,
-    suggestedTarget: result.suggestedTarget,
-    suggestedSource: result.suggestedSource,
-    reviewItem: result.reviewItem,
+    ...result,
     id: `lint-${++counter}`,
     createdAt: Date.now(),
   }
@@ -44,6 +27,7 @@ function syncCounterFromItems(items: readonly LintItem[]): void {
 
 /** 语义事项按审阅身份保持卡片稳定，结构问题按输入输出身份匹配。 */
 function lintResultKey(result: LintResult): string {
+  if (result.type === "long-page") return JSON.stringify([result.type, result.page])
   return result.reviewItem?.id
     ? `semantic:${result.reviewItem.id}`
     : result.type === "broken-link" && result.brokenTarget

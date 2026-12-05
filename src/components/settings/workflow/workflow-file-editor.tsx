@@ -52,7 +52,7 @@ export function WorkflowFileEditor({ file, value, error, busy, onChange, onSave,
         <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
           <div className="flex gap-2"><Button size="sm" variant="outline" disabled={busy} onClick={onReload}>重新读取（替换草稿）</Button>
             {value.defaultContent !== undefined && <Button size="sm" variant="outline" disabled={busy} onClick={() => onChange(value.defaultContent!)}>恢复默认值到草稿</Button>}</div>
-          <Button size="sm" disabled={busy || (value.expected !== null && !dirty)} onClick={onSave}>保存当前文件</Button>
+          <Button size="sm" disabled={busy || (value.expected !== null && !dirty && !value.mergedLegacyRules)} onClick={onSave}>保存当前文件</Button>
         </div>
       </div>
     </details> : !error && <p className="mt-3 text-sm text-muted-foreground">正在读取配置…</p>}

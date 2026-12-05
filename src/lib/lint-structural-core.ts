@@ -4,16 +4,19 @@ export interface StructuralLintPage {
   title: string
   outlinks: string[]
   tokens: string[]
+  splitSuggestion?: { bodyCharCount: number; detail: string }
+  skipLinkChecks?: boolean
 }
 
 export interface StructuralLintFinding {
-  type: "orphan" | "broken-link" | "no-outlinks"
+  type: "orphan" | "broken-link" | "no-outlinks" | "long-page"
   severity: "warning" | "info"
   page: string
   detail: string
   brokenTarget?: string
   suggestedTarget?: string
   suggestedSource?: string
+  bodyCharCount?: number
 }
 
 export interface StructuralLintConfig {
@@ -110,6 +113,7 @@ export function computeStructuralLint(
   const fragmentIndex = new Map<string, number[]>()
 
   pages.forEach((page, index) => {
+    if (page.skipLinkChecks) return
     const basename = fileName(page.shortName).replace(/\.md$/i, "")
     slugMap.set(normalizeTarget(page.slug), index)
     slugMap.set(normalizeTarget(basename), index)
@@ -130,6 +134,7 @@ export function computeStructuralLint(
   }
   const inboundCounts = new Map<number, number>()
   for (const page of pages) {
+    if (page.skipLinkChecks) continue
     for (const link of page.outlinks) {
       const target = linkedPage(link)
       if (target !== undefined) inboundCounts.set(target, (inboundCounts.get(target) ?? 0) + 1)
@@ -191,10 +196,12 @@ export function computeStructuralLint(
   pages.forEach((page, pageIndex) => {
     // Ignore entries are slugs/paths. Do not match a bare basename against
     // every nested page with that name ("foo" must not hide "archive/foo").
-    const pageKeys = [page.slug, page.shortName]
-      .map(normalizeTarget)
-    const ignored = pageKeys.some((key) => ignoredPages.has(key))
-    if (!ignored && !config.ignoreOrphan && !inboundCounts.has(pageIndex)) {
+    const ignored = [page.slug, page.shortName].some((key) => ignoredPages.has(normalizeTarget(key)))
+    if (!ignored && page.splitSuggestion) {
+      results.push({ type: "long-page", severity: "info", page: page.shortName, ...page.splitSuggestion })
+    }
+    const skipLinkChecks = ignored || page.skipLinkChecks
+    if (!skipLinkChecks && !config.ignoreOrphan && !inboundCounts.has(pageIndex)) {
       results.push({
         type: "orphan",
         severity: "info",
@@ -203,17 +210,17 @@ export function computeStructuralLint(
         suggestedSource: relatedCandidate(pageIndex, "source")?.shortName,
       })
     }
-    if (!ignored && !config.ignoreNoOutlinks && page.outlinks.length === 0) {
+    if (!skipLinkChecks && !config.ignoreNoOutlinks && page.outlinks.length === 0) {
       results.push({
         type: "no-outlinks",
         severity: "info",
         page: page.shortName,
-        detail: "This page has no [[wikilink]] references to other pages.",
+        detail: "This page has no outgoing page references.",
         suggestedTarget: relatedCandidate(pageIndex, "target")?.shortName,
       })
     }
     const brokenPages = new Set<string>()
-    for (const link of ignored ? [] : new Set(page.outlinks)) {
+    for (const link of skipLinkChecks ? [] : new Set(page.outlinks)) {
       if (link.startsWith("#") || linkedPage(link) !== undefined) continue
       // 章节部分不影响页面是否存在；同页多个章节链接只报一次，修复建议也只针对页面。
       const target = link.split("#")[0].trim()

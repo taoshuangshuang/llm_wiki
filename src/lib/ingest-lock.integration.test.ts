@@ -1,9 +1,11 @@
+import { referenceContextFromFiles } from "@/test-helpers/reference-context"
 /** 用可控模型等待验证项目锁释放和并发编辑保护，不依赖真实模型耗时。 */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { createTempProject, fileExists, readFileRaw, realFs, writeFileRaw } from "@/test-helpers/fs-temp"
 import { createDeferred, flushIO } from "@/test-helpers/deferred"
 import { ingestStage } from "@/test-helpers/ingest-stage"
 
+vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn(async (command: string, args) => command === "wiki_reference_context" ? referenceContextFromFiles(args) : undefined) }))
 vi.mock("@/commands/fs", () => realFs)
 vi.mock("./evidence-retrieval", () => ({ retrieveEvidence: vi.fn() }))
 vi.mock("./llm-client", () => ({ streamChat: vi.fn() }))
@@ -290,11 +292,8 @@ describe("自动入库的项目锁", () => {
 
   it("其他来源可召回已落盘但尚未完成向量索引的页面", async () => {
     vi.mocked(retrieveEvidence).mockResolvedValue({ status: "completed", evidence: [{ path: target }], relations: [], targetResults: [], execution: { warnings: [] } } as unknown as Awaited<ReturnType<typeof retrieveEvidence>>)
-    const config = { ...useWikiStore.getState().embeddingConfig, enabled: true, model: "test", endpoint: "http://embedding.invalid" }
-    const first = new IngestSemanticRecall(project.path, config, () => {})
-    first.remember(target, original)
-    const second = new IngestSemanticRecall(project.path, config, () => {})
-    expect(await second.find("Related evidence", [target])).toEqual([target])
+    const recall = new IngestSemanticRecall(project.path, () => {})
+    expect(await recall.find("Related evidence", [target])).toEqual([target])
     expect(vi.mocked(retrieveEvidence).mock.calls[0][0]).toEqual(expect.objectContaining({ projectPath: project.path, scene: "ingest" }))
   })
 })

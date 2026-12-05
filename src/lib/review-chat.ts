@@ -39,7 +39,6 @@ export function openReviewConversation(projectPath: string, item: ReviewItem): s
       : conversation),
   }))
   useChatStore.getState().setActiveConversation(conversationId)
-  useChatStore.getState().setMode("chat")
   useChatStore.getState().setSelectedContextFiles([
     ...new Set([...reviewContextFiles(root, context), ...(existing?.contextFiles ?? [])]),
   ])

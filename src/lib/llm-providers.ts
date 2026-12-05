@@ -8,6 +8,7 @@ import {
 import {
   isAdaptiveAnthropicModel,
   isBigModelGlm53,
+  isDeepSeekV4Model,
   isGeminiThinkingLevelModel,
   isOpenRouterEndpoint,
   normalizeReasoningForProvider,
@@ -56,7 +57,13 @@ export interface ChatMessage {
  * `max_tokens` → `maxOutputTokens`, etc.). Missing fields are left
  * unset; providers keep their existing defaults.
  */
+export interface StructuredOutputSchema {
+  name: string
+  schema: Readonly<Record<string, unknown>>
+}
+
 export interface RequestOverrides {
+  structuredOutput?: StructuredOutputSchema
   temperature?: number
   top_p?: number
   top_k?: number
@@ -337,8 +344,68 @@ function buildOpenAiBody(
   return { messages: translated, stream: streaming, ...stripWireAgnosticOverrides(overrides) }
 }
 
-function stripWireAgnosticOverrides(overrides?: RequestOverrides): Omit<RequestOverrides, "reasoning"> {
-  const { reasoning: _reasoning, ...rest } = overrides ?? {}
+function buildOpenAiResponsesBody(
+  config: LlmConfig,
+  messages: ChatMessage[],
+  overrides: RequestOverrides | undefined,
+  streaming: boolean,
+): Record<string, unknown> {
+  const { max_tokens, temperature, top_p } = overrides ?? {}
+  const reasoning = effectiveReasoning(config, overrides)
+  const body: Record<string, unknown> = {
+    model: config.model,
+    input: messages.map(({ role, content }) => ({
+      role,
+      content: typeof content === "string" ? content : content.map((block) => {
+        if (block.type === "text") {
+          return { type: role === "assistant" ? "output_text" : "input_text", text: block.text }
+        }
+        return { type: "input_image", image_url: `data:${block.mediaType};base64,${block.dataBase64}`, detail: "auto" }
+      }),
+    })),
+    stream: streaming,
+    store: false,
+    ...(max_tokens === undefined ? {} : { max_output_tokens: max_tokens }),
+    ...(temperature === undefined ? {} : { temperature }),
+    ...(top_p === undefined ? {} : { top_p }),
+  }
+  if (reasoning.mode !== "auto" && reasoning.mode !== "custom") {
+    const effort = reasoning.mode === "off" ? "none" : reasoning.mode === "max" ? "xhigh" : reasoning.mode
+    body.reasoning = { effort }
+    if (reasoning.mode !== "off") {
+      delete body.temperature
+      delete body.top_p
+    }
+  }
+  if (supportsStrictJsonSchema(config) && overrides?.structuredOutput) {
+    body.text = { format: { type: "json_schema", ...overrides.structuredOutput, strict: true } }
+  }
+  return body
+}
+
+function parseOpenAiResponsesLine(line: string): string | null {
+  if (!line.startsWith("data:")) return null
+  try {
+    const event = JSON.parse(line.slice(5))
+    return event?.type === "response.output_text.delta" && typeof event.delta === "string" ? event.delta : null
+  } catch {
+    return null
+  }
+}
+
+function parseOpenAiResponsesPayload(payload: unknown): string {
+  const response = payload as { output?: Array<{ type: string; content?: unknown }> } | null
+  if (!Array.isArray(response?.output)) return ""
+  return response.output
+    .filter((item) => item?.type === "message")
+    .map((item) => Array.isArray(item.content)
+      ? item.content.map((part) => part?.type === "output_text" && typeof part.text === "string" ? part.text : "").join("")
+      : "")
+    .join("")
+}
+
+function stripWireAgnosticOverrides(overrides?: RequestOverrides): Omit<RequestOverrides, "reasoning" | "structuredOutput"> {
+  const { reasoning: _reasoning, structuredOutput: _structuredOutput, ...rest } = overrides ?? {}
   return rest
 }
 
@@ -347,14 +414,6 @@ function effectiveReasoning(config: LlmConfig, overrides?: RequestOverrides): Re
     config,
     overrides?.reasoning ?? config.reasoning ?? { mode: "auto" },
   )
-}
-
-function isDeepSeekEndpoint(config: LlmConfig): boolean {
-  return /api\.deepseek\.(?:com|cn)(?:[:/]|$)/i.test(config.customEndpoint)
-}
-
-function supportsDeepSeekThinkingParam(config: LlmConfig): boolean {
-  return /deepseek[-_]?v4/i.test(config.model)
 }
 
 function isKimiEndpoint(config: LlmConfig): boolean {
@@ -461,6 +520,12 @@ function buildOpenAiCompatibleBody(
     stripWireAgnosticOverrides(overrides),
     streaming,
   )
+  if (supportsStrictJsonSchema(config) && overrides?.structuredOutput) {
+    body.response_format = {
+      type: "json_schema",
+      json_schema: { ...overrides.structuredOutput, strict: true },
+    }
+  }
   adaptOpenAiStrictCompletionBody(config, body)
   adaptKimiBody(config, body)
   adaptXiaomiMimoBody(config, body, reasoning)
@@ -480,20 +545,16 @@ function buildOpenAiCompatibleBody(
     return body
   }
 
-  if (isDeepSeekEndpoint(config)) {
+  if (config.provider === "custom" && isDeepSeekV4Model(config.model)) {
     // DeepSeek V4 thinking mode. `thinking.type=disabled` is the most
     // important path for ingestion/rewrite tasks: it prevents the model
     // from spending the whole response on `reasoning_content` with no
     // final `content`.
-    if (supportsDeepSeekThinkingParam(config)) {
-      if (reasoning.mode === "off") {
-        body.thinking = { type: "disabled" }
-      } else if (reasoning.mode !== "auto") {
-        body.thinking = { type: "enabled" }
-        if (reasoning.mode === "high" || reasoning.mode === "max") {
-          body.reasoning_effort = reasoning.mode
-        }
-      }
+    if (reasoning.mode === "off") {
+      body.thinking = { type: "disabled" }
+    } else if (reasoning.mode === "high" || reasoning.mode === "max") {
+      body.thinking = { type: "enabled" }
+      body.reasoning_effort = reasoning.mode
     }
     return body
   }
@@ -630,6 +691,10 @@ function buildAnthropicBodyWithReasoning(
   streaming = true,
 ): Record<string, unknown> {
   const body = buildAnthropicBody(messages, overrides, streaming)
+  const format = supportsStrictJsonSchema(config) && overrides?.structuredOutput
+    ? { type: "json_schema", schema: overrides.structuredOutput.schema }
+    : undefined
+  if (format) body.output_config = { format }
   const reasoning = effectiveReasoning(config, overrides)
   if (reasoning.mode === "auto") return body
   if (reasoning.mode === "off") {
@@ -645,7 +710,7 @@ function buildAnthropicBodyWithReasoning(
       : reasoning.mode === "max"
         ? "max"
         : reasoning.mode
-    body.output_config = { effort }
+    body.output_config = { effort, ...(format ? { format } : {}) }
     delete body.temperature
     delete body.top_p
     delete body.top_k
@@ -910,10 +975,15 @@ function buildGoogleBody(
   }
 }
 
-/** 未指定输入时沿用回答预留区；有完整文本输入时使用实际剩余容量，统一最多 16,384 tokens。 */
+/** 未指定输入时沿用回答预留区；有完整文本输入时使用实际剩余容量，统一最多 65,536 tokens。 */
 export function deriveAnthropicMaxTokens(maxContextSize: number | undefined, inputChars?: number): number {
   const { maxCtx, responseReserve } = computeContextBudget(maxContextSize)
   return requireRemainingOutputTokens(maxContextSize, inputChars ?? maxCtx - responseReserve)
+}
+
+export function supportsStrictJsonSchema(config: LlmConfig): boolean {
+  return config.strictJsonSchema === true &&
+    config.provider !== "google" && config.provider !== "claude-code" && config.provider !== "codex-cli"
 }
 
 export function getProviderConfig(config: LlmConfig): ProviderConfig {
@@ -1068,11 +1138,27 @@ export function getProviderConfig(config: LlmConfig): ProviderConfig {
       )
 
     case "custom": {
-      // Custom endpoints can speak either OpenAI's /chat/completions
-      // wire or Anthropic's /v1/messages wire. The field `apiMode` on
+      // Custom endpoints use OpenAI Chat Completions, OpenAI Responses,
+      // or Anthropic Messages. The field `apiMode` on
       // the config picks which. Default (missing) = chat_completions
       // so pre-0.3.7 configs keep working unchanged.
       const mode = config.apiMode ?? "chat_completions"
+      if (mode === "openai_responses") {
+        const base = customEndpoint.replace(/\/+$/, "")
+        const url = /\/responses$/i.test(base) ? base : `${base}/responses`
+        return {
+          url,
+          headers: mergeLlmRequestHeaders(config.customHeaders, {
+            "Content-Type": JSON_CONTENT_TYPE,
+            ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}),
+            ...(isLocalOrPrivateHttpEndpoint(url) ? localLlmOriginHeader() : {}),
+          }),
+          buildBody: (messages, overrides) => buildOpenAiResponsesBody(config, messages, overrides, streaming),
+          parseStream: parseOpenAiResponsesLine,
+          parseResponse: parseOpenAiResponsesPayload,
+          streaming,
+        }
+      }
       if (mode === "anthropic_messages") {
         const url = buildAnthropicUrl(customEndpoint)
         return {

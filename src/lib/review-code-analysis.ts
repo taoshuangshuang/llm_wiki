@@ -1,4 +1,4 @@
-/** 已有冲突复用自动核验能力，跨视图保持执行并按项目保存结果。 */
+/** 从审阅项手动核验源码，跨视图保持执行并按项目保存结果。 */
 import type { ReviewItem } from "@/stores/review-store"
 import { useReviewStore } from "@/stores/review-store"
 import { useWikiStore } from "@/stores/wiki-store"

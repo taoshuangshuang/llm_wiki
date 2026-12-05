@@ -2,9 +2,9 @@
 import { createDirectory, listDirectory, readFile, writeFile } from "@/commands/fs"
 import { checkCoverage } from "./review-checks/coverage"
 import { inspectStructure } from "./review-checks/format"
-import { isReviewContentPath } from "./review-checks/types"
+import { isReviewContentPath, type ReviewCheckLog } from "./review-checks/types"
 import { sourceSummarySlugFromIdentity } from "@/lib/source-identity"
-import type { IngestPrompts } from "@/lib/ingest-prompts"
+import { CASE_ROOT_CAUSE_RULE, type IngestPrompts } from "@/lib/ingest-prompts"
 import type { LlmConfig } from "@/stores/wiki-store"
 import type { ReviewItem } from "@/stores/review-store"
 import type { FileNode } from "@/types/wiki"
@@ -42,6 +42,7 @@ export interface AcceptanceOptions {
   llmConfig: LlmConfig
   prompts: IngestPrompts
   signal?: AbortSignal
+  processLog?: ReviewCheckLog
   onProgress?: (detail: string) => void
   /** 提交后固定的实际落盘内容；审阅模型在锁外运行，避免混入后续任务的修改。 */
   pageSnapshot?: { pages: Record<string, string>; knownPagePaths: string[] }
@@ -82,7 +83,7 @@ async function inspect(options: AcceptanceOptions, round: AcceptanceRound, inclu
   const result = await checkCoverage({
     sourceIdentity: options.sourceIdentity, sourcePath: options.sourcePath, sourceContent: options.sourceContent,
     pages, beforePages: options.beforePages, knownPagePaths, schema: options.schema, purpose: options.purpose,
-    prompt: options.prompts.acceptance, llmConfig: options.llmConfig, signal: options.signal,
+    prompt: `${options.prompts.acceptance}\n\n${CASE_ROOT_CAUSE_RULE}`, llmConfig: options.llmConfig, signal: options.signal, processLog: options.processLog,
     readPage: (path) => readFile(`${options.projectPath}/${path}`), onProgress: options.onProgress,
     coverageChecks: options.coverageChecks, onCoverageStart: options.onCoverageStart, onCoverageSegment: options.onCoverageSegment,
   })

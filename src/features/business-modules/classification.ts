@@ -2,6 +2,7 @@ import { commitIngestPage, contentRevision } from "@/lib/ingest-run"
 import { readFile, writeFile } from "@/commands/fs"
 import { parseFrontmatter } from "@/lib/frontmatter"
 import { streamChat } from "@/lib/llm-client"
+import { supportsStrictJsonSchema, type StructuredOutputSchema } from "@/lib/llm-providers"
 import type { LlmConfig } from "@/stores/wiki-store"
 import { normalizePath } from "@/lib/path-utils"
 import { parseModuleCatalog, normalizeModuleIds, UNCLASSIFIED_ID, type ModuleCatalog } from "./catalog"
@@ -12,6 +13,14 @@ import { withLlmStage } from "@/lib/llm-observer"
 import { withProjectLock } from "@/lib/project-mutex"
 import { assertIngestSnapshotsUnchanged } from "@/lib/ingest-write-guard"
 import { loadProjectSchema } from "@/lib/project-schema"
+
+const MODULE_CLASSIFICATION_SCHEMA: StructuredOutputSchema = {
+  name: "module_classification",
+  schema: {
+    type: "object", additionalProperties: false, required: ["moduleIds"],
+    properties: { moduleIds: { type: "array", items: { type: "string" } } },
+  },
+}
 
 export interface ModuleTagResult { content: string; warnings: string[] }
 export type ModuleTagWriter = ((content: string) => Promise<ModuleTagResult>) & { enabled: boolean }
@@ -25,31 +34,47 @@ export async function classifyPageModules(
   classificationPolicy: string = DEFAULT_INGEST_PROMPTS.classification,
   classificationTemplate: string = DEFAULT_INGEST_PROMPTS.classificationTemplate,
 ): Promise<{ ids: string[]; warnings: string[] }> {
-  signal?.throwIfAborted()
   const parsed = parseFrontmatter(content)
-  let output = ""
-  let failure: Error | null = null
-  await streamChat(withLlmStage(config, "module-classification"), [
-    { role: "system", content: renderIngestPromptTemplate(classificationTemplate, {
-      module_dictionary: JSON.stringify({ version: 1, modules: catalog.roots }),
-      业务模块选择规则: classificationPolicy,
-    }, ["module_dictionary"]) },
-    { role: "user", content: JSON.stringify({ title: parsed.frontmatter?.title ?? "", body: parsed.body }) },
-  ], {
-    onToken: (token) => { output += token },
-    onDone: (completion) => {
-      if (completion?.truncated) failure = new Error("分类输出被截断。")
-    },
-    onError: (error) => { failure = error },
-  }, signal, { temperature: 0.1, reasoning: resolveIngestReasoning(config) })
-  signal?.throwIfAborted()
-  if (failure) throw failure
-  const raw = output.trim().replace(/^```json\s*\n([\s\S]*?)\n```$/i, "$1")
-  const response = JSON.parse(raw) as { moduleIds?: unknown }
-  if (!Array.isArray(response?.moduleIds) || !response.moduleIds.every((id) => typeof id === "string")) {
-    throw new Error("分类结果必须包含 moduleIds 字符串数组。")
+  const system = renderIngestPromptTemplate(classificationTemplate, {
+    module_dictionary: JSON.stringify({ version: 1, modules: catalog.roots }),
+    业务模块选择规则: classificationPolicy,
+  }, ["module_dictionary"])
+  const request = async (retryError?: string): Promise<string[]> => {
+    signal?.throwIfAborted()
+    const retry = retryError ? {
+      error: retryError,
+      instruction: "根据上次错误重新输出一个完整 JSON 对象，moduleIds 只使用字典中的模块编号。",
+    } : undefined
+    let output = ""
+    let truncated = false
+    let failure: Error | undefined
+    await streamChat(withLlmStage(config, "module-classification"), [
+      { role: "system", content: system },
+      { role: "user", content: JSON.stringify({ title: parsed.frontmatter?.title ?? "", body: parsed.body, retry }) },
+    ], {
+      onToken: (token) => { output += token },
+      onDone: (completion) => { truncated = completion?.truncated === true },
+      onError: (error) => { failure = error },
+    }, signal, {
+      temperature: 0.1, reasoning: resolveIngestReasoning(config),
+      ...(supportsStrictJsonSchema(config) ? { structuredOutput: MODULE_CLASSIFICATION_SCHEMA } : {}),
+    })
+    signal?.throwIfAborted()
+    if (failure) throw failure
+    try {
+      if (truncated) throw new Error("分类输出被截断。")
+      const raw = output.trim().replace(/^```(?:json)?\s*\n([\s\S]*?)\n```$/i, "$1")
+      const response = JSON.parse(raw) as { moduleIds?: unknown }
+      if (!Array.isArray(response?.moduleIds) || !response.moduleIds.every((id) => typeof id === "string")) {
+        throw new Error("分类结果必须包含 moduleIds 字符串数组。")
+      }
+      return response.moduleIds
+    } catch (error) {
+      if (retryError) throw error
+      return request((error instanceof Error ? error.message : String(error)).slice(0, 1_024))
+    }
   }
-  const ids = response.moduleIds as string[]
+  const ids = await request()
   const unknown = ids.filter((id) => !catalog.byId.has(id))
   return {
     ids: normalizeModuleIds(ids, catalog),

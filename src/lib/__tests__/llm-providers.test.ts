@@ -86,8 +86,8 @@ describe("MiniMax Provider", () => {
   it("includes max_tokens derived from context budget (required by Anthropic wire)", () => {
     const cfg = getProviderConfig(makeConfig())
     const body = cfg.buildBody([]) as Record<string, unknown>
-    // 空输入按完整上下文扣除 1024 字符安全余量，不再使用固定回答比例和上限。
-    expect(body.max_tokens).toBe(16_384)
+    // 空输入按完整上下文扣除 1024 字符安全余量，剩余空间低于共用输出上限。
+    expect(body.max_tokens).toBe(50_944)
   })
 
   it("carries the model in the body", () => {
@@ -115,11 +115,11 @@ describe("MiniMax Provider", () => {
 
 describe("Anthropic output budget", () => {
   it("derives output tokens from the character response reserve", () => {
-    expect(deriveAnthropicMaxTokens(204_800)).toBe(16_384)
+    expect(deriveAnthropicMaxTokens(204_800)).toBe(20_224)
   })
 
-  it("大上下文的默认输出仍限制在 16,384 tokens", () => {
-    expect(deriveAnthropicMaxTokens(1_000_000)).toBe(16_384)
+  it("大上下文的默认输出限制在 65,536 tokens", () => {
+    expect(deriveAnthropicMaxTokens(1_000_000)).toBe(65_536)
   })
 
   it("容量不足时明确失败，不强塞一个输出 token", () => {
@@ -134,8 +134,8 @@ describe("Anthropic output budget", () => {
       customEndpoint: "https://example.com/anthropic",
     }))
 
-    expect((native.buildBody([]) as Record<string, unknown>).max_tokens).toBe(16_384)
-    expect((custom.buildBody([]) as Record<string, unknown>).max_tokens).toBe(16_384)
+    expect((native.buildBody([]) as Record<string, unknown>).max_tokens).toBe(50_944)
+    expect((custom.buildBody([]) as Record<string, unknown>).max_tokens).toBe(50_944)
   })
 
   it("preserves an explicit caller override", () => {

@@ -10,7 +10,7 @@ export function reviewImportance(item: Pick<ReviewItem, "type">): ReviewImportan
 
 /** 所有角标、导入统计共用同一口径，排除已处理、隐藏和历史证据。 */
 export function needsReviewAttention(item: ReviewItem): boolean {
-  return reviewImportance(item) === "important" && !item.resolved && !item.historical && !item.hidden
+  return reviewImportance(item) === "important" && !item.resolved && !item.historical && !item.hidden && !item.supersededBy
 }
 
 /** 重要检查已完成时，非重要检查失败只保留提示，不把导入归为需审阅。 */

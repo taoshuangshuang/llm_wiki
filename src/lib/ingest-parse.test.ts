@@ -749,8 +749,8 @@ describe("generated ingest dates", () => {
   it("tells the model the exact current date in the generation prompt", () => {
     const prompt = buildGenerationPrompt("", "", "", "paper.pdf")
 
-    expect(prompt).toContain("Today's date is")
-    expect(prompt).toContain("Use this exact date")
+    expect(prompt).toContain("日志日期使用")
+    expect(prompt).toMatch(/created: \d{4}-\d{2}-\d{2}/)
     expect(prompt).not.toContain("created: 2026-04-29")
   })
 
@@ -758,10 +758,10 @@ describe("generated ingest dates", () => {
     const prompt = buildGenerationPrompt("", "", "", "schema.sql")
     const analysisPrompt = buildAnalysisPrompt("", "", "CREATE TABLE users (id BIGINT PRIMARY KEY);")
 
-    expect(prompt).toContain("将 SQL DDL、表结构、接口签名、配置及映射表保留在对应知识页中")
+    expect(prompt).toContain("SQL DDL、表结构、API 签名、配置和映射表保留在对应知识页")
     expect(prompt).toContain("DDL")
-    expect(analysisPrompt).toContain("Preserve structured source data verbatim")
-    expect(analysisPrompt).toContain("constraints, keys, or indexes")
+    expect(analysisPrompt).toContain("结构化材料只记录应保留的字段、表名、约束及原文位置")
+    expect(analysisPrompt).toContain("完整来源会直接提供给页面生成")
   })
 })
 

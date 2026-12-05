@@ -1,9 +1,10 @@
+import { isGenerationPrompt, isMergePrompt } from "@/test-helpers/ingest-stage"
+import { referenceContextFromFiles } from "@/test-helpers/reference-context"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import fs from "node:fs/promises"
 import path from "node:path"
 import { createTempProject, realFs, writeFileRaw } from "@/test-helpers/fs-temp"
 import { useActivityStore } from "@/stores/activity-store"
-import { useChatStore } from "@/stores/chat-store"
 import { useReviewStore } from "@/stores/review-store"
 import { useWikiStore } from "@/stores/wiki-store"
 import { CURRENT_SPLIT_VERSION, listIngestDocuments, updateIngestDocument } from "./ingest-document"
@@ -12,6 +13,7 @@ import { parseFrontmatter } from "./frontmatter"
 import { sourceSummarySlugFromIdentity } from "./source-identity"
 import { migrateSourcePath } from "./source-lifecycle"
 
+vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn(async (command: string, args) => command === "wiki_reference_context" ? referenceContextFromFiles(args) : command === "retrieve_evidence" ? { status: "disabled", evidence: [], targetResults: [], execution: {} } : undefined) }))
 vi.mock("@/commands/fs", () => realFs)
 // 本组验证生成和写入协议；统一审阅入口及串行交接由专门场景集成测试覆盖。
 vi.mock("./ingest-review", () => ({ runIngestReview: vi.fn(async (path: string, runId: string) => { await updateIngestRun(path, runId, (run) => { run.reviewRequested = false; run.reviewStatus = "complete" }) }) }))
@@ -28,9 +30,9 @@ let extraReviewResponse = ""
 let generationSuffix = ""
 let truncatedRepairResponse = ""
 let abortDuringReview: AbortController | null = null
-let interactiveGenerationOverride = ""
+let generationOverride = ""
 let mergeRequestCount = 0
-let truncateGenerationOnce = false
+let interruptGenerationOnce = false
 let truncateAnalysisOnce = false
 let emptyGenerationOnce = false
 let confirmResumeCompleteOnce = false
@@ -47,45 +49,20 @@ vi.mock("./llm-client", () => ({
       cb.onDone()
       return
     }
-    if (systemPrompt.startsWith("You are merging ")) {
+    if (isMergePrompt(systemPrompt)) {
       mergeRequestCount++
       if (truncatedMergeResponse) {
         cb.onToken(truncatedMergeResponse)
         cb.onDone({ finishReason: "length", truncated: true })
         return
       }
-      const incoming = userPrompt.split("## Newly generated version")[1]?.split("---")[2]
-      cb.onToken(incoming?.trim() || "---\ntitle: merged\n---\n\n# merged")
+      const input = JSON.parse(userPrompt)
+      cb.onToken(JSON.stringify({ status: "merged", content: input.additional_material.content }))
       cb.onDone()
       return
     }
 
-    if (systemPrompt.startsWith("You are a wiki generation assistant")) {
-      if (interactiveGenerationOverride) {
-        cb.onToken(interactiveGenerationOverride)
-        cb.onDone()
-        return
-      }
-      cb.onToken([
-        "---FILE: wiki/concepts/config.md---",
-        "---",
-        'type: "concept"',
-        'title: "Source: config.yaml"',
-        'sources: ["config.yaml"]',
-        "tags: []",
-        "related: []",
-        "---",
-        "",
-        "# Source: config.yaml",
-        "",
-        "Configuration source generated from the chat handoff.",
-        "---END FILE---",
-      ].join("\n"))
-      cb.onDone()
-      return
-    }
-
-    if (systemPrompt.startsWith("You are analyzing a long source document")) {
+    if (systemPrompt.includes("## Chunk Analysis")) {
       const chunkInput = JSON.parse(userPrompt)
       const chunkIndex = String(chunkInput.chunk.index)
       const numericChunkIndex = Number(chunkIndex)
@@ -121,18 +98,24 @@ vi.mock("./llm-client", () => ({
       return
     }
 
-    if (systemPrompt.startsWith("You are repairing truncated wiki FILE blocks")) {
+    if (systemPrompt.startsWith("你负责重新生成上次未成功接收的 Wiki 页面")) {
       cb.onToken(truncatedRepairResponse)
       cb.onDone()
       return
     }
 
-    if (!systemPrompt.includes("generate wiki files")) {
+    if (!isGenerationPrompt(systemPrompt)) {
       cb.onToken("## Analysis\nConfiguration source.")
       if (truncateAnalysisOnce) {
         truncateAnalysisOnce = false
         cb.onDone({ finishReason: "length", truncated: true })
       } else cb.onDone()
+      return
+    }
+
+    if (generationOverride) {
+      cb.onToken(generationOverride)
+      cb.onDone()
       return
     }
 
@@ -149,8 +132,7 @@ vi.mock("./llm-client", () => ({
     }
 
     const marker = (sourceMarkers.length > 1 ? sourceMarkers.shift() : sourceMarkers[0]) ?? "unknown project"
-    const sourceIdentity =
-      systemPrompt.match(/original source file is:\s*\*\*([^*]+)\*\*/i)?.[1] ?? "config.yaml"
+    const sourceIdentity = JSON.parse(userPrompt).source_identity || "config.yaml"
     const targetPath = `wiki/concepts/${sourceSummarySlugFromIdentity(sourceIdentity)}.md`
     cb.onToken([
       `---FILE: ${targetPath}---`,
@@ -166,9 +148,9 @@ vi.mock("./llm-client", () => ({
       "---END FILE---",
       generationSuffix,
     ].join("\n"))
-    if (truncateGenerationOnce) {
-      truncateGenerationOnce = false
-      cb.onDone({ finishReason: "length", truncated: true })
+    if (interruptGenerationOnce) {
+      interruptGenerationOnce = false
+      cb.onError(new Error("Generation connection interrupted"))
     } else {
       cb.onDone({ finishReason: "stop", truncated: false })
     }
@@ -182,7 +164,6 @@ vi.mock("./mineru", () => ({
 
 import {
   autoIngest,
-  executeIngestWrites,
   hasMineruImageRefs,
 } from "./ingest"
 import { streamChat } from "./llm-client"
@@ -203,9 +184,9 @@ describe("autoIngest 来源身份、知识页与断点恢复", () => {
     generationSuffix = ""
     truncatedRepairResponse = ""
     abortDuringReview = null
-    interactiveGenerationOverride = ""
+    generationOverride = ""
     mergeRequestCount = 0
-    truncateGenerationOnce = false
+    interruptGenerationOnce = false
     truncateAnalysisOnce = false
     emptyGenerationOnce = false
     confirmResumeCompleteOnce = false
@@ -226,15 +207,6 @@ describe("autoIngest 来源身份、知识页与断点恢复", () => {
 
     useReviewStore.setState({ items: [] })
     useActivityStore.setState({ items: [] })
-    useChatStore.setState({
-      conversations: [],
-      messages: [],
-      activeConversationId: null,
-      mode: "chat",
-      ingestSource: null,
-      isStreaming: false,
-      streamingContent: "",
-    })
     useWikiStore.setState({
       project: {
         id: "same-basename-sources",
@@ -341,7 +313,7 @@ describe("autoIngest 来源身份、知识页与断点恢复", () => {
     expect(allKnowledge).toContain("project-b/config.yaml")
   })
 
-  it("replaces stale content when a corrected source solely owns the page", async () => {
+  it("merges an explicit correction into the existing single-source page", async () => {
     if (!tmp) throw new Error("missing temp project")
     const sourcePath = `${tmp.path}/raw/sources/project-a/config.yaml`
     sourceMarkers = ["obsolete wording"]
@@ -355,7 +327,7 @@ describe("autoIngest 来源身份、知识页与断点恢复", () => {
     const content = await fs.readFile(pagePath, "utf8")
     expect(content).toContain("corrected wording")
     expect(content).not.toContain("obsolete wording")
-    expect(mergeRequestCount).toBe(0)
+    expect(mergeRequestCount).toBe(1)
   })
 
   it("多来源页面合并遵守入库思考设置，不接受达到输出上限的半截合并正文", async () => {
@@ -367,18 +339,19 @@ describe("autoIngest 来源身份、知识页与断点恢复", () => {
     generationSuffix = '\n---FILE: wiki/concepts/shared.md---\n---\ntitle: Shared\ntype: concept\nsources: [project-a/config.yaml]\n---\n# Shared\nNew evidence.\n---END FILE---'
     // 半截响应长度充足，不能仅靠正文长度保护识别；必须遵守模型的截断标记。
     truncatedMergeResponse = '---\ntitle: Shared\ntype: concept\n---\n# Shared\nINCOMPLETE_MERGE '.repeat(5)
-    await autoIngest(tmp.path, sourcePath, {
+    await expect(autoIngest(tmp.path, sourcePath, {
       ...useWikiStore.getState().llmConfig, maxContextSize: 1_000_000,
       reasoning: { mode: "max" }, ingestReasoning: { mode: "off" },
-    })
-    const call = mockStreamChat.mock.calls.find(([, messages]) => String(messages[0].content).startsWith("You are merging "))
+    })).rejects.toThrow("Page merge reached its output limit")
+    const call = mockStreamChat.mock.calls.find(([, messages]) => isMergePrompt(String(messages[0].content)))
     const mergeInputChars = call![1].reduce((sum, message) => sum + String(message.content).length, 0)
-    expect(call?.[4]).toMatchObject({ reasoning: { mode: "off" }, max_tokens: Math.min(16_384, Math.floor((1_000_000 - mergeInputChars - 1_024) / 4)) })
+    expect(call?.[4]).toMatchObject({ reasoning: { mode: "off" }, max_tokens: Math.min(65_536, Math.floor((1_000_000 - mergeInputChars - 1_024) / 4)) })
     const saved = await fs.readFile(sharedPath, "utf8")
-    // 截断合并稿被拒绝；完整新稿按约定写入，旧证据保存在可靠快照。
-    expect(saved).toContain("New evidence.")
-    expect(saved).not.toContain("INCOMPLETE_MERGE")
-    expect((await listIngestRuns(tmp.path))[0].pages["wiki/concepts/shared.md"].before).toBe(original)
+    // 截断稿不得覆盖旧页；保留生成稿和完成单元供重试。
+    expect(saved).toBe(original)
+    const [run] = await listIngestRuns(tmp.path)
+    expect(run.pages["wiki/concepts/shared.md"]).toBeUndefined()
+    expect(run.generation?.raw).toContain("New evidence.")
   })
 
   it("moves the canonical source summary and its source reference", async () => {
@@ -562,13 +535,13 @@ describe("autoIngest 来源身份、知识页与断点恢复", () => {
     )
 
     const chunkCalls = mockStreamChat.mock.calls.filter(([, messages]) =>
-      String(messages?.[0]?.content ?? "").startsWith("You are analyzing a long source document"),
+      String(messages?.[0]?.content ?? "").includes("## Chunk Analysis"),
     )
     expect(chunkCalls.length).toBeGreaterThan(1)
     const chunkSystemPrompt = String(chunkCalls[0][1]?.[0]?.content ?? "")
     expect(chunkSystemPrompt).toContain("wiki/goals/")
-    expect(chunkSystemPrompt).toContain("Schema-Typed Candidates")
-    expect(chunkSystemPrompt).toContain("never invent goals")
+    expect(chunkSystemPrompt).toContain("schema type、对应目录")
+    expect(chunkSystemPrompt).toContain("仅在 schema 明确提供兜底类型")
     expect(JSON.parse(String(chunkCalls[0][1]?.[1]?.content)).chunk.main).not.toBe("")
     expect(String(chunkCalls[1][1]?.[1]?.content ?? "")).toContain(
       "Digest after chunk 1: stable context 1.",
@@ -578,10 +551,10 @@ describe("autoIngest 来源身份、知识页与断点恢复", () => {
     )
 
     const generationCall = mockStreamChat.mock.calls.find(([, messages]) =>
-      String(messages?.[0]?.content ?? "").includes("Based on the analysis provided, generate wiki files"),
+      isGenerationPrompt(String(messages?.[0]?.content ?? "")),
     )
     expect(generationCall).toBeTruthy()
-    const generationCalls = mockStreamChat.mock.calls.filter(([, messages]) => String(messages[0].content).includes("generate wiki files"))
+    const generationCalls = mockStreamChat.mock.calls.filter(([, messages]) => isGenerationPrompt(String(messages[0].content)))
     expect(generationCalls).toHaveLength(chunkCalls.length)
     for (const [index, call] of generationCalls.entries()) {
       const input = JSON.parse(JSON.parse(String(call[1][1].content)).source)
@@ -602,11 +575,11 @@ describe("autoIngest 来源身份、知识页与断点恢复", () => {
     ].join("\n\n"))
     await autoIngest(tmp.path, sourcePath, { ...useWikiStore.getState().llmConfig, maxContextSize: 1_000_000, ingestReasoning: { mode: "max" } }, undefined, "project-a")
     const chunkCalls = mockStreamChat.mock.calls.filter(([, messages]) =>
-      String(messages?.[0]?.content ?? "").startsWith("You are analyzing a long source document"),
+      String(messages?.[0]?.content ?? "").includes("## Chunk Analysis"),
     )
     expect(chunkCalls.length).toBeGreaterThan(1)
     expect(chunkCalls.map(([, messages]) => String(messages?.[1]?.content)).join("\n")).toContain("TAIL_EVIDENCE")
-    const generationCalls = mockStreamChat.mock.calls.filter(([, messages]) => String(messages[0].content).includes("generate wiki files"))
+    const generationCalls = mockStreamChat.mock.calls.filter(([, messages]) => isGenerationPrompt(String(messages[0].content)))
     const generatedSubjects = generationCalls.map((call) => JSON.parse(JSON.parse(String(call[1][1].content)).source).main).join("\n")
     expect(generatedSubjects).toContain("丙".repeat(4500))
     expect(generatedSubjects).toContain("TAIL_EVIDENCE")
@@ -621,9 +594,9 @@ describe("autoIngest 来源身份、知识页与断点恢复", () => {
     const sourcePath = `${tmp.path}/raw/sources/project-a/subdivide-report.md`
     await writeFileRaw(sourcePath, `# First\n${"甲".repeat(9000)}\n\n## Last\n${"乙".repeat(9000)}\nTAIL_EVIDENCE`)
     await autoIngest(tmp.path, sourcePath, { ...useWikiStore.getState().llmConfig, maxContextSize: 20_000 }, undefined, "project-a")
-    const chunkCalls = mockStreamChat.mock.calls.filter(([, messages]) => String(messages[0].content).startsWith("You are analyzing a long source document"))
+    const chunkCalls = mockStreamChat.mock.calls.filter(([, messages]) => String(messages[0].content).includes("## Chunk Analysis"))
     expect(chunkCalls.length).toBeGreaterThan(2)
-    const generationCall = mockStreamChat.mock.calls.find(([, messages]) => String(messages[0].content).includes("generate wiki files"))
+    const generationCall = mockStreamChat.mock.calls.find(([, messages]) => isGenerationPrompt(String(messages[0].content)))
     expect(generationCall).toBeTruthy()
     expect(String(generationCall?.[1]?.[1]?.content)).not.toContain("INCOMPLETE_CHUNK_ANALYSIS")
     const summary = `wiki/concepts/${sourceSummarySlugFromIdentity("project-a/subdivide-report.md")}.md`
@@ -644,10 +617,10 @@ describe("autoIngest 来源身份、知识页与断点恢复", () => {
 
     // 每个完整子块都必须参与分析，截断响应不得进入页面生成上下文。
     const chunkCalls = mockStreamChat.mock.calls.filter(([, messages]) =>
-      String(messages[0].content).startsWith("You are analyzing a long source document"),
+      String(messages[0].content).includes("## Chunk Analysis"),
     )
     expect(chunkCalls.length).toBeGreaterThan(2)
-    const generationCall = mockStreamChat.mock.calls.find(([, messages]) => String(messages[0].content).includes("generate wiki files"))
+    const generationCall = mockStreamChat.mock.calls.find(([, messages]) => isGenerationPrompt(String(messages[0].content)))
     expect(generationCall).toBeTruthy()
     expect(String(generationCall?.[1]?.[1]?.content)).not.toContain("INCOMPLETE_CHUNK_ANALYSIS")
     const summary = `wiki/concepts/${sourceSummarySlugFromIdentity("project-a/directory-report.md")}.md`
@@ -661,7 +634,7 @@ describe("autoIngest 来源身份、知识页与断点恢复", () => {
   ])("大上下文的整篇分析与分块恢复使用动态输出预算（$reasoning.mode）", async ({ reasoning }) => {
     if (!tmp) throw new Error("missing temp project")
     // 从公开入库入口触发整篇截断及分块恢复，验证预算实际传给两类 LLM 请求。
-    // 思考与最终正文共用剩余额度，不再施加单独的 32K 输出上限。
+    // 思考与最终正文共用输出额度。
     sourceMarkers = ["expanded analysis budget"]
     truncateAnalysisOnce = true
     const sourcePath = `${tmp.path}/raw/sources/project-a/output-budget-report.md`
@@ -674,12 +647,12 @@ describe("autoIngest 来源身份、知识页与断点恢复", () => {
     }, undefined, "project-a")
 
     const chunkCalls = mockStreamChat.mock.calls.filter(([, messages]) =>
-      String(messages[0].content).startsWith("You are analyzing a long source document"),
+      String(messages[0].content).includes("## Chunk Analysis"),
     )
     expect(chunkCalls.length).toBeGreaterThan(1)
     for (const call of [mockStreamChat.mock.calls[0], ...chunkCalls]) {
       const inputChars = call[1].reduce((sum, message) => sum + String(message.content).length, 0)
-      expect(call[4]?.max_tokens).toBe(Math.min(16_384, Math.floor((1_000_000 - inputChars - 1_024) / 4)))
+      expect(call[4]?.max_tokens).toBe(Math.min(65_536, Math.floor((1_000_000 - inputChars - 1_024) / 4)))
     }
     const summary = `wiki/concepts/${sourceSummarySlugFromIdentity("project-a/output-budget-report.md")}.md`
     expect(await fs.readFile(path.join(tmp.path, summary), "utf8")).toContain("expanded analysis budget")
@@ -693,9 +666,9 @@ describe("autoIngest 来源身份、知识页与断点恢复", () => {
     await writeFileRaw(sourcePath, `# Dense\n${"甲".repeat(13000)}`)
     const result = await autoIngest(tmp.path, sourcePath, { ...useWikiStore.getState().llmConfig, maxContextSize: 1_000_000, ingestReasoning: { mode: "max" } }, undefined, "project-a").catch((error) => error)
     expect(result).toMatchObject({ nonRetryable: true })
-    expect(result.message).toContain("自动细分后仍达到 32,768 token")
+    expect(result.message).toContain("自动细分后仍达到 65,536 token")
     expect(mockStreamChat.mock.calls.length).toBeLessThanOrEqual(7)
-    expect(mockStreamChat.mock.calls.some(([, messages]) => String(messages[0].content).includes("generate wiki files"))).toBe(false)
+    expect(mockStreamChat.mock.calls.some(([, messages]) => isGenerationPrompt(String(messages[0].content)))).toBe(false)
     await expect(fs.access(`${tmp.path}/.llm-wiki/ingest-cache.json`)).rejects.toThrow()
   })
 
@@ -707,10 +680,10 @@ describe("autoIngest 来源身份、知识页与断点恢复", () => {
     const sourcePath = `${tmp.path}/raw/sources/project-a/recovery-resume.md`
     await writeFileRaw(sourcePath, `# One\n${"甲".repeat(4500)}\n\n## Two\n${"乙".repeat(4500)}\n\n## Three\n${"丙".repeat(4500)}`)
     const config = { ...useWikiStore.getState().llmConfig, maxContextSize: 1_000_000 }
-    await expect(autoIngest(tmp.path, sourcePath, config, undefined, "project-a")).rejects.toThrow("Chunk analysis stream failed")
+    await expect(autoIngest(tmp.path, sourcePath, config, undefined, "project-a")).rejects.toThrow("failed once")
     mockStreamChat.mockClear()
     await autoIngest(tmp.path, sourcePath, config, undefined, "project-a")
-    expect(String(mockStreamChat.mock.calls[0]?.[1]?.[0]?.content)).toContain("You are analyzing a long source document")
+    expect(String(mockStreamChat.mock.calls[0]?.[1]?.[0]?.content)).toContain("## Chunk Analysis")
     expect(JSON.parse(String(mockStreamChat.mock.calls[0]?.[1]?.[1]?.content)).chunk.index).toBe(2)
     expect((await listIngestDocuments(tmp.path))[0].chunks.every((chunk) => chunk.analysis)).toBe(true)
   })
@@ -721,9 +694,9 @@ describe("autoIngest 来源身份、知识页与断点恢复", () => {
     await writeFileRaw(sourcePath, `# One\n${"甲".repeat(4500)}\n\n## Two\n${"乙".repeat(4500)}\n\n## Three\n${"丙".repeat(4500)}`)
     await writeFileRaw(`${tmp.path}/.llm-wiki/ingest-progress/legacy.json`, JSON.stringify({ version: 1, completedThrough: 1, analyses: ["LEGACY_INCOMPLETE_ANALYSIS"] }))
     await autoIngest(tmp.path, sourcePath, { ...useWikiStore.getState().llmConfig, maxContextSize: 20_000 }, undefined, "project-a")
-    const first = mockStreamChat.mock.calls.find(([, messages]) => String(messages[0].content).startsWith("You are analyzing a long source document"))!
+    const first = mockStreamChat.mock.calls.find(([, messages]) => String(messages[0].content).includes("## Chunk Analysis"))!
     expect(JSON.parse(String(first[1][1].content)).chunk.index).toBe(1)
-    for (const call of mockStreamChat.mock.calls.filter(([, messages]) => String(messages[0].content).includes("generate wiki files"))) expect(String(call[1][1].content)).not.toContain("LEGACY_INCOMPLETE_ANALYSIS")
+    for (const call of mockStreamChat.mock.calls.filter(([, messages]) => isGenerationPrompt(String(messages[0].content)))) expect(String(call[1][1].content)).not.toContain("LEGACY_INCOMPLETE_ANALYSIS")
   })
 
   it("resumes oversized source analysis from the persisted chunk checkpoint", async () => {
@@ -751,7 +724,7 @@ describe("autoIngest 来源身份、知识页与断点恢复", () => {
 
     await expect(
       autoIngest(tmp.path, longSourcePath, llmConfig, undefined, "project-a"),
-    ).rejects.toThrow("Chunk analysis stream failed")
+    ).rejects.toThrow("failed once")
 
     const [beforeResume] = await listIngestDocuments(tmp.path)
     expect(beforeResume.chunks[0].analysis).toContain("introduced topic 1")
@@ -761,7 +734,7 @@ describe("autoIngest 来源身份、知识页与断点恢复", () => {
     await autoIngest(tmp.path, longSourcePath, llmConfig, undefined, "project-a")
 
     const resumedChunkCalls = mockStreamChat.mock.calls.filter(([, messages]) =>
-      String(messages?.[0]?.content ?? "").startsWith("You are analyzing a long source document"),
+      String(messages?.[0]?.content ?? "").includes("## Chunk Analysis"),
     )
     expect(resumedChunkCalls.length).toBeGreaterThan(0)
     expect(JSON.parse(String(resumedChunkCalls[0][1]?.[1]?.content)).chunk).toMatchObject({ index: 2, total: 3 })
@@ -892,7 +865,7 @@ describe("autoIngest 来源身份、知识页与断点恢复", () => {
     expect(
       mockStreamChat.mock.calls.some(([, messages]) =>
         String(messages[0]?.content ?? "").startsWith(
-          "You are repairing truncated wiki FILE blocks",
+          "你负责重新生成上次未成功接收的 Wiki 页面",
         ),
       ),
     ).toBe(true)
@@ -925,7 +898,7 @@ describe("autoIngest 来源身份、知识页与断点恢复", () => {
       .resolves.toContain("# Outcome")
   })
 
-  it("persists completed files and resumes after a truncated generation", async () => {
+  it("生成连接中断后保留已写页面，兼容原有续写流程", async () => {
     if (!tmp) throw new Error("missing temp project")
     const sourcePath = `${tmp.path}/raw/sources/project-a/config.yaml`
     sourceMarkers = ["first attempt", "resumed attempt"]
@@ -940,7 +913,7 @@ describe("autoIngest 来源身份、知识页与断点恢复", () => {
       "# Preserved",
       "---END FILE---",
     ].join("\n")
-    truncateGenerationOnce = true
+    interruptGenerationOnce = true
 
     await expect(autoIngest(tmp.path, sourcePath, useWikiStore.getState().llmConfig)).rejects.toThrow("Ingest incomplete")
     expect((await listIngestRuns(tmp.path))[0].writeStatus).toBe("partial")
@@ -957,17 +930,17 @@ describe("autoIngest 来源身份、知识页与断点恢复", () => {
     await autoIngest(tmp.path, sourcePath, useWikiStore.getState().llmConfig)
 
     const generationCalls = mockStreamChat.mock.calls.filter(([, messages]) =>
-      String(messages[0]?.content ?? "").includes("## What to generate"),
+      isGenerationPrompt(String(messages[0]?.content ?? "")),
     )
     const resumedPrompt = String(generationCalls[generationCalls.length - 1]?.[1]?.[0]?.content ?? "")
     expect(resumedPrompt)
-      .toContain("## Resume checkpoint")
+      .toContain("## 续传")
     expect(resumedPrompt).toContain("wiki/goals/preserved.md")
     const checkpointFiles = await fs.readdir(`${tmp.path}/.llm-wiki/ingest-generation`)
     expect(checkpointFiles).toHaveLength(0)
     // 三次生成尝试共享同一份来源分析，避免每次续跑都支付完整分析延迟。
     const analysisCalls = mockStreamChat.mock.calls.filter(([, messages]) =>
-      String(messages[0]?.content ?? "").startsWith("You are an expert research analyst"),
+      String(messages[0]?.content ?? "").startsWith("你是一名专业研究分析师"),
     )
     expect(analysisCalls).toHaveLength(1)
     for (const call of generationCalls) {
@@ -980,7 +953,7 @@ describe("autoIngest 来源身份、知识页与断点恢复", () => {
     const sourcePath = `${tmp.path}/raw/sources/project-a/config.yaml`
     const config = { ...useWikiStore.getState().llmConfig }
     sourceMarkers = ["before change", "after change"]
-    truncateGenerationOnce = true
+    interruptGenerationOnce = true
     await expect(autoIngest(tmp.path, sourcePath, config)).rejects.toThrow("Ingest incomplete")
     expect((await listIngestRuns(tmp.path))[0].writeStatus).toBe("partial")
 
@@ -999,15 +972,15 @@ describe("autoIngest 来源身份、知识页与断点恢复", () => {
     mockStreamChat.mockClear()
     await autoIngest(tmp.path, sourcePath, config)
     const analysisCalls = mockStreamChat.mock.calls.filter(([, messages]) =>
-      String(messages[0]?.content ?? "").startsWith("You are an expert research analyst"),
+      String(messages[0]?.content ?? "").startsWith("你是一名专业研究分析师"),
     )
     expect(analysisCalls).toHaveLength(change === "index" ? 0 : 1)
     // 来源变化新建 run；其他规则变化重新分析，但不默认覆盖已完成工作。
     const generationCall = mockStreamChat.mock.calls.find(([, messages]) =>
-      String(messages[0]?.content ?? "").includes("## What to generate"),
+      isGenerationPrompt(String(messages[0]?.content ?? "")),
     )
-    if (change === "source") expect(String(generationCall?.[1]?.[0]?.content)).not.toContain("## Resume checkpoint")
-    else expect(String(generationCall?.[1]?.[0]?.content)).toContain("## Resume checkpoint")
+    if (change === "source") expect(String(generationCall?.[1]?.[0]?.content)).not.toContain("## 续传")
+    else expect(String(generationCall?.[1]?.[0]?.content)).toContain("## 续传")
     expect((await listIngestDocuments(tmp.path)).every((document) => document.splitVersion === CURRENT_SPLIT_VERSION)).toBe(true)
   })
 
@@ -1017,12 +990,12 @@ describe("autoIngest 来源身份、知识页与断点恢复", () => {
     const config = { ...useWikiStore.getState().llmConfig, maxContextSize: 20_000 }
     await writeFileRaw(sourcePath, `# One\n${"甲".repeat(4500)}\n\n## Two\n${"乙".repeat(4500)}\n\n## Three\n${"丙".repeat(4500)}`)
     failLongChunksOnce = new Set([2])
-    await expect(autoIngest(tmp.path, sourcePath, config)).rejects.toThrow("Chunk analysis stream failed")
+    await expect(autoIngest(tmp.path, sourcePath, config)).rejects.toThrow("failed once")
     await writeFileRaw(`${tmp.path}/prompts/01-03-独立成页与名称复用规则.md`, "Updated evidence requirements.")
     mockStreamChat.mockClear()
     await autoIngest(tmp.path, sourcePath, config)
     const firstChunkCall = mockStreamChat.mock.calls.find(([, messages]) =>
-      String(messages[0].content).startsWith("You are analyzing a long source document"),
+      String(messages[0].content).includes("## Chunk Analysis"),
     )
     expect(String(firstChunkCall?.[1]?.[0]?.content)).toContain("Updated evidence requirements.")
     expect(JSON.parse(String(firstChunkCall?.[1]?.[1]?.content)).chunk.index).toBe(2)
@@ -1157,74 +1130,10 @@ describe("autoIngest 来源身份、知识页与断点恢复", () => {
     ).toBe(false)
   })
 
-  it("交互写入知识页仍规范化原始来源身份", async () => {
-    if (!tmp) throw new Error("missing temp project")
-
-    const conversationId = "conv-interactive-source"
-    useChatStore.setState({
-      activeConversationId: conversationId,
-      conversations: [
-        {
-          id: conversationId,
-          title: "Interactive knowledge page",
-          createdAt: Date.now(),
-          updatedAt: Date.now(),
-        },
-      ],
-      ingestSource: `${tmp.path}/raw/sources/project-a/config.yaml`,
-      messages: [
-        {
-          id: "user-1",
-          role: "user",
-          content: "Please save the knowledge page.",
-          timestamp: Date.now(),
-          conversationId,
-        },
-        {
-          id: "assistant-1",
-          role: "assistant",
-          content: "Ready to create the knowledge page.",
-          timestamp: Date.now(),
-          conversationId,
-        },
-      ],
-    })
-
-    const writtenPaths = await executeIngestWrites(
-      tmp.path,
-      useWikiStore.getState().llmConfig,
-    )
-
-    const canonicalSummary = "wiki/concepts/config.md"
-    const canonicalSummaryPath = path.join(tmp.path, canonicalSummary).replace(/\\/g, "/")
-    const staleSummaryPath = path.join(tmp.path, "wiki", "sources", "config.md")
-    const content = await fs.readFile(canonicalSummaryPath, "utf8")
-
-    expect(writtenPaths.map((p) => p.replace(/\\/g, "/"))).toEqual([canonicalSummaryPath])
-    await expect(fs.access(staleSummaryPath)).rejects.toThrow()
-    expect(content).toContain('sources: ["project-a/config.yaml"]')
-  })
-
-  it("rejects unsafe and application-managed paths from interactive writes", async () => {
-    if (!tmp) throw new Error("missing temp project")
-    interactiveGenerationOverride = [
-      "---FILE: wiki/INDEX.md---\n# hostile index\n---END FILE---",
-      "---FILE: wiki\\overview.MD---\n# hostile overview\n---END FILE---",
-      "---FILE: ../escape.md---\n# escape\n---END FILE---",
-    ].join("\n")
-    useChatStore.setState({ ingestSource: `${tmp.path}/raw/sources/project-a/config.yaml` })
-
-    const written = await executeIngestWrites(tmp.path, useWikiStore.getState().llmConfig)
-
-    expect(written).toEqual([])
-    await expect(fs.access(path.join(tmp.path, "escape.md"))).rejects.toThrow()
-  })
-
-  // 通过真实临时文件验证交互入库也使用同一命名规则，不仅验证辅助函数。
-  it.each(["/", "\\"])("交互入库将标题中的 %s 转为连字符并同步正文引用", async (separator) => {
+  it.each(["/", "\\"])("自动入库将标题中的 %s 转为连字符并同步正文引用", async (separator) => {
     if (!tmp) throw new Error("missing temp project")
     const title = `YPD问题排查（动作${separator}插件）`
-    interactiveGenerationOverride = [
+    generationOverride = [
       `---FILE: wiki/goals/${title}.md---`,
       "---", "type: goal", `title: '${title}'`, "---", `# ${title}`,
       "---END FILE---",
@@ -1233,18 +1142,18 @@ describe("autoIngest 来源身份、知识页与断点恢复", () => {
       "---END FILE---",
     ].join("\n")
 
-    const written = await executeIngestWrites(tmp.path, useWikiStore.getState().llmConfig)
-    const expectedPath = `${tmp.path}/wiki/goals/YPD问题排查（动作-插件）.md`
+    const written = await autoIngest(tmp.path, `${tmp.path}/raw/sources/project-a/config.yaml`, useWikiStore.getState().llmConfig)
+    const expectedPath = "wiki/goals/YPD问题排查（动作-插件）.md"
     expect(written).toContain(expectedPath)
-    expect(await fs.readFile(expectedPath, "utf8")).toContain(`title: '${title}'`)
+    expect(await fs.readFile(`${tmp.path}/${expectedPath}`, "utf8")).toContain(`title: '${title}'`)
     expect(await fs.readFile(`${tmp.path}/wiki/goals/导航.md`, "utf8"))
       .toContain("[[YPD问题排查（动作-插件）]]")
     await expect(fs.access(`${tmp.path}/wiki/goals/插件）.md`)).rejects.toThrow()
   })
 
-  it("sanitizes malformed citation links in interactive writes", async () => {
+  it("sanitizes malformed citation links during automatic ingest", async () => {
     if (!tmp) throw new Error("missing temp project")
-    interactiveGenerationOverride = [
+    generationOverride = [
       "---FILE: wiki/entities/citations.md---",
       "---",
       "type: entity",
@@ -1253,12 +1162,12 @@ describe("autoIngest 来源身份、知识页与断点恢复", () => {
       "Evidence [[1]] and [[target|label].",
       "---END FILE---",
     ].join("\n")
-    useChatStore.setState({ ingestSource: null })
 
-    const written = await executeIngestWrites(tmp.path, useWikiStore.getState().llmConfig)
+    const written = await autoIngest(tmp.path, `${tmp.path}/raw/sources/project-a/config.yaml`, useWikiStore.getState().llmConfig)
 
-    expect(written).toHaveLength(1)
-    const content = await fs.readFile(written[0], "utf8")
+    const citationPath = "wiki/entities/citations.md"
+    expect(written).toContain(citationPath)
+    const content = await fs.readFile(`${tmp.path}/${citationPath}`, "utf8")
     expect(content).toContain("Evidence [1] and [[target|label]].")
   })
 })

@@ -148,6 +148,17 @@ describe("resolveConfig", () => {
       .toBeUndefined()
   })
 
+  it("选择预设时只读取当前通道明确启用的严格 Schema", () => {
+    const preset: LlmPreset = { id: "gateway", label: "Gateway", provider: "custom" }
+    expect(resolveConfig(
+      preset,
+      { apiMode: "openai_responses", strictJsonSchema: true },
+      fallbackConfig(),
+    )).toMatchObject({ apiMode: "openai_responses", strictJsonSchema: true })
+    expect(resolveConfig(preset, undefined, fallbackConfig({ strictJsonSchema: true })).strictJsonSchema)
+      .toBeUndefined()
+  })
+
   it("carries Azure API version and model family overrides", () => {
     const preset: LlmPreset = {
       id: "azure",

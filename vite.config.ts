@@ -30,7 +30,9 @@ export default defineConfig(async () => ({
   server: {
     port: 1420,
     strictPort: true,
-    host: host || false,
+    // 固定使用 IPv4：macOS WKWebView 解析 localhost 时可能走 127.0.0.1，
+    // 而 Vite 默认只监听 [::1]，会导致 Tauri 窗口空白。
+    host: host || "127.0.0.1",
     hmr: host
       ? {
           protocol: "ws",

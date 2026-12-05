@@ -33,12 +33,13 @@ export interface RetrievalRequest {
   channels?: Partial<Record<RetrievalChannel, boolean>>
   checkpoint?: Pick<RetrievalResult["execution"], "configVersion" | "corpusVersion" | "channelResults">
   budget?: { contextCharLimit?: number; candidateLimit?: number; queryLimit?: number; timeLimitMs?: number }
+  candidatePathsOnly?: boolean
 }
 export interface RetrievalResult {
   status: "completed" | "partial" | "disabled" | "failed"
   evidence: RetrievalEvidence[]
   relations: RetrievalRelation[]
-  targetResults: { targetId: string; status: "matched" | "no_match" | "incomplete" | "not_run"; evidenceIds: string[]; reason?: string; elapsedMs?: number; usage?: { candidates: number; contextChars: number } }[]
+  targetResults: { targetId: string; status: "matched" | "no_match" | "incomplete" | "not_run"; evidenceIds: string[]; candidatePaths?: string[]; reason?: string; elapsedMs?: number; usage?: { candidates: number; contextChars: number } }[]
   execution: {
     corpusVersion?: string
     channelResults?: { targetId: string; queryRevision: string; channel: RetrievalChannel; status: string; candidates: { path: string; revision: string; rank: number; quote: string | null }[] }[]

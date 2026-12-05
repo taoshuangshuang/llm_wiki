@@ -197,6 +197,7 @@ export class IngestDiagnostics {
         if (request) request.status = status
         dirty = true
       },
+      transportError: (error, attempt) => { processCall.transportError?.(error, attempt) },
       rawResponse: (text) => {
         processCall.rawResponse(text)
         const raw = record.transportResponse

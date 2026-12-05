@@ -7,7 +7,6 @@ import { reviewIdFor, useReviewStore, type ReviewEvidence, type ReviewItem } fro
 import { contentRevision, loadIngestRun, readIngestRunSource, updateIngestRun, type IngestRun } from "./ingest-run"
 import { inspectIngestContent } from "./ingest-acceptance"
 import { checkFormat, checkKnowledge, checkSupplements, type ReviewMaterial } from "./review-checks"
-import { locateReviewQuote } from "./review-checks/evidence"
 import { reviewMaterialSegments } from "./review-checks/segments"
 import { MODEL_RULES } from "./review-checks/model"
 import { DEFAULT_INGEST_PROMPTS, loadProjectIngestPrompts } from "./ingest-prompts"
@@ -21,14 +20,24 @@ import { retireStaleStructureItems } from "./review-structure-retire"
 import { assertIngestSnapshotsUnchanged } from "./ingest-write-guard"
 import { recoverReviewRepair, recoverStageRepairs, repairReviewIssues, deduplicateReviewIssues } from "./ingest-review-repair"
 import { withIngestPipeline } from "./ingest-pipeline"
-import { ensureReviewBatchPlan, reviewBatchError, reviewCorpusIdentity, retrieveReviewBatch, retrievalEvidenceCurrent } from "./ingest-review-batches"
+import { ensureReviewBatchPlan, reviewBatchError, reviewRetrievalComplete, reviewCorpusIdentity, retrieveReviewBatch, retrievalEvidenceCurrent } from "./ingest-review-batches"
 import type { FileNode } from "@/types/wiki"
-import { createCodeConflictAnalyzer } from "./code-conflict-analysis"
+import { isPublishableConflict, reconcilePublishedConflicts } from "./conflict-recheck"
 
 type NewReview = Omit<ReviewItem, "id" | "resolved" | "createdAt">
 type Material = ReviewMaterial
 const STEPS = ["format", "content", "knowledge", "supplement"] as const
 const MAX_REVIEW_REQUESTS = 16
+
+/** 同一页后续的普通合并无法证明本轮暂缓的差异已裁定。 */
+function deferredMergePaths(run: IngestRun): Set<string> {
+  const deferred = new Set<string>()
+  for (const event of run.events) {
+    if (!event.path) continue
+    if (event.mergeDisposition === "deferred" || event.outcome === "保留原有关键结论，差异留待写入后核查") deferred.add(event.path)
+  }
+  return deferred
+}
 
 /** 相同证据的复查复用身份；正文实质变化产生新发生版本，标题不参与身份。 */
 async function makeReview(run: IngestRun, item: NewReview, identity: string): Promise<ReviewItem> {
@@ -80,16 +89,28 @@ export async function hasCurrentReviewEvidence(projectPath: string, run: IngestR
   } catch { return false }
 }
 
+/** 自动检查结果保留在运行记录，人工队列只接收完成核查的关键事实冲突。 */
+function publishableIngestIssues(review: NonNullable<IngestRun["review"]>): ReviewItem[] {
+  const completedChecks = (review.batches ?? []).flatMap((batch) =>
+    Object.entries(batch.checks).filter(([id, check]) => /^existing-knowledge(?::|$)/.test(id) && check.status === "complete").flatMap(([, check]) => check.items),
+  )
+  const verifiedIds = new Set(completedChecks.map((item) => item.id))
+  return (review.stepItems.knowledge ?? []).filter((item) =>
+    isPublishableConflict(item) &&
+    (review.steps.knowledge?.status === "complete" || verifiedIds.has(item.id)),
+  )
+}
+
 /** 显式取消仍保留已完成检查的有效事项；取消状态与人工处理状态分别保存。 */
 export async function publishInterruptedIngestReview(projectPath: string, runId: string): Promise<void> {
   await withProjectLock(projectPath, async () => {
     const run = await loadIngestRun(projectPath, runId)
     if (!run.review || run.reviewStatus !== "cancelled") return
     const historical = !await hasCurrentReviewEvidence(projectPath, run)
-    const items = Object.values(run.review.stepItems).flat().map((item) => ({ ...item, historical }))
+    const { items, retired } = await reconcilePublishedConflicts(projectPath, publishableIngestIssues(run.review).map((item) => ({ ...item, historical })), historical ? [] : await loadReviewItems(projectPath))
     if (!items.length) return
-    await saveReviewItems(projectPath, items)
-    if (useWikiStore.getState().project?.path === projectPath) useReviewStore.getState().addItems(items)
+    await saveReviewItems(projectPath, [...retired, ...items])
+    if (useWikiStore.getState().project?.path === projectPath) useReviewStore.getState().setItems(await loadReviewItems(projectPath))
     await updateIngestRun(projectPath, runId, (state) => { if (state.review && state.reviewStatus === "cancelled") state.review.issueIds = items.map((item) => item.id) })
   })
 }
@@ -161,28 +182,55 @@ async function executeIngestReview(projectPath: string, runId: string, config: L
     }
   })
   let run = await loadIngestRun(projectPath, runId)
-  // 当前问题复核使用另存的消费快照，原 run 的写入前后正文永不被重试改写。
-  if (run.review?.currentPages) for (const [path, content] of Object.entries(run.review.currentPages)) {
-    // 历史事件可能引用未提交的候选页；仅在本次消费材料中补入当前页，不改写原运行快照。
-    run.pages[path] = { ...run.pages[path], path, before: run.review.automaticRepair ? run.pages[path]?.before ?? null : null, after: content, revision: await contentRevision(content), unitIds: run.pages[path]?.unitIds ?? [], mode: run.pages[path]?.mode ?? "maintenance" }
-  }
+  // 取得共享执行位后再读取本轮正文；排队期间可能有其他子块更新同一页。
+  const retry = run.reviewRetry
+  const retrySnapshot = !retry ? undefined : await withProjectLock(projectPath, async () => {
+    const pages: Record<string, string> = {}
+    for (const path of new Set([...Object.keys(run.pages), ...Object.keys(run.review?.currentPages ?? {}), ...retry.paths])) {
+      pages[path] = await readFile(`${projectPath}/${path}`)
+    }
+    const changed = Object.entries(pages).some(([path, text]) => text !== (run.review?.currentPages?.[path] ?? run.pages[path]?.after))
+    const staleEvidence = Boolean(run.review) && !await hasCurrentReviewEvidence(projectPath, run)
+    return { pages, changed, staleEvidence, all: retry.all, previousError: retry.previousError }
+  })
+  const repairedPages = retrySnapshot?.changed && run.autoRepair ? await recoverReviewRepair(projectPath, runId) : undefined
   const source = await readIngestRunSource(projectPath, runId)
   const [schema, prompts, paths] = await Promise.all([loadProjectSchema(projectPath, "generation"), loadProjectIngestPrompts(projectPath), wikiPaths(projectPath)])
   const purpose = await fileExists(`${projectPath}/purpose.md`) ? await readFile(`${projectPath}/purpose.md`) : ""
-  let materials = await materialsFor(run, source)
+  let materials: Material[] = []
   const rules = { schema, purpose, system: MODEL_RULES, background: prompts.backgroundReview, filter: prompts.review, content: prompts.acceptance }
-  await diagnostics.save("review-input.json", { materials, rules, outputLanguage: useWikiStore.getState().outputLanguage })
   const { apiKey: _key, ...modelConfig } = config
-  const rulesRevision = await contentRevision(JSON.stringify({ engineVersion: 15, ...rules, modelConfig, outputLanguage: useWikiStore.getState().outputLanguage }))
+  const rulesRevision = await contentRevision(JSON.stringify({ engineVersion: 18, ...rules, modelConfig, outputLanguage: useWikiStore.getState().outputLanguage }))
   const corpusIdentity = await reviewCorpusIdentity(projectPath)
   signal?.throwIfAborted()
   await updateIngestRun(projectPath, runId, (state) => {
     signal?.throwIfAborted()
     state.reviewStatus = "running"
     state.reviewExecutionId = executionId
+    if (retrySnapshot) {
+      const { pages, changed, staleEvidence } = retrySnapshot
+      const previous = state.review
+      if (previous || retrySnapshot.previousError) {
+        (state.reviewHistory ??= []).push({
+          ...(previous ? structuredClone(previous) : { revision: state.revision, steps: {}, stepItems: {}, issueIds: [], updatedAt: state.updatedAt }),
+          historical: changed || staleEvidence || previous?.historical,
+          error: retrySnapshot.previousError,
+        })
+      }
+      if (changed || staleEvidence || retrySnapshot.all) {
+        const automaticRepair = changed
+          ? Boolean(repairedPages && Object.entries(pages).every(([path, text]) => repairedPages[path] === text))
+          : previous?.automaticRepair
+        state.review = { revision: state.revision, steps: {}, stepItems: {}, issueIds: [], updatedAt: Date.now(),
+          currentPages: changed ? pages : previous?.currentPages, automaticRepair }
+      }
+      delete state.reviewRetry
+    }
     if (!state.review || state.review.revision !== state.revision || state.review.model?.rulesRevision !== rulesRevision) {
-      if (state.review) (state.reviewHistory ??= []).push(structuredClone(state.review))
-      state.review = { revision: state.revision, steps: {}, stepItems: {}, issueIds: [], updatedAt: Date.now(), currentPages: state.review?.currentPages, automaticRepair: state.review?.automaticRepair }
+      // 本轮有新提交时，旧修复快照只进历史，继续核查最新落盘正文。
+      const previous = state.review?.revision === state.revision ? state.review : undefined
+      if (state.review?.model) (state.reviewHistory ??= []).push(structuredClone(state.review))
+      state.review = { revision: state.revision, steps: {}, stepItems: {}, issueIds: [], updatedAt: Date.now(), currentPages: previous?.currentPages, automaticRepair: previous?.automaticRepair }
     }
     // 兼容旧记录，但不再按自动修复的快速发布标记跳过审阅。
     delete state.review.localRepairVerified
@@ -198,11 +246,13 @@ async function executeIngestReview(projectPath: string, runId: string, config: L
   })
   await recoverStageRepairs(projectPath, runId, config, schema, signal)
   await refreshMaterials()
+  await diagnostics.save("review-input.json", { materials, rules, outputLanguage: useWikiStore.getState().outputLanguage })
   await ensureReviewBatchPlan(projectPath, run, rulesRevision)
   async function refreshMaterials(): Promise<void> {
     run = await loadIngestRun(projectPath, runId)
+    // 复核消费自己的快照，原运行的提交记录继续保留。
     for (const [path, after] of Object.entries(run.review?.currentPages ?? {})) {
-      run.pages[path] = { path, before: run.pages[path]?.before ?? null, after, revision: await contentRevision(after), unitIds: run.pages[path]?.unitIds ?? [], mode: run.pages[path]?.mode ?? "maintenance" }
+      run.pages[path] = { path, before: run.review?.automaticRepair ? run.pages[path]?.before ?? null : null, after, revision: await contentRevision(after), unitIds: run.pages[path]?.unitIds ?? [], mode: run.pages[path]?.mode ?? "maintenance" }
     }
     materials = await materialsFor(run, source)
   }
@@ -229,27 +279,33 @@ async function executeIngestReview(projectPath: string, runId: string, config: L
     try {
       if (step === "format") {
         const pages = materials.filter((entry) => entry.id.startsWith("after-"))
-        const referenceIssues = await inspectWikiReferences(projectPath, pages)
-        const result = checkFormat({ pages, schema, signal, referenceIssues })
+        const result = checkFormat({ pages, schema, signal })
+        try { result.issues.push(...await inspectWikiReferences(projectPath, pages)) }
+        catch (error) {
+          signal?.throwIfAborted()
+          status = "incomplete"
+          reason = `引用检查未完成：${error instanceof Error ? error.message : String(error)}`
+        }
         if (result.status !== "complete") throw new Error(result.reason ?? "格式检查未完成")
         for (const issue of result.issues) {
-          const page = run.pages[issue.pages[0]]
-          items.push(await makeReview(run, { type: "structure", ...(issue.manual ? { subtype: "失效引用", repair: { status: "unresolved" as const, reason: "缺失引用交人工确认，不自动补页或改写目标" } } : {}), title: issue.description, description: issue.description, affectedPages: [page.path], evidence: materials.filter((entry) => entry.path === page.path && entry.id.startsWith("after-")), options: [] }, `${page.path}\0${issue.description}`))
+          const path = issue.pages[0]
+          items.push(await makeReview(run, { type: "structure", ...(issue.manual ? { subtype: "失效引用", repair: { status: "unresolved" as const, reason: "现有证据无法唯一定位，保留原引用供运行记录核查" } } : {}), title: issue.description, description: issue.description, affectedPages: [path], evidence: pages.filter((entry) => entry.path === path), options: [] }, `${path}\0${issue.description}`))
         }
       } else if (step === "content") {
         if (run.review?.currentPages && !run.review.automaticRepair) { status = "not-applicable"; reason = "当前页已由后续操作修改；原来源转换的校验保留原版本报告" }
         else if (run.writeStatus !== "complete") { status = "not-applicable"; reason = "来源入库未完成，尚待补写的内容不判遗漏" }
         else {
           const result = await inspectIngestContent({ projectPath, sourceIdentity: run.sourceIdentity, sourcePath: run.sourcePath, sourceContent: source, schema, purpose, writtenPaths: Object.keys(run.pages), llmConfig: config, prompts, signal, coverageChecks: current.review?.coverageChecks,
+            processLog: diagnostics.process,
             onCoverageStart: () => { attemptRequests = 0 },
             onCoverageSegment: async (id, result) => { await updateIngestRun(projectPath, runId, (state) => { if (state.review && state.reviewExecutionId === executionId) (state.review.coverageChecks ??= {})[id] = result }) },
             beforePages: Object.fromEntries(Object.values(run.pages).filter((page) => page.before !== null).map((page) => [page.path, page.before!])),
             pageSnapshot: { pages: Object.fromEntries(Object.values(run.pages).map((page) => [page.path, page.after])), knownPagePaths: paths } })
           for (const issue of result.rounds.flatMap((round) => round.issues).filter((issue) => issue.kind === "coverage")) {
-            const origin = materials.find((entry) => (entry.id === "source" || entry.id.startsWith("before-")) && locateReviewQuote(entry.text, issue.sourceEvidence))
-            if (!origin) throw new Error("内容校验来源或旧页证据无法定位")
-            const range = locateReviewQuote(origin.text, issue.sourceEvidence)!
-            const evidence: ReviewEvidence[] = [{ ...origin, text: issue.sourceEvidence, ...range }]
+            if (!issue.sourceReference) throw new Error("内容校验缺少程序定位的来源证据")
+            const reference = issue.sourceReference
+            const evidence: ReviewEvidence[] = [{ ...reference,
+              snapshot: { runId: run.runId, side: reference.path === run.sourcePath ? "source" : "before" } }]
             for (const path of issue.pages) {
               const page = materials.find((entry) => entry.path === path && entry.id.startsWith("after-"))
               if (page) evidence.push(page)
@@ -270,7 +326,11 @@ async function executeIngestReview(projectPath: string, runId: string, config: L
     if (step !== "supplement" && items.length) {
       attemptRequests = 0
       try {
-        items = await repairReviewIssues(projectPath, runId, step, items, config, schema, signal, executionId)
+        const heldPages = deferredMergePaths(run)
+        const held = new Set(items.filter((item) => (step === "content" || item.type === "duplicate")
+          && item.affectedPages?.some((page) => heldPages.has(page))))
+        const repaired = await repairReviewIssues(projectPath, runId, step, items.filter((item) => !held.has(item)), config, schema, signal, executionId)
+        items = [...repaired, ...held]
         await refreshMaterials()
         await ensureReviewBatchPlan(projectPath, run, rulesRevision)
       } catch (error) {
@@ -279,15 +339,6 @@ async function executeIngestReview(projectPath: string, runId: string, config: L
         reason = [reason, `自动处理未完成：${String(error)}`].filter(Boolean).join("；")
         items = items.map((item) => ({ ...item, repair: { status: "unresolved", reason: reason! } }))
       }
-    }
-    if (step === "content") for (const event of run.events.filter((entry) => entry.kind === "merge" && entry.reviewRequired)) {
-      // 合并候选来自事件固定快照，与当前文件不同不代表审阅消费的当前页面已变化。
-      const candidateEvidence: ReviewEvidence[] = await Promise.all(Object.entries(event.candidateSnapshots ?? {}).map(async ([path, text]) => ({ path, text, revision: await contentRevision(text), startLine: 1, endLine: text.split("\n").length,
-        snapshot: { runId: run.runId, side: "candidate", eventId: event.id } })))
-      if (!candidateEvidence.length && !materials.some((entry) => entry.path === event.path)) {
-        status = "incomplete"; reason = [reason, `实际合并失败缺少页面证据：${event.path}`].filter(Boolean).join("；"); continue
-      }
-      items.push(await makeReview(run, { type: "merge", title: `合并失败：${event.path}`, description: [event.reason, event.details].filter(Boolean).join("\n"), outcome: event.outcome, evidence: [...materials.filter((entry) => entry.path === event.path), ...candidateEvidence], affectedPages: [...new Set([...(event.path ? [event.path] : []), ...candidateEvidence.map((entry) => entry.path)])], options: [] }, event.id))
     }
     items = await deduplicateReviewIssues(items)
     diagnostics.event("review-step-finish", { step, status, reason, items, elapsedMs: Date.now() - stepStarted })
@@ -304,29 +355,33 @@ async function executeIngestReview(projectPath: string, runId: string, config: L
     const current = await loadIngestRun(projectPath, runId)
     if (!current.review || current.revision !== run.revision || current.reviewExecutionId !== executionId) return
     const historical = !await hasCurrentReviewEvidence(projectPath, current)
-    const items = [...new Map(Object.values(current.review.stepItems).flat().map((item) => [item.id, { ...item, historical }])).values()]
+    const stored = historical ? [] : await loadReviewItems(projectPath)
+    const { items, retired: duplicates } = await reconcilePublishedConflicts(projectPath, publishableIngestIssues(current.review).map((item) => ({ ...item, historical })), stored)
+    signal?.throwIfAborted()
     const currentIds = new Set(items.map((item) => item.id))
     const repairedIds = new Set((current.repairAttempts ?? []).filter((entry) => entry.status === "verified").flatMap((entry) => entry.issues.map((item) => item.id)))
-    const stored = historical ? [] : await loadReviewItems(projectPath)
     const retired: ReviewItem[] = stored.filter((item) => repairedIds.has(item.id) && !currentIds.has(item.id)).map((item) => ({ ...item, historical: true }))
     // 格式检查完整覆盖了本次写入的页面；这些页面上旧版本报出而本轮未重现的结构事项已过期。
     const structureChecked = current.review.steps.format?.status === "complete" ? Object.values(current.pages).map((page) => page.path) : []
-    retired.push(...retireStaleStructureItems(stored.filter((item) => !retired.some((entry) => entry.id === item.id)), structureChecked, currentIds))
+    const currentStructureIds = (current.review.stepItems.format ?? []).map((item) => item.id)
+    retired.push(...retireStaleStructureItems(stored.filter((item) => !retired.some((entry) => entry.id === item.id)), structureChecked, currentStructureIds))
 
     const localResolutions = useWikiStore.getState().project?.path === projectPath
       ? useReviewStore.getState().items.filter((item) => item.resolutionUpdatedAt) : []
-    await saveReviewItems(projectPath, [...retired, ...items, ...localResolutions])
+    // 先保存本地人工操作，后端按处理时间合并；最后写入本次证据和替代关系。
+    await saveReviewItems(projectPath, [...localResolutions, ...retired, ...duplicates, ...items])
     // 回读后端合并结果，保留外部客户端的人工处理状态和历史兼容字段。
     if (useWikiStore.getState().project?.path === projectPath) useReviewStore.getState().setItems(await loadReviewItems(projectPath))
     await updateIngestRun(projectPath, runId, (state) => {
       if (!state.review || state.reviewExecutionId !== executionId) return
+      state.review.historical = historical
       state.review.issueIds = items.map((item) => item.id)
       state.review.statistics = { ...statistics, elapsedMs: previousElapsed + Date.now() - started }
       const incomplete = historical || Object.values(state.review.steps).some((step) => step.status === "incomplete")
       state.reviewStatus = incomplete ? (items.length ? "partial" : "incomplete") : "complete"
       state.reviewRequested = false
       if (historical) state.reviewError = "审阅消费的页面已变化，结论保留为历史，需复核当前版本"
-      else if (incomplete) state.reviewError = Object.values(state.review.steps).filter((step) => step.status === "incomplete").map((step) => step.reason).filter(Boolean).join("；")
+      else if (incomplete) state.reviewError = [...new Set(Object.values(state.review.steps).filter((step) => step.status === "incomplete").map((step) => step.reason).filter(Boolean))].join("；")
       else delete state.reviewError
     })
   })
@@ -345,17 +400,16 @@ async function executeKnowledgeBatches(
   if (!batches.length) return { items: [], status: "incomplete", reason: "没有实际知识页，未建立空审阅批次" }
   const reasons: string[] = []
   const collected: ReviewItem[] = []
-  const analyzeCode = createCodeConflictAnalyzer(projectPath, config, signal, diagnostics.process, useWikiStore.getState().outputLanguage)
   const checks = stage === "knowledge" ? [{
     id: "existing-knowledge", types: ["contradiction", "duplicate"],
-    task: "一次检查本次实际页面及检索所得相关正文的事实冲突与实质重复；覆盖单页内部、同批页面之间及本批与已有知识之间。冲突保留双方证据，重复说明整页或局部范围、独立用途和独有内容；有事实分歧时只报冲突，不通过去重决定事实取舍",
+    task: "一次检查本次实际页面、原始来源及相关正文的关键事实冲突与实质重复。原始来源用于核对页面的事实、适用版本及条件。冲突保留双方证据，重复说明范围、独立用途和独有内容；有事实分歧时只报冲突，不通过去重决定事实取舍",
   }] : [{ id: "suggestion", types: ["suggestion"], task: "一次核对必要的知识补充建议，合并缺页与研究的同一未知。只报直接影响当前主题理解或使用的重要未知；一般信息不全、缺源码验证、缺独立概念页不报。已标未知且无新关键影响证据不重复报告" }]
 
   for (const batch of batches) {
     signal?.throwIfAborted()
     if ((await loadIngestRun(projectPath, run.runId)).reviewExecutionId !== executionId) throw new Error("审阅执行已失效")
     const reusable = Boolean(batch.retrieval && (corpusIdentity ? batch.dependency === corpusIdentity : stage === "supplement") && await retrievalEvidenceCurrent(projectPath, batch.retrieval))
-    if (reusable && batch.retrieval?.status === "completed" && checks.every((check) => Object.entries(batch.checks).some(([id]) => id === check.id || id.startsWith(`${check.id}:`)) && Object.entries(batch.checks).filter(([id]) => id === check.id || id.startsWith(`${check.id}:`)).every(([, saved]) => saved.status === "complete"))) { collected.push(...Object.entries(batch.checks).filter(([id]) => checks.some((check) => id === check.id || id.startsWith(`${check.id}:`))).flatMap(([, check]) => check.items)); continue }
+    if (reusable && reviewRetrievalComplete(batch.retrieval) && checks.every((check) => Object.entries(batch.checks).some(([id]) => id === check.id || id.startsWith(`${check.id}:`)) && Object.entries(batch.checks).filter(([id]) => id === check.id || id.startsWith(`${check.id}:`)).every(([, saved]) => saved.status === "complete"))) { collected.push(...Object.entries(batch.checks).filter(([id]) => checks.some((check) => id === check.id || id.startsWith(`${check.id}:`))).flatMap(([, check]) => check.items)); continue }
     resetBudget()
     const started = Date.now()
     const beforeStatistics = statistics()
@@ -381,7 +435,7 @@ async function executeKnowledgeBatches(
     await save()
     diagnostics.event("review-batch-start", { batchId: batch.batchId, index: batch.index, total: batches.length, pageRefs: batch.pageRefs, attempt: batch.attempts })
     try {
-      const retrieval = stage === "supplement" && batch.retrieval ? batch.retrieval : await retrieveReviewBatch(projectPath, run, batch, reusable, diagnostics.process, Math.max(40_000, Math.min(160_000, Math.floor((config.maxContextSize ?? 128_000) / 4))))
+      const retrieval = stage === "supplement" && batch.retrieval ? batch.retrieval : await retrieveReviewBatch(projectPath, run, batch, reusable, diagnostics.process, Math.max(40_000, Math.min(320_000, Math.floor((config.maxContextSize ?? 128_000) / 2))))
       signal?.throwIfAborted()
       // 证据变化会使消费它的模型结论失效；成功目标的检索断点仍保留。
       if (JSON.stringify(batch.retrieval?.evidence) !== JSON.stringify(retrieval.evidence)) batch.checks = {}
@@ -389,9 +443,10 @@ async function executeKnowledgeBatches(
       batch.retrieval = retrieval
       batch.dependency = corpusIdentity
       await save()
-      const failures: string[] = retrieval.status === "completed" ? [] : [reviewBatchError(batch, batches.length, retrieval)]
+      const failures: string[] = reviewRetrievalComplete(retrieval) ? [] : [reviewBatchError(batch, batches.length, retrieval)]
       if (!["disabled", "failed"].includes(retrieval.status)) {
         const inputs = [...materials.filter((entry) => entry.id.startsWith("after-") && batch.pageRefs.some((ref) => ref.path === entry.path)),
+          ...materials.filter((entry) => stage === "knowledge" && entry.id === "source"),
           ...retrieval.evidence.map((entry) => ({ id: entry.id, path: entry.path, revision: entry.revision, text: entry.text, ...entry.range }))]
         const context = { projectPurpose: purpose, ...reviewRetrievalContext(retrieval) }
         // 小批次保持一次检查；超出容量时固定分段，每段都保存消费范围及独立结果。
@@ -409,15 +464,14 @@ async function executeKnowledgeBatches(
               targetPaths: segment.filter((entry) => entry.id.startsWith("after-")).map((entry) => entry.path),
             }
             const result = stage === "knowledge"
-              ? await checkKnowledge({ ...checkOptions, analyzeCode, onScopeCheck: async (verdict, evidence) => {
-                await updateIngestRun(projectPath, run.runId, (state) => { if (state.review && state.reviewExecutionId === executionId) (state.review.scopeChecks ??= []).push({ verdict, evidence }) })
+              ? await checkKnowledge({ ...checkOptions, criticalOnly: true, onScopeCheck: async (verdict, evidence, reason) => {
+                await updateIngestRun(projectPath, run.runId, (state) => { if (state.review && state.reviewExecutionId === executionId) (state.review.scopeChecks ??= []).push({ verdict, evidence, reason }) })
               } })
               : await checkSupplements(checkOptions)
             signal?.throwIfAborted()
             const findings = result.issues
             if (findings.some((issue) => !check.types.includes(issue.type))) throw new Error("审阅响应类型超出本次检查范围")
-            for (const issue of findings) items.push(await makeReview(run, { ...issue, options: [] }, `${issue.affectedPages.slice().sort().join("|")}\0${issue.evidence.map((entry) => entry.text).sort().join("|")}`))
-            for (const issue of result.pending ?? []) items.push(await makeReview(run, { ...issue, type: "confirm", options: [] }, `confirm\0${issue.affectedPages.slice().sort().join("|")}\0${issue.evidence.map((entry) => entry.text).sort().join("|")}`))
+            for (const issue of findings) items.push(await makeReview(run, { ...issue, critical: Boolean(issue.conflictReview) || undefined, options: [] }, `${issue.affectedPages.slice().sort().join("|")}\0${issue.evidence.map((entry) => entry.text).sort().join("|")}`))
             if (result.status !== "complete") { error = result.reason ?? "知识检查未完成"; failures.push(`${checkId}：${error}`) }
           } catch (failure) {
             signal?.throwIfAborted()

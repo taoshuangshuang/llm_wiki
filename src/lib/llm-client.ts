@@ -8,7 +8,7 @@ import { beginLlmObservation, type LlmObservation } from "./llm-observer"
 export type { ChatMessage, ContentBlock, RequestOverrides } from "./llm-providers"
 export { isFetchNetworkError } from "./tauri-fetch"
 
-/** 传输层瞬时故障的自动重试次数与间隔；端点返回的错误不在此列。 */
+/** 传输中断及临时网关故障在交付正文前最多重试一次。 */
 const TRANSPORT_RETRY_LIMIT = 1
 const TRANSPORT_RETRY_DELAY_MS = 1000
 
@@ -39,7 +39,7 @@ function bufferedStreamCallbacks(callbacks: StreamCallbacks): StreamCallbacks {
   }
 }
 
-function streamFinishReason(record: string): string | undefined {
+function streamFinishReason(record: string, usesResponses: boolean): string | undefined {
   const payload = record.startsWith("data:") ? record.slice(5).trim() : record.trim()
   if (!payload.startsWith("{")) return undefined
   try {
@@ -48,6 +48,13 @@ function streamFinishReason(record: string): string | undefined {
       delta?: { stop_reason?: string | null }
       stop_reason?: string | null
       candidates?: Array<{ finishReason?: string | null }>
+      type?: string
+      response?: { incomplete_details?: { reason?: string } | null }
+    }
+    if (usesResponses) {
+      if (value.type === "response.completed") return "completed"
+      if (value.type === "response.incomplete") return value.response?.incomplete_details?.reason ?? "incomplete"
+      return undefined
     }
     return value.choices?.[0]?.finish_reason
       ?? value.delta?.stop_reason
@@ -59,12 +66,17 @@ function streamFinishReason(record: string): string | undefined {
   }
 }
 
-function responseFinishReason(payload: unknown): string | undefined {
+function responseFinishReason(payload: unknown, usesResponses: boolean): string | undefined {
   if (!payload || typeof payload !== "object") return undefined
   const value = payload as {
     choices?: Array<{ finish_reason?: string | null }>
     stop_reason?: string | null
     candidates?: Array<{ finishReason?: string | null }>
+    status?: string
+    incomplete_details?: { reason?: string } | null
+  }
+  if (usesResponses) {
+    return value.status === "incomplete" ? value.incomplete_details?.reason ?? "incomplete" : value.status
   }
   return value.choices?.[0]?.finish_reason
     ?? value.stop_reason
@@ -126,7 +138,16 @@ function parseEndpointErrorEnvelope(record: string): Error | null {
   if (!payload.startsWith("{")) return null
 
   try {
-    const parsed = JSON.parse(payload) as EndpointErrorEnvelope
+    const parsed = JSON.parse(payload) as EndpointErrorEnvelope & {
+      type?: string
+      response?: { error?: { message?: string } | null }
+    }
+    if (parsed.type === "response.failed") {
+      return new Error(parsed.response?.error?.message ?? "OpenAI Responses request failed")
+    }
+    if (parsed.type === "response.refusal.delta" || parsed.type === "response.refusal.done") {
+      return new Error("OpenAI Responses request was refused")
+    }
     const message = typeof parsed.error === "string"
       ? parsed.error
       : parsed.error?.message
@@ -301,6 +322,7 @@ async function streamChatOnce(
   }
 
   const providerConfig = getProviderConfig(config)
+  const usesResponses = config.provider === "custom" && config.apiMode === "openai_responses"
 
   // Combined abort: (a) user cancel, (b) our long-horizon timeout.
   // The long timeout is a backstop for truly stuck requests; it's NOT
@@ -362,11 +384,15 @@ async function streamChatOnce(
         onDone()
         return
       }
-      if (isFetchNetworkError(err)) {
+      // 原生 IPC 在连接失败时可能以字符串拒绝，统一后再识别传输故障。
+      const failure = err instanceof Error ? err : new Error(String(err))
+      if (isFetchNetworkError(failure)) {
+        observation?.transportError?.(failure, transportAttempt + 1)
         if (timeoutFired) {
           onError(new Error(`Request timed out after ${Math.round(timeoutMs / 60000)} min. Try a faster model or a smaller context.`))
           return
         }
+        if (requestTransportRetry()) return
         // Fast fetch failure: DNS, TLS handshake, connection refused,
         // wrong endpoint, CORS preflight rejection, etc. All webviews
         // collapse this class of failure into an opaque error — point
@@ -374,12 +400,17 @@ async function streamChatOnce(
         onError(new Error(`Network error reaching ${providerConfig.url}. Check endpoint URL, API key, and connectivity.`))
         return
       }
-      onError(err instanceof Error ? err : new Error(String(err)))
+      onError(failure)
       return
     }
 
     observation?.httpStatus(response.status)
     if (!response.ok) {
+      if ([502, 503, 504].includes(response.status) && requestTransportRetry()) {
+        // 本次响应不会被消费，释放底层读取资源。
+        try { await response.body?.cancel() } catch { /* 传输已经关闭 */ }
+        return
+      }
       let errorDetail = `HTTP ${response.status}: ${response.statusText}`
       try {
         const body = await response.text()
@@ -416,7 +447,12 @@ async function streamChatOnce(
         observation?.rawResponse(raw)
         const payload: unknown = JSON.parse(raw)
         const content = providerConfig.parseResponse(payload)
-        const finishReason = responseFinishReason(payload)
+        const finishReason = responseFinishReason(payload, usesResponses)
+        if (usesResponses && !isTokenLimitFinishReason(finishReason) &&
+          finishReason !== "completed") {
+          onError(new Error("OpenAI Responses request did not complete"))
+          return
+        }
         if (!content) {
           if (isTokenLimitFinishReason(finishReason)) {
             onDone({ finishReason, truncated: true })
@@ -497,7 +533,7 @@ async function streamChatOnce(
       if (!trimmed) return null
 
       reasoningCharsObserved += countReasoningCharsInLine(trimmed)
-      finishReason = streamFinishReason(trimmed) ?? finishReason
+      finishReason = streamFinishReason(trimmed, usesResponses) ?? finishReason
       recordReasoning(trimmed)
       const token = providerConfig.parseStream(trimmed)
       if (token !== null) {
@@ -546,6 +582,11 @@ async function streamChatOnce(
             return
           }
         }
+      }
+
+      if (usesResponses && finishReason !== "completed" && !isTokenLimitFinishReason(finishReason)) {
+        onError(new Error("OpenAI Responses stream did not complete"))
+        return
       }
 
       // Stream ended cleanly. If the model produced thinking tokens

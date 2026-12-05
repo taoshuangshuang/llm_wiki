@@ -40,6 +40,25 @@ beforeEach(() => {
 afterEach(async () => { await act(async () => view?.unmount()); view = undefined })
 
 describe("Wiki 检查运行结果展示", () => {
+  it("按长页拆分建议筛选时显示页面、正文字符数和整理建议", async () => {
+    const page = "archive/历史知识.md"
+    const detail = "正文 62,166 个字符。建议按章节和独立用途整理。"
+    vi.mocked(runStructuralLint).mockResolvedValueOnce([
+      { type: "long-page", severity: "info", page, detail, bodyCharCount: 62_166 },
+      { type: "orphan", severity: "info", page: "other.md", detail: "孤儿页" },
+    ])
+    await act(async () => { view = create(<LintView />) })
+    await act(async () => view!.root.findAllByType("button").find((button) => button.children.includes("lint.runLint"))!.props.onClick())
+    const filter = view!.root.findAllByType("select").find((select) => select.props["aria-label"] === "lint.filterType")!
+    await act(async () => filter.props.onChange({ target: { value: "long-page" } }))
+    expect(view!.root.findAllByType("option").find((option) => option.props.value === "long-page")?.children.join(""))
+      .toBe("lint.typeLabels.long-page (1)")
+    expect(view!.root.findAllByType("div").some((element) => element.children.includes(page))).toBe(true)
+    expect(view!.root.findAllByType("p").some((paragraph) => paragraph.children.includes(detail))).toBe(true)
+    expect(view!.root.findAllByType("p").some((paragraph) => paragraph.children.includes("孤儿页"))).toBe(false)
+    expect(runWikiReview).not.toHaveBeenCalled()
+  })
+
   it("暂停后确认重置，清空进度并切回开始检查；取消确认则保留原状态", async () => {
     useLintRunStore.getState().update("/project", { paused: true, hasRun: true, runSemantic: true, progress: { completed: 36, total: 64 } })
     useLintStore.getState().setItems([{ id: "old", type: "semantic", severity: "warning", page: "A.md", detail: "旧检查问题", createdAt: 0 }])

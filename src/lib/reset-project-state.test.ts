@@ -45,8 +45,6 @@ describe("resetProjectState — Zustand stores", () => {
         c1: { content: "partial", agentEvents: [] },
         c2: { content: "another stream", agentEvents: [] },
       },
-      mode: "ingest",
-      ingestSource: "/some/file",
     })
 
     await resetProjectState()
@@ -58,8 +56,6 @@ describe("resetProjectState — Zustand stores", () => {
     expect(chat.isStreaming).toBe(false)
     expect(chat.streamingContent).toBe("")
     expect(chat.conversationStreams).toEqual({})
-    expect(chat.mode).toBe("chat")
-    expect(chat.ingestSource).toBeNull()
   })
 
   it("clears review store items", async () => {

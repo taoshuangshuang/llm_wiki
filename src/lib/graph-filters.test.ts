@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest"
 import type { GraphEdge, GraphNode } from "@/lib/wiki-graph"
-import { applyGraphFilters, DEFAULT_GRAPH_FILTERS, hasActiveGraphFilters, isStructuralGraphNode, type GraphFilterState } from "./graph-filters"
+import { applyGraphFilters, DEFAULT_GRAPH_FILTERS, hasActiveGraphFilters, isStructuralGraphNode, setGraphTypeVisible, type GraphFilterState } from "./graph-filters"
 
 const nodes: GraphNode[] = [
   { id: "index", label: "Index", type: "other", path: "/p/wiki/index.md", linkCount: 4, community: 0 },
@@ -52,6 +52,18 @@ describe("graph filters", () => {
 
     expect(out.nodes.map((n) => n.id)).not.toContain("source-c")
     expect(out.edges.some((e) => e.source === "source-c" || e.target === "source-c")).toBe(false)
+  })
+
+  it("limits displayed types and lets users enable a hidden type", () => {
+    const graphNodes = [
+      { ...nodes[1], type: "module" },
+      { ...nodes[2], type: "topic" },
+      { ...nodes[3], type: "custom" },
+    ]
+    const filters = makeFilters({ visibleTypes: new Set(["module", "topic"]) })
+    expect(applyGraphFilters(graphNodes, edges, filters).nodes.map((node) => node.type)).toEqual(["module", "topic"])
+    const expanded = setGraphTypeVisible(filters, "custom", true)
+    expect(applyGraphFilters(graphNodes, edges, expanded).nodes).toEqual(graphNodes)
   })
 
   it("hides manually selected nodes", () => {

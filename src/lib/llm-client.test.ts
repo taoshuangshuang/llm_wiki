@@ -79,8 +79,8 @@ describe("streamChat — transient transport retry", () => {
     vi.useRealTimers()
   })
 
-  const erroredBody = (message: string) => new Response(new ReadableStream<Uint8Array>({
-    start(controller) { controller.error(new Error(message)) },
+  const erroredBody = (message: string, native = false) => new Response(new ReadableStream<Uint8Array>({
+    start(controller) { controller.error(native ? message : new Error(message)) },
   }), { status: 200 })
   const completeBody = (text: string) => new Response(new ReadableStream<Uint8Array>({
     start(controller) {
@@ -89,9 +89,22 @@ describe("streamChat — transient transport retry", () => {
     },
   }), { status: 200 })
 
-  it("retries once when the body fails before any content was delivered", async () => {
+  it("retries a native IPC connection error before response headers", async () => {
+    mockHttpFetch.mockRejectedValueOnce("error sending request for url (https://x/v1/messages)")
+      .mockResolvedValueOnce(completeBody("核对完成"))
+    const callbacks = { onToken: vi.fn(), onDone: vi.fn(), onError: vi.fn() }
+    const promise = streamChat(customStreamingCfg, [{ role: "user", content: "核对" }], callbacks)
+    await vi.advanceTimersByTimeAsync(1000)
+    await promise
+    expect(mockHttpFetch).toHaveBeenCalledTimes(2)
+    expect(callbacks.onToken).toHaveBeenCalledExactlyOnceWith("核对完成")
+    expect(callbacks.onDone).toHaveBeenCalledTimes(1)
+    expect(callbacks.onError).not.toHaveBeenCalled()
+  })
+
+  it.each([false, true])("retries once when the body fails before any content was delivered (native string: %s)", async (native) => {
     mockHttpFetch
-      .mockResolvedValueOnce(erroredBody("error decoding response body"))
+      .mockResolvedValueOnce(erroredBody("error decoding response body", native))
       .mockResolvedValueOnce(completeBody("合并结果"))
     const callbacks = { onToken: vi.fn(), onDone: vi.fn(), onError: vi.fn() }
     const promise = streamChat(customStreamingCfg, [{ role: "user", content: "合并" }], callbacks)
@@ -189,11 +202,13 @@ describe("连续审阅请求的取消资源释放", () => {
     const controller = new AbortController()
     const callbacks = { onToken: vi.fn(), onDone: vi.fn(), onError: vi.fn() }
     for (let index = 0; index < 16; index++) {
-      await streamChat({ ...cfg, streamingEnabled: false }, [{ role: "user", content: "检查事实。" }], callbacks, controller.signal)
+      const call = streamChat({ ...cfg, streamingEnabled: false }, [{ role: "user", content: "检查事实。" }], callbacks, controller.signal)
+      await vi.advanceTimersByTimeAsync(1000)
+      await call
       expect(getEventListeners(controller.signal, "abort")).toHaveLength(0)
       expect(vi.getTimerCount()).toBe(0)
     }
-    expect(mockHttpFetch).toHaveBeenCalledTimes(16)
+    expect(mockHttpFetch).toHaveBeenCalledTimes(mode === "success" ? 16 : 32)
     if (mode === "success") expect(callbacks.onDone).toHaveBeenCalledTimes(16)
     else expect(callbacks.onError).toHaveBeenCalledTimes(16)
   })
@@ -691,5 +706,59 @@ describe("streamChat — mid-stream abort mapping", () => {
       expect(onDone).toHaveBeenCalledTimes(1)
       expect(onError).not.toHaveBeenCalled()
     }
+  })
+})
+
+describe("OpenAI Responses transport", () => {
+  const config: LlmConfig = { ...customStreamingCfg, apiMode: "openai_responses" }
+  const messages = [{ role: "user", content: "合并示例" }] as const
+  const delta = { type: "response.output_text.delta", delta: "{}" }
+  const callbacks = () => ({ onToken: vi.fn(), onDone: vi.fn(), onError: vi.fn() })
+
+  function respond(events: unknown[]) {
+    mockHttpFetch.mockReset().mockResolvedValueOnce(new Response(
+      events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join(""),
+    ))
+  }
+
+  it("只交付输出文本增量，并等待完成事件", async () => {
+    respond([delta, { type: "response.completed", response: { output_text: "{}" } }])
+    const result = callbacks()
+    await streamChat(config, [...messages], result)
+    expect(result.onToken.mock.calls).toEqual([["{}"]])
+    expect(result.onDone).toHaveBeenCalledWith({ finishReason: "completed", truncated: false })
+    expect(result.onError).not.toHaveBeenCalled()
+  })
+
+  it("映射 Responses 的 token 限额为截断", async () => {
+    respond([delta, { type: "response.incomplete", response: { incomplete_details: { reason: "max_output_tokens" } } }])
+    const result = callbacks()
+    await streamChat(config, [...messages], result)
+    expect(result.onDone).toHaveBeenCalledWith({ finishReason: "max_output_tokens", truncated: true })
+  })
+
+  it.each([
+    [],
+    [{ type: "response.incomplete", response: { incomplete_details: { reason: "content_filter" } } }],
+    [{ type: "response.failed", response: { error: { message: "failed" } } }],
+    [{ type: "response.refusal.done" }],
+  ].map((terminal) => ({ terminal })))("终止异常时拒绝将部分正文标记为完成 $terminal", async ({ terminal }) => {
+    respond([delta, ...terminal])
+    const result = callbacks()
+    await streamChat(config, [...messages], result)
+    expect(result.onDone).not.toHaveBeenCalled()
+    expect(result.onError).toHaveBeenCalledOnce()
+  })
+
+  it("非流式从 output 中提取消息，忽略推理和其他输出", async () => {
+    mockHttpFetch.mockReset().mockResolvedValueOnce(Response.json({
+      status: "completed",
+      output: [{ type: "reasoning" }, { type: "message", content: [{ type: "output_text", text: "{}" }] }],
+    }))
+    const result = callbacks()
+    await streamChat({ ...config, streamingEnabled: false }, [...messages], result)
+    expect(result.onToken.mock.calls).toEqual([["{}"]])
+    expect(result.onDone).toHaveBeenCalledWith(expect.objectContaining({ truncated: false }))
+    expect(result.onError).not.toHaveBeenCalled()
   })
 })

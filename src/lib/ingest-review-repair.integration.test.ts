@@ -1,8 +1,9 @@
 /** 场景化验证：从真实文件和持久任务输入，到自动处理、人工待办及恢复结果。 */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
+import { referenceContextFromFiles } from "@/test-helpers/reference-context"
 import { createTempProject, realFs, readFileRaw, writeFileRaw } from "@/test-helpers/fs-temp"
 vi.mock("@/commands/fs", () => ({ ...realFs, compareAndWriteFile: vi.fn(realFs.compareAndWriteFile) }))
-vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn(async (command: string) => command === "retrieval_config" ? { effective: { keyword: true, vector: false } } : undefined) }))
+vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn(async (command: string, args) => command === "retrieval_config" ? { effective: { keyword: true, vector: false } } : command === "wiki_reference_context" ? referenceContextFromFiles(args) : undefined) }))
 vi.mock("./llm-client", () => ({ streamChat: vi.fn() }))
 vi.mock("./embedding", () => ({ embedPage: vi.fn(async () => true) }))
 vi.mock("./evidence-retrieval", () => ({ retrieveEvidence: vi.fn() }))
@@ -29,6 +30,7 @@ let planFailure: string | undefined
 let planResponse: string | undefined
 let verificationFailure: string | undefined
 let beforePlan: (() => Promise<void>) | undefined
+let beforeVerify: (() => Promise<void>) | undefined
 let changes: { path: string; content: string }[] | undefined
 const repairCalls = () => vi.mocked(streamChat).mock.calls.filter(([, messages]) => String(messages[0].content).includes("自动修复器"))
 const verifyCalls = () => vi.mocked(streamChat).mock.calls.filter(([, messages]) => String(messages[0].content).includes("修复独立复核器"))
@@ -36,7 +38,7 @@ const verifyCalls = () => vi.mocked(streamChat).mock.calls.filter(([, messages])
 beforeEach(async () => {
   vi.clearAllMocks()
   vi.mocked(embedPage).mockResolvedValue(true)
-  planFailure = undefined; planResponse = undefined; verificationFailure = undefined; beforePlan = undefined; changes = undefined
+  planFailure = undefined; planResponse = undefined; verificationFailure = undefined; beforePlan = undefined; beforeVerify = undefined; changes = undefined
   vi.mocked(compareAndWriteFile).mockImplementation(realFs.compareAndWriteFile)
   project = await createTempProject("one-round-repair")
   await writeFileRaw(`${project.path}/schema.md`, "# Schema")
@@ -54,6 +56,7 @@ beforeEach(async () => {
       if (planFailure) { callbacks.onError(new Error(planFailure)); return }
       callbacks.onToken(planResponse ?? JSON.stringify({ reason: "依据来源补回必要例外", changes: changes ?? [{ path, content: fixed }] }))
     } else if (system.includes("修复独立复核器")) {
+      await beforeVerify?.()
       callbacks.onToken(JSON.stringify({ passed: !verificationFailure, reason: verificationFailure ?? "原问题已解决，关键内容、格式、来源和链接有效" }))
     } else if (system.includes("你是知识库后台审阅器")) callbacks.onToken('{"issues":[]}')
     else {
@@ -98,6 +101,21 @@ describe("一轮自动处理", () => {
     expect(verifyCalls()).toHaveLength(1)
   })
 
+  it("继续提交后的审阅使用最新版正文，并保留旧修复为历史", async () => {
+    const run = await prepare()
+    await review(run.runId)
+    const resumed = `${fixed}\n配置变更后立即生效。`
+    await commitIngestPage(project.path, run.runId, path, fixed, resumed, "continued", "merge")
+
+    const saved = await review(run.runId)
+
+    expect(saved.reviewStatus).toBe("complete")
+    expect(saved.pages[path].after).toBe(resumed)
+    expect(saved.review?.currentPages).toBeUndefined()
+    expect(saved.reviewHistory?.some((record) => record.currentPages?.[path] === fixed)).toBe(true)
+    expect(repairCalls()).toHaveLength(1)
+  })
+
   it("修复正文 JSON 完整而外层围栏未闭合时，只规范化包装并提交一次", async () => {
     const run = await prepare()
     planResponse = "```json\n" + JSON.stringify({ reason: "依据来源补回必要条件", changes: [{ path, content: fixed }] })
@@ -119,19 +137,21 @@ describe("一轮自动处理", () => {
     expect(repairCalls()).toHaveLength(0)
   })
 
-  it.each(["生成失败", "复查失败", "写入失败"])("%s只交人工，重启与重新审阅不再生成方案", async (failure) => {
+  it.each(["生成失败", "复查失败", "写入失败"])("%s保留过程记录，重启与重新审阅不再生成方案", async (failure) => {
     const run = await prepare()
     if (failure === "生成失败") planFailure = "无可用材料"
     if (failure === "复查失败") verificationFailure = "例外条件仍无法核实"
     if (failure === "写入失败") vi.mocked(compareAndWriteFile).mockRejectedValue(new Error("磁盘写入失败"))
-    await review(run.runId)
-    expect(useReviewStore.getState().items.filter(needsReviewAttention)).toMatchObject([{ type: "coverage", repair: { status: "unresolved" }, outcome: expect.stringContaining("一轮修复") }])
-    expect(await readFileRaw(`${project.path}/${path}`)).toBe(failure === "复查失败" ? fixed : original)
+    const first = await review(run.runId)
+    expect(first.review?.stepItems.content).toMatchObject([{ type: "coverage", repair: { status: "unresolved" }, outcome: expect.stringContaining("一轮修复") }])
+    expect(useReviewStore.getState().items.filter(needsReviewAttention)).toEqual([])
+    expect(await readFileRaw(`${project.path}/${path}`)).toBe(original)
+    if (failure === "复查失败") expect(compareAndWriteFile).not.toHaveBeenCalled()
     await retryIngestReview(project.path, run.runId)
     const saved = await review(run.runId)
     expect(saved.repairAttempts).toHaveLength(1)
     expect(repairCalls()).toHaveLength(1)
-    expect(verifyCalls()).toHaveLength(failure === "复查失败" ? 1 : 0)
+    expect(verifyCalls()).toHaveLength(failure === "生成失败" ? 0 : 1)
   })
 
   it("生成期间其他操作改变页面，不覆盖人工新版本", async () => {
@@ -145,12 +165,28 @@ describe("一轮自动处理", () => {
     expect(repairCalls()).toHaveLength(1)
   })
 
-  it("重要档案只留候选，批准后复查一次，不重放写入", async () => {
+  it("复查期间页面发生变化时，保留人工新版本", async () => {
+    const run = await prepare()
+    const manual = original + "\n人工补充。"
+    beforeVerify = async () => {
+      expect(await readFileRaw(`${project.path}/${path}`)).toBe(original)
+      await writeFileRaw(`${project.path}/${path}`, manual)
+    }
+
+    const saved = await review(run.runId)
+
+    expect(saved.repairAttempts?.[0]).toMatchObject({ status: "failed", reason: expect.stringContaining("页面已变化") })
+    expect(await readFileRaw(`${project.path}/${path}`)).toBe(manual)
+    expect(compareAndWriteFile).not.toHaveBeenCalled()
+  })
+
+  it("重要档案先复查再提交审批，批准后复用复查结果", async () => {
     const run = await prepare()
     vi.mocked(compareAndWriteFile).mockRejectedValue(new Error("FILE_APPROVAL_REQUIRED: pending"))
     let saved = await review(run.runId)
     expect(await readFileRaw(`${project.path}/${path}`)).toBe(original)
     expect(saved.repairAttempts?.[0].status).toBe("approval-required")
+    expect(verifyCalls()).toHaveLength(1)
     await review(run.runId)
     expect(repairCalls()).toHaveLength(1)
     expect(compareAndWriteFile).toHaveBeenCalledTimes(1)
@@ -164,11 +200,11 @@ describe("一轮自动处理", () => {
     expect(saved.pages[path].after).toBe(original)
   })
 
-  it("审批通过后普通恢复也清理当前失败卡片，保留成功日志与原快照", async () => {
+  it("审批通过后普通恢复核对已提交结果，保留成功日志与原快照", async () => {
     const run = await prepare()
     vi.mocked(compareAndWriteFile).mockRejectedValue(new Error("FILE_APPROVAL_REQUIRED: pending"))
     await review(run.runId)
-    expect(useReviewStore.getState().items.filter(needsReviewAttention)).toHaveLength(1)
+    expect(useReviewStore.getState().items.filter(needsReviewAttention)).toEqual([])
     await writeFileRaw(`${project.path}/${path}`, fixed)
     const saved = await review(run.runId)
     expect(saved.repairAttempts?.[0].status).toBe("verified")
@@ -200,7 +236,8 @@ describe("一轮自动处理", () => {
     const saved = await review(run.runId)
     expect(await readFileRaw(`${project.path}/${path}`)).toBe(fixed)
     expect(saved.repairAttempts?.[0]).toMatchObject({ status: "failed", pages: { [path]: { actual: fixed, status: "applied" } } })
-    expect(useReviewStore.getState().items.filter(needsReviewAttention)[0].outcome).toContain("已改变页面")
+    expect(saved.review?.stepItems.content?.[0].outcome).toContain("已改变页面")
+    expect(useReviewStore.getState().items.filter(needsReviewAttention)).toEqual([])
   })
 
   it("旧自动修复候选不应用，也不能借新流程重新获得同一页修复额度", async () => {
@@ -241,7 +278,7 @@ describe("一轮自动处理", () => {
     expect(await readFileRaw(`${project.path}/${path}`)).toBe(fixed)
     expect(saved.repairAttempts?.[0]).toMatchObject({ status: "failed", reason: expect.stringContaining("向量索引未完成") })
     expect(embedPage).toHaveBeenCalledTimes(1)
-    expect(useReviewStore.getState().items.filter(needsReviewAttention)).toHaveLength(1)
+    expect(useReviewStore.getState().items.filter(needsReviewAttention)).toEqual([])
     expect(repairCalls()).toHaveLength(1)
   })
 
@@ -291,7 +328,7 @@ describe("重复整理及知识补充的边界", () => {
     expect(await readFileRaw(`${project.path}/${otherPath}`)).toBe(other)
     expect((await loadIngestRun(project.path, run.runId)).repairAttempts?.[0]).toMatchObject({ status: "failed", pages: { [path]: { status: "applied" }, [otherPath]: { status: "failed" } } })
     expect(repairCalls()).toHaveLength(1)
-    expect(verifyCalls()).toHaveLength(0)
+    expect(verifyCalls()).toHaveLength(1)
   })
 
   it("重复部分有事实冲突时只保留冲突，不能通过整理裁定事实", async () => {

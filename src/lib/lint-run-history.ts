@@ -3,7 +3,7 @@ import { createDirectory, fileExists, readFile, writeFileAtomic } from "@/comman
 import type { LintItem } from "@/stores/lint-store"
 import { DEFAULT_LINT_RUN, type LintRunState } from "@/stores/lint-run-store"
 import { loadLintItems, loadReviewItems } from "./persist"
-import { loadWikiReviewCheckpoints } from "./wiki-review-checkpoints"
+import { canResumeWikiModule, loadWikiReviewCheckpoints, needsConflictPolicyRecheck } from "./wiki-review-checkpoints"
 import { loadWikiReviewBatches } from "./wiki-review"
 import { contentRevision } from "./content-revision"
 import { reviewItemsToLint } from "./lint"
@@ -50,11 +50,11 @@ export async function loadLintRunHistory(path: string): Promise<LintRunHistory |
   const batches = await Promise.all(loaded.batches.map(async (batch) => ({ ...batch,
     checkpoint: checkpoints.modules[await contentRevision(JSON.stringify({ moduleId: batch.moduleId, paths: batch.pages.map((page) => page.path) }))],
   })))
-  const completed = batches.filter((batch) => batch.checkpoint?.status === "complete").length
-  const current = batches.find((batch) => batch.checkpoint?.status !== "complete")
+  const completed = batches.filter((batch) => canResumeWikiModule(batch.checkpoint)).length
+  const current = batches.find((batch) => !canResumeWikiModule(batch.checkpoint))
   const reviews = new Map((await loadReviewItems(path)).map((item) => [item.id, item]))
   const findings = new Map(batches.flatMap((batch) => batch.checkpoint?.items ?? []).map((item) => [item.id, reviews.get(item.id) ?? item]))
-  const semantic = reviewItemsToLint([...findings.values()].filter((item) => !item.resolved && !item.hidden && !item.dismissed))
+  const semantic = reviewItemsToLint([...findings.values()].filter((item) => !item.resolved && !item.hidden && !item.dismissed && !needsConflictPolicyRecheck(item)))
   return { version: 1, run: { ...DEFAULT_LINT_RUN, hasRun: true, runSemantic: true, phase: "semantic",
     progress: { completed, total: batches.length }, paused: Boolean(current),
     detail: current ? `待继续检查：${current.name}` : null, error: loaded.errors.join("；") || null,

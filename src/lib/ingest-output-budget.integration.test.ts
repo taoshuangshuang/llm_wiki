@@ -75,7 +75,8 @@ it.each([128_000, 524_288])("上下文 %i 的分析、生成、核对、合并�
   ])
   for (const [, messages, , , overrides] of calls) {
     const inputChars = messages.reduce((sum, message) => sum + String(message.content).length, 0)
-    expect(overrides?.max_tokens).toBe(Math.min(16_384, Math.floor((maxContextSize - inputChars - 1024) / 4)))
-    expect(overrides?.max_tokens).toBeLessThanOrEqual(16_384)
+    const limit = 65_536
+    expect(overrides?.max_tokens).toBe(Math.min(limit, Math.floor((maxContextSize - inputChars - 1024) / 4)))
+    expect(overrides?.max_tokens).toBeLessThanOrEqual(65_536)
   }
 })

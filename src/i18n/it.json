@@ -19,7 +19,9 @@
     "approve": "Approve and apply",
     "reject": "Reject change",
     "conflict": "The original file changed. Reject this stale proposal and generate a new one to preserve subsequent edits.",
-    "queued": "This file is important. The change is pending under Review → Important file change approval. The original remains unchanged until approval."
+    "queued": "This file is important. The change is pending under Review → Important file change approval. The original remains unchanged until approval.",
+    "move": "Sposta in {{path}}",
+    "moveHint": "Sposta la pagina e aggiorna i riferimenti e i percorsi relativi degli allegati. Una destinazione esistente non viene sovrascritta."
   },
   "app": {
     "title": "LLM Wiki",
@@ -101,7 +103,20 @@
       "thesis": "Tesi",
       "methodology": "Metodologie",
       "comparison": "Confronti",
-      "query": "Query"
+      "query": "Query",
+      "case": "Casi",
+      "constraint": "Vincoli",
+      "data-model": "Modelli dati",
+      "design": "Progettazione",
+      "faq": "Domande frequenti",
+      "implementation": "Implementazioni",
+      "integration": "Integrazioni",
+      "interface": "Interfacce",
+      "legacy": "Archivio",
+      "module": "Moduli",
+      "other": "Altro",
+      "practice": "Procedure",
+      "topic": "Argomenti"
     }
   },
   "editor": {
@@ -290,14 +305,15 @@
       "undoUnavailable": "L'annullamento non è disponibile dopo il riavvio dell'app",
       "diffUnavailable": "Diff non disponibile: il file precedente era troppo grande per farne una copia in sicurezza.",
       "shellSnapshotUnavailable": "Questo file è stato modificato da un comando shell. Non è disponibile una copia sicura precedente alla scrittura.",
-      "undoConflict": "Annullamento interrotto: il file è cambiato dopo la scrittura dell'Agente."
+      "undoConflict": "Annullamento interrotto: il file è cambiato dopo la scrittura dell'Agente.",
+      "deleted": "Pagina eliminata. Il risultato dello strumento indica come sono stati aggiornati i riferimenti."
     },
     "contextFileHint": "Aggiungi file del progetto a questa conversazione",
     "removeContextFile": "Rimuovi {{name}} dal contesto",
     "placeholder": "Fai una domanda sul tuo wiki...",
-    "ingestPlaceholder": "Parla della fonte o fai domande di approfondimento...",
     "saveToWiki": "Salva nel wiki",
     "saving": "Salvataggio...",
+    "queuedForIngest": "Aggiunto alla coda di importazione",
     "saved": "Salvato!",
     "regenerate": "Rigenera",
     "regenerateResponse": "Rigenera questa risposta",
@@ -309,7 +325,6 @@
     "lineCount_other": "{{count}} righe",
     "thoughtLineCount": "Ha ragionato per {{count}} riga",
     "thoughtLineCount_other": "Ha ragionato per {{count}} righe",
-    "writeToWiki": "Scrivi nel wiki",
     "emptyHint": "Fai una domanda o avvia un'elaborazione per iniziare.",
     "sources": "Fonti",
     "newChat": "Nuova chat",
@@ -488,6 +503,7 @@
       "orphan": "Pagina orfana",
       "broken-link": "Link non valido",
       "no-outlinks": "Nessun link in uscita",
+      "long-page": "Proposta di suddivisione della pagina",
       "structure": "Formato e struttura",
       "semantic": "Problema semantico"
     },
@@ -510,6 +526,11 @@
     "dismissSelected": "Scarta i selezionati",
     "affectedPages": "Pagine",
     "allClear": "Tutto a posto — niente da revisionare",
+    "recheckPending": "Verifica in attesa",
+    "recheckFailed": "Verifica non riuscita",
+    "retryConflict": "Ripeti verifica",
+    "previousEvidence": "Mostra le prove precedenti",
+    "viewEvidence": "Mostra le prove",
     "resolvedDivider": "— Risolti —",
     "actionFailed": "L'azione non è riuscita e resta in sospeso. Puoi riprovare: {{error}}",
     "startConversation": "Avvia conversazione",
@@ -533,6 +554,19 @@
       "suggestion": "Suggerimento",
       "structure": "Struttura",
       "coverage": "Contenuti mancanti"
+    },
+    "categoryClear": "Nessuna revisione in questa categoria",
+    "importance": "Importanza della revisione",
+    "important": "Importante",
+    "optional": "Non importante",
+    "starters": {
+      "failed": "Impossibile generare le opzioni. Riprova o scrivi la risposta qui sotto.",
+      "hint": "Le conclusioni confermate aggiornano direttamente le pagine interessate. I punti incerti saranno verificati prima. Puoi aggiungere commenti qui sotto.",
+      "loading": "Verifica della necessità di opzioni per questa revisione…",
+      "message": "Queste sono le mie risposte alla revisione. Applica direttamente le conclusioni chiare o le scelte operative alle pagine Wiki interessate. Verifica i punti incerti prima di considerarli confermati. Chiedi solo le informazioni indispensabili per le modifiche. Conserva i contenuti estranei alle modifiche e le citazioni. Indica le pagine effettivamente aggiornate e lascia la revisione aperta.",
+      "submit": "Conferma le scelte e continua",
+      "title": "Conferma le conclusioni di questa revisione",
+      "uncertain": "Non sono ancora sicuro. Verifica prima le prove."
     }
   },
   "settings": {
@@ -634,6 +668,8 @@
         "apiMode": "Modalità API",
         "endpoint": "Endpoint",
         "contextWindow": "Finestra di contesto",
+        "wireOpenAiResponses": "OpenAI Responses",
+        "strictJsonSchema": "Usa JSON Schema rigoroso per elaborare la conoscenza (richiede il supporto del provider)",
         "wireOpenAi": "Compatibile OpenAI",
         "wireAnthropic": "Compatibile Anthropic",
         "apiKeyPlaceholderCustom": "Lascia vuoto se non serve una chiave (modelli locali)",
@@ -848,6 +884,8 @@
         "parsingConcurrency": "Parser di documenti in parallelo",
         "parsingConcurrencyDescription": "Analizza fino a questo numero di documenti importati alla volta. Per sicurezza l'analisi dei PDF resta serializzata internamente.",
         "ingestConcurrency": "Attività di importazione simultanee",
+        "serialIngestCount": "Attività di importazione sequenziali",
+        "serialIngestDescription": "Fonti, blocchi e lotti di revisione vengono elaborati in sequenza. Il blocco successivo inizia al termine della revisione corrente.",
         "ingestConcurrencyDescription": "Prepara questo numero di fonti in parallelo. Le scritture nel wiki restano ordinate. Valori superiori usano più capacità del modello e memoria.",
         "noProject": "Apri un progetto per modificare questa impostazione di progetto.",
         "fileTypes": "Tipi di file consentiti",

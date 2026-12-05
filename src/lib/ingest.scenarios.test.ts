@@ -1,3 +1,4 @@
+import { referenceContextFromFiles } from "@/test-helpers/reference-context"
 /**
  * Scenario-driven tests for autoIngest.
  *
@@ -17,6 +18,7 @@ import { materializeScenario, copyDir } from "@/test-helpers/scenarios/materiali
 import { ingestScenarios } from "@/test-helpers/scenarios/ingest-scenarios"
 import type { IngestScenario } from "@/test-helpers/scenarios/types"
 
+vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn(async (command: string, args) => command === "wiki_reference_context" ? referenceContextFromFiles(args) : command === "retrieve_evidence" ? { status: "disabled", evidence: [], targetResults: [], execution: {} } : undefined) }))
 vi.mock("@/commands/fs", () => realFs)
 // 保留本组双阶段生成场景；最终验收的补录、复验、冲突由专门集成测试覆盖。
 vi.mock("./ingest-acceptance", () => ({
@@ -78,8 +80,6 @@ beforeEach(() => {
     conversations: [],
     messages: [],
     activeConversationId: null,
-    mode: "chat",
-    ingestSource: null,
     isStreaming: false,
     streamingContent: "",
   })

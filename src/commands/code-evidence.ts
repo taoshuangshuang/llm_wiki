@@ -18,8 +18,8 @@ export interface CodeEvidenceResult {
   evidence: CodeEvidence[]
   notes: string[]
 }
-export function collectCodeEvidence(projectPath: string, repository: string, queries: string[], paths: string[]): Promise<CodeEvidenceResult> {
-  return invoke("collect_code_evidence", { projectPath, repository, queries, paths })
+export function collectCodeEvidence(projectPath: string, repository: string, queries: string[], paths: string[], timeoutMs?: number): Promise<CodeEvidenceResult> {
+  return invoke("collect_code_evidence", { projectPath, repository, queries, paths, timeoutMs })
 }
 export function verifyCodeEvidence(projectPath: string, result: CodeEvidenceResult): Promise<boolean> {
   return invoke("verify_code_evidence", {

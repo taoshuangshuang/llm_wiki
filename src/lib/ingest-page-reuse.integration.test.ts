@@ -22,7 +22,8 @@ vi.mock("./embedding", async (original) => ({
 import { listIngestRuns } from "./ingest-run"
 import { autoIngest } from "./ingest"
 import { streamChat } from "./llm-client"
-import { vectorSearchChunks } from "./embedding"
+import { parseSources } from "./sources-merge"
+import { embedPage, vectorSearchChunks } from "./embedding"
 import { useWikiStore } from "@/stores/wiki-store"
 import { useActivityStore } from "@/stores/activity-store"
 import { useReviewStore } from "@/stores/review-store"
@@ -37,6 +38,7 @@ let project: Awaited<ReturnType<typeof createTempProject>>
 let target: string
 let verdict: Verdict
 let responseOverride: string | undefined
+let mergeResponse: string | undefined
 let truncated: boolean
 let modelError: boolean
 let rewriteSource: boolean
@@ -54,7 +56,7 @@ beforeEach(async () => {
   project = await createTempProject("unified-page-reuse")
   target = requested
   verdict = "same"
-  responseOverride = undefined
+  responseOverride = mergeResponse = undefined
   truncated = modelError = rewriteSource = false
   generation = `---FILE: ${requested}---\n${incoming}\n---END FILE---`
   decisionsByPath = {}
@@ -64,12 +66,14 @@ beforeEach(async () => {
   await writeFileRaw(`${project.path}/raw/sources/incoming.md`, "New cache evidence.")
   useWikiStore.setState({
     project: { id: "unified-page-reuse", name: "Test", path: project.path }, outputLanguage: "auto",
+    llmConfig: { ...useWikiStore.getState().llmConfig, strictJsonSchema: false },
     multimodalConfig: { ...useWikiStore.getState().multimodalConfig, enabled: false },
     mineruConfig: { ...useWikiStore.getState().mineruConfig, enabled: false },
     embeddingConfig: { ...useWikiStore.getState().embeddingConfig, enabled: false, model: "test", endpoint: "http://embedding.invalid" },
   })
   useActivityStore.setState({ items: [] })
   useReviewStore.setState({ items: [] })
+  vi.mocked(embedPage).mockResolvedValue(true)
   vi.mocked(vectorSearchChunks).mockResolvedValue([])
   vi.mocked(streamChat).mockImplementation(async (_config, messages, callbacks) => {
     const system = String(messages[0].content)
@@ -88,7 +92,7 @@ beforeEach(async () => {
       mergeCalls++
       // 合并 Mock 保留双方完整正文，使测试只判断目标选择、来源和写入契约。
       const input = JSON.parse(String(messages[1].content))
-      response = `${input.previously_collected_material.content}\n${input.additional_material.content}`
+      response = mergeResponse ?? `${input.previously_collected_material.content}\n${input.additional_material.content}`
     }
     callbacks.onToken(response)
     callbacks.onDone({ truncated: truncated && stage === "page-match" })
@@ -114,15 +118,147 @@ function ingest(): Promise<string[]> {
   })
 }
 
-it("异名归并后统一维护历史入链，按最终正文保留章节或退回页面，持久化目标映射", async () => {
+it.each([true, false])("逐页更新向量，已经提交的异名页按检索结果进入核对（命中=%s）", async (recallFirst) => {
+  const second = "wiki/concepts/second.md"
+  generation = [
+    `---FILE: ${requested}---\n---\ntype: concept\ntitle: Cache\n---\n# Cache\nFirst evidence.\n---END FILE---`,
+    `---FILE: ${second}---\n---\ntype: concept\ntitle: Second\n---\n# Second\nSecond evidence.\n---END FILE---`,
+  ].join("\n")
+  useWikiStore.setState({ embeddingConfig: { ...useWikiStore.getState().embeddingConfig, enabled: true } })
+
+  const indexed = new Set<string>()
+  vi.mocked(embedPage).mockImplementation(async (_projectPath, pageId, _title, content, _config, options) => {
+    expect(await readFileRaw(`${project.path}/wiki/${pageId}.md`)).toBe(content)
+    return await options!.commit!(async () => { indexed.add(pageId) })
+  })
+  vi.mocked(retrieveEvidence).mockImplementation(async (request) => {
+    const isSecond = request.scene === "ingest" && request.targets[0].title === "Second"
+    if (isSecond) {
+      expect(request.scope?.includePaths).toContain(requested)
+      expect(indexed.has("concepts/cache")).toBe(true)
+    }
+    return {
+      status: "completed", evidence: [], relations: [], execution: { warnings: [] },
+      targetResults: isSecond && recallFirst ? [{ candidatePaths: [requested] }] : [],
+    } as unknown as Awaited<ReturnType<typeof retrieveEvidence>>
+  })
+
+  await ingest()
+
+  expect(compareInputs.flatMap(({ candidates }) => candidates.map(({ path }) => path)))
+    .toEqual(recallFirst ? [requested] : [])
+  expect(await fileExists(`${project.path}/${second}`)).toBe(!recallFirst)
+  expect(vi.mocked(embedPage).mock.calls.map(([, pageId]) => pageId))
+    .toEqual(["concepts/cache", recallFirst ? "concepts/cache" : "concepts/second"])
+})
+
+it.each([false, true])("模型不能给知识页追加来源（合并旧页=%s）", async (mergeExisting) => {
+  await writeFileRaw(`${project.path}/raw/sources/unrelated.md`, "存在但未用于本次导入。")
+  if (mergeExisting) await prepare("同路径")
+  generation = generation.replace("sources: [incoming.md]", 'sources: ["incoming", "unrelated.md"]')
+  mergeResponse = JSON.stringify({
+    status: "merged", reason: "保留双方正文",
+    content: `${original.replace('sources: ["other.md"]', 'sources: ["新造简称.pdf", "unrelated.md"]')}\nNew cache evidence.`,
+  })
+
+  expect(await ingest()).toContain(target)
+  const saved = await readFileRaw(`${project.path}/${target}`)
+  expect(parseSources(saved)).toEqual(mergeExisting ? ["other.md", "incoming.md"] : ["incoming.md"])
+  expect(mergeCalls).toBe(mergeExisting ? 1 : 0)
+})
+
+it.each(["merged", "deferred", "trailing-reason", "strict-deferred"])("未裁定冲突的 %s 响应保留旧结论并继续写入独立页面", async (status) => {
+  await prepare("同路径")
+  const strict = status === "strict-deferred"
+  useWikiStore.setState((state) => ({ llmConfig: { ...state.llmConfig, strictJsonSchema: strict } }))
+  generation += '\n---FILE: wiki/concepts/another.md---\n---\ntype: concept\ntitle: Another\nsources: [incoming.md]\n---\n# Another\nIndependent knowledge.\n---END FILE---'
+  const originalImplementation = vi.mocked(streamChat).getMockImplementation()!
+  vi.mocked(streamChat).mockImplementation(async (...args) => {
+    const stage = ingestStage(String(args[1][0].content))
+    const schemaName = stage === "merge" ? "page_merge" : stage === "page-match" ? "page_match" : undefined
+    expect(args[4]?.structuredOutput?.name).toBe(strict ? schemaName : undefined)
+    if (stage === "page-match") {
+      const input = JSON.parse(String(args[1][1].content))
+      if (input.incoming.includes("Independent knowledge.")) {
+        args[2].onToken(JSON.stringify({ decisions: input.candidates.map(({ path }: { path: string }) => ({ path, verdict: "different" })) }))
+        args[2].onDone()
+        return
+      }
+    }
+    if (stage !== "merge") return originalImplementation(...args)
+    const reason = "两种说法存在差异，未裁决，正文分别保留"
+    const body = { status: "merged", content: `${original}\nNew cache evidence.` }
+    const response = status === "trailing-reason" ? `${JSON.stringify(body)},"reason":${JSON.stringify(reason)}}`
+      : JSON.stringify(status === "merged" ? { ...body, reason }
+        : { status: "deferred", reason, ...(strict ? { content: null } : {}), unresolvedConflict: { existingQuote: "Old cache evidence.", incomingQuote: "New cache evidence." },
+            edits: [{ oldText: "Old cache evidence.", newText: "Old cache evidence.\nIndependent cache note." }] })
+    args[2].onToken(response)
+    args[2].onDone()
+  })
+  const written = await ingest()
+  expect(written).toContain(target)
+  expect(written).toContain("wiki/concepts/another.md")
+  const saved = await readFileRaw(`${project.path}/${target}`)
+  expect(saved).toContain("Old cache evidence.")
+  expect(saved).not.toContain("New cache evidence.")
+  expect(saved.includes("Independent cache note.")).toBe(status === "deferred" || strict)
+  expect((await listIngestRuns(project.path))[0].events).toEqual(expect.arrayContaining([
+    expect.objectContaining({ mergeDisposition: "deferred", reason: expect.stringContaining("未裁决") }),
+  ]))
+})
+
+it.each([
+  { status: "unchanged", edits: null },
+  { status: "patch", edits: [{ oldText: "Old cache evidence.", newText: "Old cache evidence. New cache evidence." }] },
+  { status: "failed", edits: null },
+])("严格 Schema 的 $status 结果沿用既有合并规则", async ({ status, edits }) => {
+  await prepare("同路径")
+  useWikiStore.setState((state) => ({ llmConfig: { ...state.llmConfig, strictJsonSchema: true } }))
+  mergeResponse = JSON.stringify({ status, reason: "示例判断依据", content: null, edits, unresolvedConflict: null })
+  if (status === "failed") {
+    await expect(ingest()).rejects.toThrow("页面合并失败：示例判断依据")
+    expect(await readFileRaw(`${project.path}/${target}`)).toBe(original)
+    return
+  }
+  expect(await ingest()).toContain(target)
+  const stored = await readFileRaw(`${project.path}/${target}`)
+  expect(stored).toContain("Old cache evidence.")
+  expect(stored.includes("New cache evidence.")).toBe(status === "patch")
+})
+
+it.each(["有效", "遗漏", "重复", "未知"])("严格主题核对遇到%s候选编号时沿用本地校验", async (mode) => {
+  await prepare("同路径")
+  useWikiStore.setState((state) => ({ llmConfig: { ...state.llmConfig, strictJsonSchema: true } }))
+  const decision = { id: "c1", verdict: "same", reason: "同一对象及用途" }
+  const decisions = mode === "遗漏" ? [] : mode === "重复" ? [decision, decision]
+    : [mode === "未知" ? { ...decision, id: "c999" } : decision]
+  responseOverride = JSON.stringify({ decisions, selectedId: "c1", reason: "同主题" })
+  if (mode === "有效") {
+    expect(await ingest()).toContain(target)
+    expect(mergeCalls).toBe(1)
+  } else {
+    expect(await ingest()).toContain("wiki/concepts/cache-2.md")
+    expect(mergeCalls).toBe(0)
+    expect(await readFileRaw(`${project.path}/${target}`)).toBe(original)
+    expect(await readFileRaw(`${project.path}/wiki/concepts/cache-2.md`)).toContain("New cache evidence.")
+  }
+  const comparisonCalls = vi.mocked(streamChat).mock.calls.filter(([, messages]) => ingestStage(String(messages[0].content)) === "page-match")
+  expect(comparisonCalls).toHaveLength(mode === "有效" ? 1 : 2)
+  for (const call of comparisonCalls) expect(call[4]?.structuredOutput?.name).toBe("page_match")
+})
+
+it("异名归并后统一维护历史入链，按最终正文验证章节定位，持久化目标映射", async () => {
   await prepare("语义召回", `${original}\n## 保留章节\n说明。`)
   const history = "wiki/concepts/history.md"
   await writeFileRaw(`${project.path}/${history}`, '---\ntype: concept\ntitle: 历史\nsources: [history.md]\nrelated: [cache]\n---\n# 历史\n[[cache#保留章节|说明]] [[cache#Details]] [[未知页面]]')
   const written = await ingest()
   expect(written).toContain(history)
   const after = await readFileRaw(`${project.path}/${history}`)
-  expect(after).toContain("[[expiry#保留章节|说明]] [[expiry]] [[未知页面]]")
-  expect(await readFileRaw(`${project.path}/${target}`)).toContain("[[expiry|本页]]")
+  expect(after).toContain("[[expiry#保留章节|说明]] [[cache#Details]] [[未知页面]]")
+  expect(await readFileRaw(`${project.path}/${target}`)).toContain("[[cache#Details|本页]]")
+  const indexed = vi.mocked(embedPage).mock.calls
+  expect(indexed[0][1]).toBe("concepts/expiry")
+  expect(indexed.filter(([, pageId]) => pageId === "concepts/history").map(([, , , content]) => content)).toEqual([after])
   const runs = await listIngestRuns(project.path)
   expect(runs[0].linkRedirects).toMatchObject({ cache: target, "concepts/cache": target })
   expect(runs[0].pages[history]?.mode).toBe("maintenance")
@@ -171,33 +307,35 @@ describe.each(origins)("%s候选使用相同核对和写入规则", (origin) => 
     expect(mergeCalls).toBe(1)
   })
 
-  it.each(["uncertain", "模型失败", "输出截断", "旧布尔协议", "遗漏候选", "未知候选", "重复候选"])("%s按环境故障或另存策略处理，保留候选旧页", async (mode) => {
+  it.each(["旧布尔协议", "遗漏候选", "未知候选", "重复候选"])("%s纠正后仍无效时，独立保存新稿并保留旧页", async (mode) => {
     await prepare(origin)
-    if (mode === "uncertain") verdict = "uncertain"
-    if (mode === "模型失败") modelError = true
-    if (mode === "输出截断") truncated = true
     if (mode === "旧布尔协议") responseOverride = '{"sameTopic":true}'
     if (mode === "遗漏候选") responseOverride = '{"decisions":[]}'
     if (mode === "未知候选") responseOverride = '{"decisions":[{"path":"wiki/concepts/unknown.md","verdict":"same"}]}'
     if (mode === "重复候选") responseOverride = JSON.stringify({ decisions: [{ path: target, verdict: "same" }, { path: target, verdict: "same" }] })
-    if (mode === "模型失败") {
-      await expect(ingest()).rejects.toThrow("Ingest incomplete")
-      expect(await fileExists(`${project.path}/.llm-wiki/ingest-cache.json`)).toBe(false)
-      expect(useReviewStore.getState().items).toEqual([])
-    } else {
-      const written = await ingest()
-      const newPath = written.find((path) => path !== target && !["wiki/log.md", "wiki/index.md"].includes(path))!
-      expect(await readFileRaw(`${project.path}/${newPath}`)).toContain("New cache evidence.")
-      const [run] = await listIngestRuns(project.path)
-      expect(run.events.some((event) => event.kind === "merge" && event.outcome.includes("另存"))).toBe(true)
-      expect(run.events).toContainEqual(expect.objectContaining({
-        kind: "merge", path: newPath, candidates: [target], candidateSnapshots: { [target]: original },
-        details: expect.stringContaining(target),
-      }))
-      expect(run.reviewRequested).toBe(false)
-      expect(run.review).toBeDefined()
-      expect(run.writeStatus).toBe("complete")
-    }
+    const newPath = origin === "语义召回" ? requested : "wiki/concepts/cache-2.md"
+    expect(await ingest()).toContain(newPath)
+    const [run] = await listIngestRuns(project.path)
+    expect(run.writeStatus).toBe("complete")
+    expect(await readFileRaw(`${project.path}/${newPath}`)).toContain("New cache evidence.")
+    expect(await readFileRaw(`${project.path}/${target}`)).toBe(original)
+    expect(compareInputs).toHaveLength(2)
+    expect(mergeCalls).toBe(0)
+  })
+
+  it.each(["uncertain", "模型失败", "输出截断"])("%s保留草稿等待重试，保留候选旧页", async (mode) => {
+    await prepare(origin)
+    if (mode === "uncertain") verdict = "uncertain"
+    if (mode === "模型失败") modelError = true
+    if (mode === "输出截断") truncated = true
+    await expect(ingest()).rejects.toThrow("Ingest incomplete")
+    const [run] = await listIngestRuns(project.path)
+    expect(run.writeStatus).toBe("failed")
+    expect(run.generation?.raw).toContain("New cache evidence.")
+    expect(run.pages).toEqual({})
+    expect(run.reviewRequested).toBe(false)
+    expect(await fileExists(`${project.path}/.llm-wiki/ingest-cache.json`)).toBe(false)
+    expect(useReviewStore.getState().items).toEqual([])
     expect(await readFileRaw(`${project.path}/${target}`)).toBe(original)
   })
 })
@@ -218,8 +356,8 @@ describe("三种渠道合并候选后统一决策", () => {
       expect(await ingest()).toContain(target)
       expect(await readFileRaw(`${project.path}/${requested}`)).toBe(original)
     } else {
-      const written = await ingest()
-      expect(written).toContain("wiki/concepts/cache-2.md")
+      await expect(ingest()).rejects.toThrow("Ingest incomplete")
+      expect(await fileExists(`${project.path}/wiki/concepts/cache-2.md`)).toBe(false)
       expect(await readFileRaw(`${project.path}/${target}`)).toBe(original)
     }
     expect(compareInputs).toHaveLength(1)
@@ -286,4 +424,19 @@ describe("三种渠道合并候选后统一决策", () => {
     await expect(ingest()).rejects.toThrow("Ingest incomplete")
     expect(await readFileRaw(`${project.path}/${target}`)).toBe(`${original}\nConcurrent edit.`)
   })
+})
+
+it("召回未完成时保留生成草稿，重试恢复写入且不重新生成", async () => {
+  await prepare("语义召回")
+  vi.mocked(retrieveEvidence).mockRejectedValueOnce(new Error("检索超时"))
+  await expect(ingest()).rejects.toThrow("检索超时")
+  const [failed] = await listIngestRuns(project.path)
+  expect(failed.generation?.raw).toContain("New cache evidence.")
+  expect(failed.pages).toEqual({})
+  expect(await ingest()).toContain(target)
+  const [completed] = await listIngestRuns(project.path)
+  expect(completed.runId).toBe(failed.runId)
+  expect(completed.generation?.raw).toBe(failed.generation?.raw)
+  const generationCalls = vi.mocked(streamChat).mock.calls.filter(([, messages]) => ingestStage(String(messages[0].content)) === "generation")
+  expect(generationCalls).toHaveLength(1)
 })

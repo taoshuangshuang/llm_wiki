@@ -9,6 +9,7 @@ vi.mock("@/commands/fs", () => realFs)
 // 原生关系索引使用真实临时文件适配，避免 Node 环境尝试调用桌面 IPC。
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn(async (command, args) => {
   if (command === "wiki_reference_context") return referenceContextFromFiles(args)
+  if (command === "retrieve_evidence") return { status: "completed", evidence: [], relations: [], targetResults: [], execution: { warnings: [] } }
   throw new Error(`本组测试未配置原生命令：${command}`)
 }) }))
 // 本组验证生成和写入协议；统一审阅入口及串行交接由专门场景集成测试覆盖。
@@ -250,7 +251,7 @@ describe("提示词可配置且默认入库行为保持不变", () => {
       "## Chunk Analysis", "按 schema 判断候选页类型，解释分类依据。", "## Updated Global Digest",
       "{{独立成页与名称复用规则}}", "{{purpose_context}}", "{{schema_context}}", "{{index_context}}",
     ].join("\n"))
-    await ingest(4096)
+    await ingest(24_000)
     const chunkPrompts = prompts.filter((prompt) => prompt.includes("CUSTOM_CHUNK_TEMPLATE"))
     expect(chunkPrompts.length).toBeGreaterThan(1)
     expect(chunkPrompts.every((prompt) => prompt.includes("## Updated Global Digest"))).toBe(true)

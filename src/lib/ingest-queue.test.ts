@@ -77,6 +77,7 @@ import { autoIngest } from "./ingest"
 import { deleteFile, readFile, writeFile } from "@/commands/fs"
 import { sweepResolvedReviews } from "./sweep-reviews"
 import { useWikiStore } from "@/stores/wiki-store"
+import { IngestProcessLog } from "./ingest-process-log"
 
 const mockAutoIngest = vi.mocked(autoIngest)
 const mockReadFile = vi.mocked(readFile)
@@ -148,13 +149,13 @@ describe("ingest-queue — enqueue & basic processing", () => {
     expect(getQueue()[0].error).toContain("FILE_APPROVAL_REQUIRED:")
   })
 
-  it("旧并发设置不再改变串行执行数量", () => {
+  it("旧并发设置不改变两个来源的准备容量", () => {
     setIngestWorkerLimit(0)
-    expect(getIngestWorkerLimit()).toBe(1)
+    expect(getIngestWorkerLimit()).toBe(2)
     setIngestWorkerLimit(99)
-    expect(getIngestWorkerLimit()).toBe(1)
+    expect(getIngestWorkerLimit()).toBe(2)
     setIngestWorkerLimit(2.9)
-    expect(getIngestWorkerLimit()).toBe(1)
+    expect(getIngestWorkerLimit()).toBe(2)
   })
 
   it("persists inactive-project tasks and starts them when that project opens", async () => {
@@ -265,18 +266,24 @@ describe("ingest-queue — enqueue & basic processing", () => {
   })
 
   it("enqueueIngest adds a pending task and triggers processing", async () => {
-    mockAutoIngest.mockResolvedValue(["wiki/sources/foo.md"])
+    const record = vi.spyOn(IngestProcessLog.prototype, "record")
+    try {
+      mockAutoIngest.mockResolvedValue(["wiki/sources/foo.md"])
 
-    const id = await enqueueIngest(TEST_ID, "raw/sources/a.md")
-    expect(id).toMatch(/^ingest-/)
+      const id = await enqueueIngest(TEST_ID, "raw/sources/a.md")
+      expect(id).toMatch(/^ingest-/)
 
-    // Let the async processing loop run
-    await flushMicrotasks(10)
+      // Let the async processing loop run
+      await flushMicrotasks(10)
 
-    // Task should have been processed and removed
-    expect(mockAutoIngest).toHaveBeenCalledOnce()
-    expect(getQueue()).toHaveLength(0)
-    expect(getQueueSummary()).toMatchObject({ completed: 1, total: 1 })
+      // Task should have been processed and removed
+      expect(mockAutoIngest).toHaveBeenCalledOnce()
+      expect(getQueue()).toHaveLength(0)
+      expect(getQueueSummary()).toMatchObject({ completed: 1, total: 1 })
+      expect(record).toHaveBeenCalledWith("queue-attempt-finish", expect.objectContaining({
+        task: expect.objectContaining({ status: "done" }), retainedInQueue: false,
+      }))
+    } finally { record.mockRestore() }
   })
 
   it("persists queue to disk on enqueue", async () => {
@@ -307,8 +314,8 @@ describe("ingest-queue — enqueue & basic processing", () => {
   })
 })
 
-describe("ingest-queue — 串行执行与取消", () => {
-  it("旧配置请求两个工作者时仍按文档逐个完成", async () => {
+describe("ingest-queue — 来源调度与取消", () => {
+  it("两个来源可同时准备，第三个等待空位", async () => {
     setIngestWorkerLimit(2)
     const runs: ReturnType<typeof createDeferred<string[]>>[] = []
     mockAutoIngest.mockImplementation(() => {
@@ -317,16 +324,18 @@ describe("ingest-queue — 串行执行与取消", () => {
       return deferred.promise
     })
     await enqueueBatch(TEST_ID, ["a.md", "b.md", "c.md"].map((sourcePath) => ({ sourcePath, folderContext: "" })))
-    for (let index = 0; index < 3; index++) {
-      await waitFor(() => mockAutoIngest.mock.calls.length === index + 1)
-      expect(getQueueSummary()).toMatchObject({ processing: 1, pending: 2 - index })
-      runs[index].resolve([`wiki/concepts/page-${index}.md`])
-    }
+    await waitFor(() => mockAutoIngest.mock.calls.length === 2)
+    expect(getQueueSummary()).toMatchObject({ processing: 2, pending: 1 })
+    runs[0].resolve(["wiki/concepts/page-0.md"])
+    await waitFor(() => mockAutoIngest.mock.calls.length === 3)
+    expect(getQueueSummary()).toMatchObject({ processing: 2, pending: 0 })
+    runs[1].resolve(["wiki/concepts/page-1.md"])
+    runs[2].resolve(["wiki/concepts/page-2.md"])
     await waitFor(() => getQueue().length === 0)
     expect(getQueueSummary()).toMatchObject({ completed: 3, processing: 0, pending: 0 })
   })
 
-  it("取消当前来源后才启动下一来源，下一来源不继承取消信号", async () => {
+  it("取消一个来源时并行来源不继承取消信号", async () => {
     setIngestWorkerLimit(2)
     const signals = new Map<string, AbortSignal>()
     const runs = new Map<string, ReturnType<typeof createDeferred<string[]>>>()
@@ -342,7 +351,7 @@ describe("ingest-queue — 串行执行与取消", () => {
       { sourcePath: "a.md", folderContext: "" },
       { sourcePath: "b.md", folderContext: "" },
     ])
-    await waitFor(() => mockAutoIngest.mock.calls.length === 1)
+    await waitFor(() => mockAutoIngest.mock.calls.length === 2)
     const firstTask = getQueue().find((task) => task.sourcePath === "a.md")
     expect(firstTask).toBeDefined()
     await cancelTask(firstTask?.id ?? "")
@@ -414,7 +423,7 @@ describe("ingest-queue — 串行执行与取消", () => {
     expect(mockAutoIngest).toHaveBeenCalledTimes(1)
   })
 
-  it("当前来源触及用量限制后暂停，下一来源尚未启动", async () => {
+  it("当前来源触及用量限制后暂停，并行来源退回队列", async () => {
     setIngestWorkerLimit(2)
     const signals: AbortSignal[] = []
     const firstRun = createDeferred<string[]>()
@@ -434,12 +443,12 @@ describe("ingest-queue — 串行执行与取消", () => {
       { sourcePath: "limited.md", folderContext: "" },
       { sourcePath: "sibling.md", folderContext: "" },
     ])
-    await waitFor(() => signals.length === 1)
+    await waitFor(() => signals.length === 2)
     firstRun.reject(new Error("429 usage limit exceeded"))
     await waitFor(() => getQueueSummary().processing === 0)
 
-    expect(signals).toHaveLength(1)
-    expect(mockAutoIngest).toHaveBeenCalledTimes(1)
+    expect(signals[1].aborted).toBe(true)
+    expect(mockAutoIngest).toHaveBeenCalledTimes(2)
     expect(isQueuePaused()).toBe(true)
     expect(getQueue().map((task) => task.status)).toEqual(["pending", "pending"])
     expect(getQueue().every((task) => task.retryCount === 0)).toBe(true)
@@ -447,6 +456,17 @@ describe("ingest-queue — 串行执行与取消", () => {
 })
 
 describe("ingest-queue — retry & failure", () => {
+  it("保留预算拒绝的来源供重试，其它来源继续处理", async () => {
+    mockAutoIngest.mockRejectedValueOnce(new Error("Ingest incomplete: HTTP 400: 此渠道不支持使用硬限额预算"))
+      .mockResolvedValueOnce(["wiki/topics/other.md"])
+    await enqueueIngest(TEST_ID, "raw/sources/rejected.md")
+    await enqueueIngest(TEST_ID, "raw/sources/other.md")
+
+    await waitFor(() => getQueueSummary().completed === 1)
+    expect(mockAutoIngest).toHaveBeenCalledTimes(2)
+    expect(getQueue()).toMatchObject([{ sourcePath: "raw/sources/rejected.md", status: "failed", retryCount: 0 }])
+  })
+
   it("首次失败后只重新入库一次，再次失败即保留为 failed", async () => {
     mockAutoIngest.mockRejectedValue(new Error("LLM error"))
 
@@ -595,10 +615,11 @@ describe("ingest-queue — cancel", () => {
     mockAutoIngest.mockImplementation(() => new Promise(() => {}))
     await enqueueBatch(TEST_ID, [
       { sourcePath: "active.md", folderContext: "" },
+      { sourcePath: "active-2.md", folderContext: "" },
       { sourcePath: "b.md", folderContext: "" },
       { sourcePath: "c.md", folderContext: "" },
     ])
-    await flushMicrotasks(2)
+    await waitFor(() => getQueueSummary().processing === 2)
     const stopped = getQueue().filter((task) => task.status === "pending")
 
     expect(await cancelTasks(stopped.map((task) => task.id))).toBe(2)
@@ -611,9 +632,10 @@ describe("ingest-queue — cancel", () => {
     mockAutoIngest.mockImplementation(() => new Promise(() => {}))
     await enqueueBatch(TEST_ID, [
       { sourcePath: "active.md", folderContext: "" },
+      { sourcePath: "active-2.md", folderContext: "" },
       { sourcePath: "cancelled.md", folderContext: "old" },
     ])
-    await flushMicrotasks(2)
+    await waitFor(() => getQueueSummary().processing === 2)
     const stopped = getQueue().find((task) => task.sourcePath === "cancelled.md")!
     await cancelTask(stopped.id)
 

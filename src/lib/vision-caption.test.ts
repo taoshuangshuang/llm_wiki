@@ -120,7 +120,7 @@ describe("captionImage", () => {
     const overrides = mockStreamChat.mock.calls[0][4]
     expect(overrides).toEqual({
       temperature: 0,
-      max_tokens: Math.min(16_384, Math.floor((Math.floor(cfg.maxContextSize * 0.4) - 1024) / 4)),
+      max_tokens: Math.min(65_536, Math.floor((Math.floor(cfg.maxContextSize * 0.4) - 1024) / 4)),
       reasoning: { mode: "off" },
     })
   })
@@ -129,7 +129,7 @@ describe("captionImage", () => {
     mockStreamChat.mockImplementation(async (_c, _m, cb) => cb.onDone())
     await captionImage(TINY_B64, "image/png", { ...cfg, maxContextSize })
     expect(mockStreamChat.mock.lastCall?.[4].max_tokens)
-      .toBe(Math.min(16_384, Math.floor((Math.floor(maxContextSize * 0.4) - 1024) / 4)))
+      .toBe(Math.min(65_536, Math.floor((Math.floor(maxContextSize * 0.4) - 1024) / 4)))
   })
 
   it("截断图片描述不返回给缓存调用方", async () => {

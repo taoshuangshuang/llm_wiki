@@ -457,6 +457,19 @@ describe("mergeDuplicateGroup", () => {
     ])
   })
 
+  it("合并稿丢失被引用的章节时停止提交", async () => {
+    const lead = PAGE("type: entity\ntitle: A", "# A")
+    const retired = PAGE("type: entity\ntitle: B", "# B\n## 调用条件\n调用前须完成初始化。")
+    await expect(mergeDuplicateGroup({
+      group: [
+        { slug: "a", path: "wiki/entities/a.md", content: lead },
+        { slug: "b", path: "wiki/entities/b.md", content: retired },
+      ],
+      canonicalSlug: "a",
+      otherWikiPages: [{ path: "wiki/concepts/guide.md", content: "[[wiki/entities/b.md#调用条件]]" }],
+    }, vi.fn().mockResolvedValue(lead))).rejects.toThrow("合并后的页面缺少引用定位")
+  })
+
   it("rewrites cross-references in other wiki pages", async () => {
     const pageA = PAGE("type: entity\ntitle: A\nrelated: [bar]", "body a")
     const pageB = PAGE("type: entity\ntitle: B\nrelated: [bar]", "body b")

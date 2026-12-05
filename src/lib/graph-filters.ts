@@ -2,6 +2,7 @@ import type { GraphEdge, GraphNode } from "@/lib/wiki-graph"
 import { shouldHideNodeType } from "@/lib/graph-visibility"
 
 export interface GraphFilterState {
+  visibleTypes?: ReadonlySet<string>
   hiddenTypes: ReadonlySet<string>
   hiddenNodeIds: ReadonlySet<string>
   hideStructural: boolean
@@ -23,6 +24,24 @@ export const DEFAULT_GRAPH_FILTERS: GraphFilterState = {
   hideIsolated: false,
   minLinks: undefined,
   maxLinks: undefined,
+}
+
+export function isGraphTypeHidden(type: string, filters: GraphFilterState): boolean {
+  return filters.visibleTypes ? !filters.visibleTypes.has(type) : shouldHideNodeType(type, filters.hiddenTypes)
+}
+
+export function setGraphTypeVisible(filters: GraphFilterState, type: string, visible: boolean): GraphFilterState {
+  if (filters.visibleTypes) {
+    const visibleTypes = new Set(filters.visibleTypes)
+    if (visible) visibleTypes.add(type)
+    else visibleTypes.delete(type)
+    return { ...filters, visibleTypes }
+  }
+
+  const hiddenTypes = new Set(filters.hiddenTypes)
+  if (visible) hiddenTypes.delete(type)
+  else hiddenTypes.add(type)
+  return { ...filters, hiddenTypes }
 }
 
 const STRUCTURAL_IDS = new Set(["index", "overview", "log", "schema", "purpose"])
@@ -54,7 +73,7 @@ export function applyGraphFilters(
       hiddenNodeIds.add(node.id)
       continue
     }
-    if (shouldHideNodeType(node.type, filters.hiddenTypes)) {
+    if (isGraphTypeHidden(node.type, filters)) {
       hiddenNodeIds.add(node.id)
       continue
     }
@@ -88,6 +107,7 @@ export function hasActiveGraphFilters(filters: GraphFilterState): boolean {
   return (
     filters.hideStructural ||
     filters.hideIsolated ||
+    filters.visibleTypes !== undefined ||
     filters.hiddenTypes.size > 0 ||
     filters.hiddenNodeIds.size > 0 ||
     filters.minLinks !== undefined ||

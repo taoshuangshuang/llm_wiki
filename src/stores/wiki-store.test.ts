@@ -201,6 +201,7 @@ describe("wiki preview store actions", () => {
     expect(reset.colorMode).toBe("type")
     expect(reset.filters.minLinks).toBeUndefined()
     expect(reset.filters.hiddenTypes.size).toBe(0)
+    expect(reset.filters.visibleTypes).toEqual(new Set(["module", "topic"]))
     expect(reset.nodeScale).toBe(1)
     expect(reset.graphSpacingDraft).toBe(1)
   })

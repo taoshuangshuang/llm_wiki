@@ -102,22 +102,19 @@ export function getHttpFetch(): Promise<typeof globalThis.fetch> {
  * these generic network error shapes", which this helper centralizes.
  */
 export function isFetchNetworkError(err: unknown): boolean {
-  if (!(err instanceof Error)) return false
-  if (err.name === "AbortError") return false
-  // Chromium / Edge WebView2
-  if (err.name === "TypeError") return true
-  // WebKit (macOS / Linux GTK)
-  if (err.message === "Load failed") return true
-  // Chromium mid-stream drop
-  if (err.message === "Failed to fetch") return true
-  if (err.message.includes("network error")) return true
+  if (!(err instanceof Error) && typeof err !== "string") return false
+  if (err instanceof Error && err.name === "AbortError") return false
+  if (err instanceof Error && err.name === "TypeError") return true
   // Tauri HTTP plugin (Rust reqwest) rejects body reads with reqwest's
   // own error strings, e.g. a dropped connection mid-stream surfaces as
   // "error decoding response body". These are transport failures, not
   // endpoint errors, and must be classified like the webview shapes
   // above so callers retry / report a connection problem.
-  const message = err.message.toLowerCase()
+  const message = (err instanceof Error ? err.message : err).toLowerCase()
   if (
+    message === "load failed" ||
+    message === "failed to fetch" ||
+    message.includes("network error") ||
     message.includes("error decoding response body") ||
     message.includes("error sending request") ||
     message.includes("connection reset") ||

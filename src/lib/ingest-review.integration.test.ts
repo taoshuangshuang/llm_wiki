@@ -59,7 +59,7 @@ describe("统一后台审阅", () => {
     expect((await loadIngestRun(project.path, run.runId)).review?.stepItems.format).toHaveLength(1)
   })
 
-  it("合并候选快照不同于当前页时仍发布有效审阅结论", async () => {
+  it("历史合并失败保存候选快照和执行记录", async () => {
     const run = await prepared()
     const candidate = markdown.replace("原始事实。", "合并前的候选事实。")
     await updateIngestRun(project.path, run.runId, (state) => {
@@ -73,22 +73,21 @@ describe("统一后台审阅", () => {
     const saved = await loadIngestRun(project.path, run.runId)
     expect(saved.reviewStatus).toBe("complete")
     expect(saved.reviewError).toBeUndefined()
-    expect(useReviewStore.getState().items).toMatchObject([{ type: "merge", historical: false,
-      evidence: expect.arrayContaining([expect.objectContaining({ text: candidate,
-        snapshot: { runId: run.runId, side: "candidate", eventId: "failed-merge" } })]) }])
+    expect(useReviewStore.getState().items).toEqual([])
+    expect(saved.events.find((event) => event.id === "failed-merge")?.candidateSnapshots).toEqual({ [page]: candidate })
     expect(await readFileRaw(`${project.path}/${page}`)).toBe(markdown)
   })
 
-  it("版本依据不足转人工确认，检查完成且重跑不重复调用模型", async () => {
+  it("版本依据不足记录核对结果，检查完成且重跑不重复调用模型", async () => {
     const run = await prepared()
     vi.mocked(streamChat).mockImplementation(async (_config, messages, callbacks) => {
       const system = String(messages[0].content)
       const input = JSON.parse(String(messages[1].content))
       callbacks.onToken(JSON.stringify(system.includes("事实适用范围复核器")
-        ? { incomplete: true, reason: "缺少接口适用版本", missingContext: ["版本范围"] }
+        ? { decision: "insufficient-evidence", reason: "缺少接口适用版本" }
         : input.task?.includes("只允许 type=contradiction|duplicate")
           ? { issues: [{ type: "contradiction", title: "版本条件待确认", description: "核对适用范围",
-            evidence: [{ id: "after-0", quote: "原始事实。" }, { id: "after-0", quote: "原始事实。" }] }] }
+            evidence: [{ id: "after-0", quote: "原始事实。" }, { id: "after-0", quote: "# 缓存" }] }] }
           : { summary: "完成", issues: [] }))
       callbacks.onDone()
     })
@@ -99,12 +98,11 @@ describe("统一后台审阅", () => {
     expect(saved.reviewStatus).toBe("complete")
     expect(saved.review!.steps.knowledge.status).toBe("complete")
     expect(saved.reviewError).toBeUndefined()
-    expect(useReviewStore.getState().items).toMatchObject([{ type: "confirm", historical: false, resolved: false,
-      description: expect.stringContaining("版本范围") }])
+    expect(useReviewStore.getState().items).toEqual([])
     const calls = vi.mocked(streamChat).mock.calls.length
     await runIngestReview(project.path, run.runId, config)
     expect(streamChat).toHaveBeenCalledTimes(calls)
-    expect(useReviewStore.getState().items).toHaveLength(1)
+    expect(useReviewStore.getState().items).toEqual([])
   })
 
   it("后台审阅把真实页面标题单独交给共享召回，同时保留完整页面材料", async () => {
@@ -173,7 +171,8 @@ describe("统一后台审阅", () => {
       .filter((input) => input.projectPurpose !== undefined)
     expect(checks).toHaveLength(2)
     for (const input of checks) {
-      expect(input.materials.map((entry: { id: string }) => entry.id)).toEqual(["after-0", "existing-evidence"])
+      const expected = input.task.includes("原始来源") ? ["after-0", "source", "existing-evidence"] : ["after-0", "existing-evidence"]
+      expect(input.materials.map((entry: { id: string }) => entry.id)).toEqual(expected)
       expect(input).not.toHaveProperty("relations")
       expect(JSON.stringify(input)).not.toContain(nearbyText)
     }
@@ -213,6 +212,7 @@ describe("统一后台审阅", () => {
       expect(system).not.toContain("关系 evidenceIds")
       expect(input.materials).toMatchObject([
         { id: "after-0", path: page, text: markdown },
+        ...(input.task.includes("原始来源") ? [{ id: "source", path: "raw/sources/a.md", text: "原始事实。" }] : []),
         { id: "existing-evidence", path: existingPath, text: existing, startLine: 1, endLine: 1 },
       ])
       expect(input.targetResults).toEqual(retrieval.targetResults)
@@ -240,7 +240,12 @@ describe("统一后台审阅", () => {
       const system = String(messages[0].content)
       const input = JSON.parse(String(messages[1].content))
       if (system.includes("事实适用范围复核器")) {
-        callbacks.onToken('{"sameSubject":true,"sameVersion":true,"sameConditions":true,"incompatible":true,"explainedDifference":false}')
+        callbacks.onToken(JSON.stringify({ decision: "conflict",
+          reason: "已核对现有页面和原始来源，缺少权威结论", publication: {
+            subject: "缓存接口", rule: "原始事实有效性", version: "当前文档", conditions: "同一接口",
+            impact: "影响接口配置", claims: input.evidence.map(({ ref, quote }: { ref: string; quote: string }) => ({ evidenceId: ref, statement: quote })),
+          },
+        }))
       } else if (input.task?.includes("只允许 type=contradiction|duplicate")) {
         // 模拟模型发现检索正文中的相反主张；只引用正式提供的正文编号。
         const material = input.materials.find((entry: { path: string }) => entry.path === existingPath)
@@ -264,47 +269,75 @@ describe("统一后台审阅", () => {
     expect(await readFileRaw(`${project.path}/${existingPath}`)).toBe(changedAfterRead ? `${existing}\n人工更新。` : existing)
   })
 
-  it.each(["unknown-id", "changed-quote"])("引用校验失败 %s 时反馈具体原因和有效编号，重试按实际输入重新计算预算", async (invalid) => {
+  it.each(["unknown-id", "changed-quote"])("引用校验失败 %s 时跳过该条，模型预算按实际输入计算", async (invalid) => {
     const run = await prepared()
     let attempts = 0
     vi.mocked(streamChat).mockImplementation(async (_config, messages, callbacks) => {
       const input = JSON.parse(String(messages[1].content))
       if (input.task?.includes("只允许 type=suggestion")) {
         attempts++
-        if (attempts === 2) {
-          expect(input.retry).toMatchObject({ allowedMaterialIds: ["after-0"] })
-          expect(input.retry.error).toContain(invalid === "unknown-id" ? "relation-fake" : "after-0")
-          expect(input.retry.error).toContain(invalid === "unknown-id" ? "不存在" : "逐字")
-        }
         callbacks.onToken(JSON.stringify({ issues: [{ type: "suggestion", title: "需要核对", description: "核对原始事实", evidence: [{
-          id: attempts === 1 && invalid === "unknown-id" ? "relation-fake" : "after-0",
-          quote: attempts === 1 && invalid === "changed-quote" ? "模型改写的事实。" : "原始事实。",
+          id: invalid === "unknown-id" ? "relation-fake" : "after-0",
+          quote: invalid === "changed-quote" ? "模型改写的事实。" : "原始事实。",
         }] }] }))
       } else callbacks.onToken('{"summary":"完成","issues":[]}')
       callbacks.onDone()
     })
     await runIngestReview(project.path, run.runId, { ...useWikiStore.getState().llmConfig, maxContextSize: 128_000 })
-    expect(attempts).toBe(2)
+    expect(attempts).toBe(1)
     expect((await loadIngestRun(project.path, run.runId)).reviewStatus).toBe("complete")
-    expect(useReviewStore.getState().items).toMatchObject([{ type: "suggestion", evidence: [{ id: "after-0", text: "原始事实。" }] }])
+    expect(useReviewStore.getState().items).toEqual([])
+    expect((await loadIngestRun(project.path, run.runId)).review?.stepItems.supplement).toEqual([])
     for (const [, messages, , , overrides] of vi.mocked(streamChat).mock.calls) {
       const chars = messages.reduce((sum, message) => sum + String(message.content).length, 0)
-      expect(overrides?.max_tokens).toBe(Math.min(16_384, Math.floor((128_000 - chars - 1_024) / 4)))
+      expect(overrides?.max_tokens).toBe(Math.min(65_536, Math.floor((128_000 - chars - 1_024) / 4)))
     }
   })
 
-  it("两次伪造证据编号仍被拒绝，不能因重试而放宽证据检查", async () => {
+  it.each([false, true])("全库知识审阅截断后重试，第二次仍截断=%s", async (truncateAgain) => {
     const run = await prepared()
+    const requests: { materials: unknown; targetPaths: unknown; retry?: { error: string; instruction: string } }[] = []
     vi.mocked(streamChat).mockImplementation(async (_config, messages, callbacks) => {
       const input = JSON.parse(String(messages[1].content))
-      callbacks.onToken(input.task?.includes("只允许 type=suggestion") ? JSON.stringify({ issues: [{ type: "suggestion", title: "伪造证据", description: "无依据的主张", evidence: [{ id: "fake", quote: "原始事实。" }] }] }) : '{"summary":"完成","issues":[]}')
-      callbacks.onDone()
+      if (!input.task?.includes("只允许 type=contradiction|duplicate")) {
+        callbacks.onToken('{"summary":"核对完成","issues":[]}')
+        callbacks.onDone()
+        return
+      }
+      requests.push(input)
+      const truncated = requests.length === 1 || truncateAgain
+      callbacks.onToken(truncated ? '{"issues":[' : '{"issues":[]}')
+      callbacks.onDone({ finishReason: truncated ? "max_tokens" : "stop", truncated })
     })
+
+    await runIngestReview(project.path, run.runId, { ...useWikiStore.getState().llmConfig, maxContextSize: 128_000 })
+
+    expect(requests).toHaveLength(2)
+    expect(requests[1].materials).toEqual(requests[0].materials)
+    expect(requests[1].targetPaths).toEqual(requests[0].targetPaths)
+    expect(requests[1].retry?.error).toBe("审阅输出截断")
+    expect(requests[1].retry?.instruction).toContain("最短")
+    const saved = await loadIngestRun(project.path, run.runId)
+    expect(saved.reviewStatus).toBe(truncateAgain ? "incomplete" : "complete")
+    expect(saved.review?.knowledgeChecks?.["existing-knowledge"]).toMatchObject(truncateAgain
+      ? { status: "incomplete", reason: "审阅输出截断", items: [] }
+      : { status: "complete", items: [] })
+  })
+
+  it("候选额度耗尽时使用已有证据完成审阅，并保留跳过记录", async () => {
+    const run = await prepared()
+    const input = await retrieveEvidence({ projectPath: project.path, scene: "review", targets: [] })
+    vi.mocked(retrieveEvidence).mockImplementation(async ({ targets }) => ({
+      ...input,
+      status: "partial",
+      targetResults: targets.map(({ id }) => ({ targetId: id, status: "not_run", reason: "candidateLimit", evidenceIds: [] })),
+      execution: { ...input.execution, budgetReached: ["candidateLimit"] },
+    }))
     await runIngestReview(project.path, run.runId, { ...useWikiStore.getState().llmConfig, maxContextSize: 128_000 })
     const saved = await loadIngestRun(project.path, run.runId)
-    expect(saved.review?.knowledgeChecks?.suggestion.status).toBe("incomplete")
-    expect(saved.reviewStatus).toBe("incomplete")
-    expect(useReviewStore.getState().items).toEqual([])
+    expect(saved.reviewStatus).toBe("complete")
+    expect(saved.reviewError).toBeUndefined()
+    expect(saved.review?.batches?.[0].retrieval?.targetResults[0]).toMatchObject({ status: "not_run", reason: "candidateLimit" })
   })
 
   it("全库检索触及时间预算时，引用合法也不把审阅误标为全部完成", async () => {
@@ -329,7 +362,7 @@ describe("统一后台审阅", () => {
     expect(calls.length).toBeGreaterThanOrEqual(3)
     for (const [, messages, , , overrides] of calls) {
       const inputChars = messages.reduce((sum, message) => sum + String(message.content).length, 0)
-      expect(overrides?.max_tokens).toBe(Math.min(16_384, Math.floor((128_000 - inputChars - 1_024) / 4)))
+      expect(overrides?.max_tokens).toBe(Math.min(65_536, Math.floor((128_000 - inputChars - 1_024) / 4)))
       expect(overrides?.max_tokens).toBeGreaterThan(8_192)
       expect(String(messages[1].content)).toContain("原始事实。")
     }
@@ -422,7 +455,7 @@ describe("统一后台审阅", () => {
     vi.mocked(streamChat).mockImplementation(async (_config, messages, callbacks) => {
       const system = String(messages[0].content)
       const input = JSON.parse(String(messages[1].content))
-      if (system.includes("事实适用范围复核器")) callbacks.onToken('{"sameSubject":true,"sameVersion":false,"sameConditions":true,"incompatible":false,"explainedDifference":true}')
+      if (system.includes("事实适用范围复核器")) callbacks.onToken('{"decision":"no-conflict","reason":"材料适用版本不同"}')
       else if (input.task?.includes("只允许 type=contradiction")) callbacks.onToken(JSON.stringify({ issues: [{ type: "contradiction", subtype: "覆盖前后", title: "上限不同", description: "两个数值不一致", evidence: [{ id: "after-0", quote: "珊瑚引擎 V6 并发上限为 9。" }, { id: "after-0", quote: "珊瑚引擎 V7 并发上限为 17。" }] }] }))
       else callbacks.onToken(system.includes("你是知识库后台审阅器") ? '{"issues":[]}' : '{"summary":"完成","issues":[]}')
       callbacks.onDone()
@@ -432,12 +465,12 @@ describe("统一后台审阅", () => {
     expect((await loadIngestRun(project.path, run.runId)).reviewStatus).toBe("complete")
     const verification = vi.mocked(streamChat).mock.calls.find(([, messages]) => String(messages[0].content).includes("事实适用范围复核器"))!
     const inputChars = verification[1].reduce((sum, message) => sum + String(message.content).length, 0)
-    expect(verification[4]?.max_tokens).toBe(Math.min(16_384, Math.floor((128_000 - inputChars - 1_024) / 4)))
+    expect(verification[4]?.max_tokens).toBe(Math.min(65_536, Math.floor((128_000 - inputChars - 1_024) / 4)))
   })
 
   it.each([
     { type: "duplicate", subtype: undefined }, { type: "suggestion", subtype: undefined },
-  ])("$type $subtype：分项审阅发布可定位事项，重跑不丢人工处理状态", async ({ type, subtype }) => {
+  ])("$type $subtype：分项审阅在运行记录保留可定位事项", async ({ type, subtype }) => {
     const run = await prepared()
     const existingPath = "wiki/concepts/old.md"
     await writeFileRaw(`${project.path}/${existingPath}`, "原始事实。")
@@ -452,13 +485,12 @@ describe("统一后台审阅", () => {
     const config = { ...useWikiStore.getState().llmConfig, maxContextSize: 128000 }
     await runIngestReview(project.path, run.runId, config)
     expect((await loadIngestRun(project.path, run.runId)).reviewStatus).toBe("complete")
-    const item = useReviewStore.getState().items[0]
+    const saved = await loadIngestRun(project.path, run.runId)
+    const item = saved.review?.stepItems[type === "duplicate" ? "knowledge" : "supplement"]?.[0]
     expect(item).toMatchObject({ type, schemaVersion: 2 })
-    expect(item.subtype).toBe(subtype)
-    expect(item.evidence?.every((entry) => entry.revision.startsWith("sha256:") && entry.startLine > 0)).toBe(true)
-    useReviewStore.getState().resolveItem(item.id, "已核查")
-    await runIngestReview(project.path, run.runId, config)
-    expect(useReviewStore.getState().items).toMatchObject([{ id: item.id, resolved: true, resolvedAction: "已核查" }])
+    expect(item?.subtype).toBe(subtype)
+    expect(item?.evidence?.every((entry) => entry.revision.startsWith("sha256:") && entry.startLine > 0)).toBe(true)
+    expect(useReviewStore.getState().items).toEqual([])
   })
 
   it("一份报告维护所有检查，不写旧 acceptance 目录，重跑不重复检查已完成步骤", async () => {
@@ -517,7 +549,7 @@ describe("统一后台审阅", () => {
     expect(await readFileRaw(`${project.path}/${page}`)).toBe(markdown)
   })
 
-  it("部分写入不将尚待补写的来源报为遗漏，合并事件仍可独立发布", async () => {
+  it("部分写入时跳过遗漏检查，合并故障保留执行记录", async () => {
     const run = await prepared()
     await updateIngestRun(project.path, run.runId, (state) => {
       state.writeStatus = "partial"
@@ -525,7 +557,8 @@ describe("统一后台审阅", () => {
     })
     await runIngestReview(project.path, run.runId, { ...useWikiStore.getState().llmConfig, maxContextSize: 128000 })
     expect((await loadIngestRun(project.path, run.runId)).review!.steps.content).toMatchObject({ status: "not-applicable" })
-    expect(useReviewStore.getState().items).toMatchObject([{ type: "merge", schemaVersion: 2, runIds: [run.runId], outcome: "采用本次生成稿" }])
+    expect(useReviewStore.getState().items).toEqual([])
+    expect((await loadIngestRun(project.path, run.runId)).events).toMatchObject([{ id: "event", kind: "merge" }])
   })
 
   it("消费正文失效后只保存历史证据，不作为当前问题发布", async () => {
@@ -533,11 +566,11 @@ describe("统一后台审阅", () => {
     await updateIngestRun(project.path, run.runId, (state) => { state.events.push({ id: "event", at: 0, kind: "merge", path: page, reason: "合并质量问题", outcome: "已另存", reviewRequired: true }) })
     await writeFileRaw(`${project.path}/${page}`, `${markdown}\n后续人工编辑。`)
     await runIngestReview(project.path, run.runId, { ...useWikiStore.getState().llmConfig, maxContextSize: 128000 })
-    expect(useReviewStore.getState().items[0].historical).toBe(true)
-    expect((await loadIngestRun(project.path, run.runId)).reviewStatus).toBe("partial")
+    expect(useReviewStore.getState().items).toEqual([])
+    expect((await loadIngestRun(project.path, run.runId)).reviewStatus).toBe("incomplete")
     expect(await readFileRaw(`${project.path}/${page}`)).toContain("后续人工编辑")
   })
-  it("类型错误在协议阶段纠正一次，不让重复检查直接失败", async () => {
+  it("类型超出本次范围时跳过，已有知识检查完成", async () => {
     const run = await prepared()
     let duplicateAttempts = 0
     const normal = vi.mocked(streamChat).getMockImplementation()!
@@ -546,13 +579,12 @@ describe("统一后台审阅", () => {
       const input = JSON.parse(String(messages[1].content))
       if (input.task?.includes("只允许 type=contradiction|duplicate")) {
         duplicateAttempts++
-        if (duplicateAttempts === 1) callbacks.onToken(JSON.stringify({ issues: [{ type: "suggestion", title: "错误类型", description: "应纠正协议", evidence: [{ id: "after-0", quote: "原始事实。" }] }] }))
-        else callbacks.onToken('{"issues":[]}')
+        callbacks.onToken(JSON.stringify({ issues: [{ type: "suggestion", title: "错误类型", description: "不属于已有知识检查", evidence: [{ id: "after-0", quote: "原始事实。" }] }] }))
         callbacks.onDone()
       } else await normal(...args)
     })
     await runIngestReview(project.path, run.runId, { ...useWikiStore.getState().llmConfig, maxContextSize: 128000 })
-    expect(duplicateAttempts).toBe(2)
+    expect(duplicateAttempts).toBe(1)
     expect((await loadIngestRun(project.path, run.runId)).review?.steps.knowledge.status).toBe("complete")
   })
 

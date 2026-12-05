@@ -23,6 +23,9 @@ export interface SavedImage {
   mimeType: string
   /** PDF page or PPTX slide number (1-based). DOCX always null. */
   page: number | null
+  /** Zero-based PDF text line before which the image is placed. */
+  pdfBeforeLine?: number
+  pdfTop?: number
   width: number
   height: number
   /** Path relative to the wiki/ root, e.g. `media/rope-paper/img-1.png`. */

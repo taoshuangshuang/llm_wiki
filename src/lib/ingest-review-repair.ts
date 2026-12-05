@@ -90,7 +90,7 @@ async function captureRepairPages(projectPath: string, runId: string, attempt: I
   })
 }
 
-/** 普通恢复只读实际文件。重要档案获批后允许一次复查，仍不生成或重放补丁。 */
+/** 恢复时核对实际提交并沿用候选复查结果，兼容尚未复查的旧记录。 */
 export async function recoverStageRepairs(projectPath: string, runId: string, config: LlmConfig, schema: string, signal?: AbortSignal): Promise<void> {
   const run = await loadIngestRun(projectPath, runId)
   for (const attempt of run.repairAttempts ?? []) {
@@ -98,10 +98,12 @@ export async function recoverStageRepairs(projectPath: string, runId: string, co
     try {
       await captureRepairPages(projectPath, runId, attempt)
       const applied = Object.keys(attempt.pages).length > 0 && Object.values(attempt.pages).every((page) => page.actual === page.proposed)
-      if (applied && !attempt.verificationStarted) await verifyRepair(projectPath, runId, attempt, config, schema, signal)
-      else if (attempt.status !== "approval-required") await updateIngestRun(projectPath, runId, (state) => {
+      if (applied && (attempt.candidateVerificationReason || !attempt.verificationStarted)) {
+        const reason = attempt.candidateVerificationReason ?? await verifyRepairCandidate(projectPath, runId, attempt, config, schema, signal)
+        await completeRepair(projectPath, runId, attempt, reason, signal)
+      } else if (attempt.status !== "approval-required") await updateIngestRun(projectPath, runId, (state) => {
         const saved = state.repairAttempts!.find((entry) => entry.id === attempt.id)!
-        saved.status = "failed"; saved.reason = "任务中断；已核实实际页面，未重新生成或重放修复，交人工核查"
+        saved.status = "failed"; saved.reason = "任务中断，已核实实际页面并保留恢复记录"
       })
     } catch (error) {
       signal?.throwIfAborted()
@@ -113,57 +115,59 @@ export async function recoverStageRepairs(projectPath: string, runId: string, co
   }
 }
 
-/** 复查意图也先持久化；调用中断不会因重启重新获得复查或修复额度。 */
-async function verifyRepair(projectPath: string, runId: string, attempt: IngestRepairAttempt, config: LlmConfig, schema: string, signal?: AbortSignal): Promise<void> {
+/** 复查针对持久化候选稿，无需先写入正式页。 */
+async function verifyRepairCandidate(projectPath: string, runId: string, attempt: IngestRepairAttempt, config: LlmConfig, schema: string, signal?: AbortSignal): Promise<string> {
   await updateIngestRun(projectPath, runId, (state) => { state.repairAttempts!.find((entry) => entry.id === attempt.id)!.verificationStarted = true })
   attempt.verificationStarted = true
-  try {
-    const available = new Set<string>()
-    const collect = (nodes: Awaited<ReturnType<typeof listDirectory>>) => { for (const node of nodes) { if (node.is_dir) collect(node.children ?? []); else if (node.name.endsWith(".md")) available.add(node.name.replace(/\.md$/, "")) } }
-    collect(await listDirectory(`${projectPath}/wiki`))
-    for (const [path, page] of Object.entries(attempt.pages)) {
-      const oldSources = parseSources(page.before)
-      const newSources = new Set(parseSources(page.proposed))
-      if (oldSources.some((source) => !newSources.has(source))) throw new Error(`来源引用被移除：${path}`)
-      const body = (text: string) => text.replace(/^---\s*\r?\n[\s\S]*?\r?\n---\s*(?:\r?\n|$)/, "")
-      if (attempt.stage === "format" && body(page.before) !== body(page.proposed)) throw new Error(`格式修复改变了正文：${path}`)
-      const targets = (text: string) => [...text.matchAll(/(?<!!)\[\[([^\]|#]+)(?:[^\]]*)\]\]/g)].map((match) => match[1].trim().replace(/\.md$/, ""))
-      const beforeTargets = new Set(targets(page.before))
-      for (const target of targets(page.proposed)) if (!beforeTargets.has(target) && !available.has(target)) throw new Error(`修复引入无效引用：${path} -> ${target}`)
-      if (await readFile(`${projectPath}/${path}`) !== page.proposed) throw new Error(`复查前页面版本已变化：${path}`)
-      const issues = inspectStructure(path, page.proposed, schema)
-      if (issues.length) throw new Error(issues.map((entry) => `${path}：${entry.description}`).join("；"))
-    }
-    // 正文提交后同步其向量版本，避免本次自动修复制造过期召回并阻塞下一项检查。
-    const embedding = useWikiStore.getState().embeddingConfig
-    if (embedding.enabled && useWikiStore.getState().project?.path === projectPath) for (const [path, page] of Object.entries(attempt.pages)) {
-      const indexed = await embedPage(projectPath, path.replace(/^wiki\//, "").replace(/\.md$/, ""), extractPageTitle(page.proposed) ?? path, page.proposed, embedding, {
-        commit: async (write) => withProjectLock(projectPath, async () => {
-          signal?.throwIfAborted()
-          if (await readFile(`${projectPath}/${path}`) !== page.proposed) return false
-          await write(); return true
-        }),
-      })
-      if (!indexed) throw new Error(`修复正文已提交，但向量索引未完成：${path}`)
-    }
-    const result = await repairRequest(config, VERIFY_RULES, { stage: attempt.stage, issues: attempt.issues, pages: attempt.pages, source: await readIngestRunSource(projectPath, runId), beforePages: Object.fromEntries(Object.values((await loadIngestRun(projectPath, runId)).pages).filter((page) => page.before !== null).map((page) => [page.path, page.before])) }, signal) as { passed?: boolean; reason?: string }
-    if (typeof result.reason !== "string" || !result.reason.trim() || result.passed !== true) throw new Error(result.reason || "修复复查未通过或协议无效")
-    for (const [path, page] of Object.entries(attempt.pages)) if (await readFile(`${projectPath}/${path}`) !== page.proposed) throw new Error(`复查期间页面版本已变化：${path}`)
-    attempt.status = "verified"; attempt.reason = result.reason
-  } catch (error) {
-    attempt.status = "failed"; attempt.reason = `修复复查失败：${String(error)}`
+  const available = new Set<string>()
+  const collect = (nodes: Awaited<ReturnType<typeof listDirectory>>) => { for (const node of nodes) { if (node.is_dir) collect(node.children ?? []); else if (node.name.endsWith(".md")) available.add(node.name.replace(/\.md$/, "")) } }
+  collect(await listDirectory(`${projectPath}/wiki`))
+  for (const [path, page] of Object.entries(attempt.pages)) {
+    const oldSources = parseSources(page.before)
+    const newSources = new Set(parseSources(page.proposed))
+    if (oldSources.some((source) => !newSources.has(source))) throw new Error(`来源引用被移除：${path}`)
+    const body = (text: string) => text.replace(/^---\s*\r?\n[\s\S]*?\r?\n---\s*(?:\r?\n|$)/, "")
+    if (attempt.stage === "format" && body(page.before) !== body(page.proposed)) throw new Error(`格式修复改变了正文：${path}`)
+    const targets = (text: string) => [...text.matchAll(/(?<!!)\[\[([^\]|#]+)(?:[^\]]*)\]\]/g)].map((match) => match[1].trim().replace(/\.md$/, ""))
+    const beforeTargets = new Set(targets(page.before))
+    for (const target of targets(page.proposed)) if (!beforeTargets.has(target) && !available.has(target)) throw new Error(`修复引入无效引用：${path} -> ${target}`)
+    const issues = inspectStructure(path, page.proposed, schema)
+    if (issues.length) throw new Error(issues.map((entry) => `${path}：${entry.description}`).join("；"))
   }
+  const result = await repairRequest(config, VERIFY_RULES, { stage: attempt.stage, issues: attempt.issues, pages: attempt.pages, source: await readIngestRunSource(projectPath, runId), beforePages: Object.fromEntries(Object.values((await loadIngestRun(projectPath, runId)).pages).filter((page) => page.before !== null).map((page) => [page.path, page.before])) }, signal) as { passed?: boolean; reason?: string }
+  if (typeof result.reason !== "string" || !result.reason.trim() || result.passed !== true) throw new Error(result.reason || "修复复查未通过或协议无效")
+  return result.reason
+}
+
+/** 核对实际提交并在更新索引后关闭已修复事项。 */
+async function completeRepair(projectPath: string, runId: string, attempt: IngestRepairAttempt, reason: string, signal?: AbortSignal): Promise<void> {
+  for (const [path, page] of Object.entries(attempt.pages)) {
+    if (await readFile(`${projectPath}/${path}`) !== page.proposed) throw new Error(`修复提交后页面已变化：${path}`)
+  }
+  // 正文提交后同步其向量版本，避免本次自动修复制造过期召回并阻塞下一项检查。
+  const embedding = useWikiStore.getState().embeddingConfig
+  if (embedding.enabled && useWikiStore.getState().project?.path === projectPath) for (const [path, page] of Object.entries(attempt.pages)) {
+    const indexed = await embedPage(projectPath, path.replace(/^wiki\//, "").replace(/\.md$/, ""), extractPageTitle(page.proposed) ?? path, page.proposed, embedding, {
+      commit: async (write) => withProjectLock(projectPath, async () => {
+        signal?.throwIfAborted()
+        if (await readFile(`${projectPath}/${path}`) !== page.proposed) return false
+        await write(); return true
+      }),
+    })
+    if (!indexed) throw new Error(`修复正文已提交，但向量索引未完成：${path}`)
+  }
+  attempt.status = "verified"
+  attempt.reason = reason
   await updateIngestRun(projectPath, runId, (state) => {
     Object.assign(state.repairAttempts!.find((entry) => entry.id === attempt.id)!, attempt)
-    if (attempt.status === "verified" && state.review) {
+    if (state.review) {
       const fixedIds = new Set(attempt.issues.map((item) => item.id))
       for (const [step, items] of Object.entries(state.review.stepItems)) state.review.stepItems[step] = items.filter((item) => !fixedIds.has(item.id))
     }
   })
-  signal?.throwIfAborted()
 }
 
-/** 每个阶段一次方案、一次应用、一次复查；失败保留实际提交，不回滚、不递归修复。 */
+/** 每个阶段生成并复查一次候选，复查通过后才提交。 */
 export async function repairReviewIssues(projectPath: string, runId: string, stage: IngestRepairAttempt["stage"], items: ReviewItem[], config: LlmConfig, schema: string, signal?: AbortSignal, executionId?: string): Promise<ReviewItem[]> {
   items = await deduplicateReviewIssues(items)
   const conflictedPaths = new Set(items.filter((item) => item.type === "contradiction" || item.type === "confirm").flatMap((item) => item.affectedPages ?? []))
@@ -184,11 +188,11 @@ export async function repairReviewIssues(projectPath: string, runId: string, sta
     const handled = manualKeys.get(key) ?? manual.find((entry) => entry.id === item.id && (entry.resolved || entry.hidden || entry.dismissed))
     if (handled) { pending.push({ ...item, ...handled }); continue }
     if (run.autoRepair && (run.autoRepair.issues.some((entry) => entry.id === item.id || entry.logicalId && entry.logicalId === item.logicalId) || item.affectedPages?.some((path) => run.autoRepair!.pages[path]))) {
-      pending.push({ ...item, repair: { status: "unresolved", reason: "历史问题已消耗修复额度，交人工处理" } }); continue
+      pending.push({ ...item, repair: { status: "unresolved", reason: "历史问题已执行过自动处理，保留运行记录" } }); continue
     }
     if (old) {
       // 成功记录不能替代本次事实判断；同页再次发现问题时保留事项，但不重置修复额度。
-      const reason = old.status === "verified" ? "该页同类问题已执行并通过一轮修复；本次重新发现的问题保留交人工核查，不再次自动修改" : old.reason ?? "同一问题已消耗修复额度，交人工处理"
+      const reason = old.status === "verified" ? "该页同类问题已通过一轮修复，本次复现保留检查记录" : old.reason ?? "同一问题已使用本阶段的自动处理额度"
       pending.push({ ...item, repair: { status: "unresolved", reason }, outcome: `${reason}。页面实际状态见修复记录。` }); continue
     }
     fresh.push(item); issueKeys.push(key)
@@ -221,6 +225,12 @@ export async function repairReviewIssues(projectPath: string, runId: string, sta
     if (!Object.keys(attempt.pages).length) throw new Error("修复方案没有实际修改")
     attempt.reason = plan.reason
     await updateIngestRun(projectPath, runId, (state) => { Object.assign(state.repairAttempts!.find((entry) => entry.id === attempt.id)!, attempt) })
+    try {
+      attempt.candidateVerificationReason = await verifyRepairCandidate(projectPath, runId, attempt, config, schema, signal)
+    } catch (error) {
+      throw new Error(`修复复查失败：${String(error)}`)
+    }
+    await updateIngestRun(projectPath, runId, (state) => { Object.assign(state.repairAttempts!.find((entry) => entry.id === attempt.id)!, attempt) })
     await withProjectLock(projectPath, async () => {
       signal?.throwIfAborted()
       const current = await loadIngestRun(projectPath, runId)
@@ -237,10 +247,10 @@ export async function repairReviewIssues(projectPath: string, runId: string, sta
     })
     await captureRepairPages(projectPath, runId, attempt)
     if (attempt.status === "approval-required") {
-      attempt.reason = "重要档案候选稿等待人工审核；原文未被覆盖，批准后只复查、不重做修复"
+      attempt.reason = "候选稿已通过复查，重要档案等待人工审核"
     } else {
       attempt.status = "applied"
-      await verifyRepair(projectPath, runId, attempt, config, schema, signal)
+      await completeRepair(projectPath, runId, attempt, attempt.candidateVerificationReason, signal)
     }
   } catch (error) {
     attempt.status = "failed"; attempt.reason = String(error)

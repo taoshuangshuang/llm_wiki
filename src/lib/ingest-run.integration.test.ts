@@ -51,6 +51,22 @@ describe("可靠入库记录", () => {
     expect(await readFileRaw(manifest)).toBe(before)
   })
 
+  it("写入登记中断时恢复已提交正文、合并判断和链接映射", async () => {
+    const run = await beginIngestRun(project.path, "project", "raw/sources/a.md", "a.md", "来源")
+    const event = { id: "deferred", at: 1, kind: "merge" as const, path: target,
+      mergeDisposition: "deferred" as const, reason: "版本不足以裁决", outcome: "保留旧结论" }
+    await updateIngestRun(project.path, run.runId, (state) => {
+      state.pending = { path: target, before: "旧知识", after: "新稿", unitId: "unit", mode: "merge",
+        metadata: { event, redirects: { "生成稿名称": target } } }
+    })
+    await writeFileRaw(`${project.path}/${target}`, "新稿")
+    const saved = await recoverIngestRun(project.path, run.runId)
+    expect(saved.pages[target].after).toBe("新稿")
+    expect(saved.events).toEqual([event])
+    expect(saved.linkRedirects).toEqual({ "生成稿名称": target })
+    expect((await recoverIngestRun(project.path, run.runId)).events).toEqual([event])
+  })
+
   it("原始文件大小与时间戳相同，实际字节变化仍使来源版本失效", async () => {
     const source = `${project.path}/raw/sources/binary.pdf`
     await writeFileRaw(source, "binary A")

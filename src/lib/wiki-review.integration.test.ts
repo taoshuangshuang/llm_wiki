@@ -482,13 +482,16 @@ describe("公共材料准备与 Wiki 模块调度", () => {
     expect(compareAndWriteFile).not.toHaveBeenCalled()
   })
 
-  it("生成合并方案期间人工修改，保留人工版本并返回待核查事项", async () => {
+  it("复核合并候选期间人工修改，保留人工版本并返回待核查事项", async () => {
     const original = page("缓存", "共同事实。")
     await writeFileRaw(`${project.path}/${a}`, original); await writeFileRaw(`${project.path}/${b}`, original)
     const item: ReviewItem = { id: "dup", type: "duplicate", title: "重复", description: "重复事实", options: [], resolved: false, createdAt: 0, affectedPages: [a, b], evidence: await Promise.all([a, b].map(async (path) => ({ path, text: "共同事实。", revision: await contentRevision(original), startLine: 9, endLine: 9 }))) }
-    vi.mocked(streamChat).mockImplementation(async (_config, _messages, callbacks) => {
-      await writeFileRaw(`${project.path}/${a}`, `${original}\n人工修改。`)
-      callbacks.onToken(JSON.stringify({ reason: "合并", changes: [{ path: a, content: `${original}\n候选稿。` }] })); callbacks.onDone()
+    vi.mocked(streamChat).mockImplementation(async (_config, messages, callbacks) => {
+      if (String(messages[0].content).includes("独立复核器")) {
+        await writeFileRaw(`${project.path}/${a}`, `${original}\n人工修改。`)
+        callbacks.onToken('{"passed":true,"reason":"候选稿保留了正文"}')
+      } else callbacks.onToken(JSON.stringify({ reason: "合并", changes: [{ path: a, content: `${original}\n候选稿。` }] }))
+      callbacks.onDone()
     })
     const result = await repairWikiReviewIssues(project.path, "knowledge", [item], config, "", [a, b])
     expect(result[0].repair).toMatchObject({ status: "unresolved", reason: expect.stringContaining("已变化") })
@@ -499,20 +502,99 @@ describe("公共材料准备与 Wiki 模块调度", () => {
     expect(streamChat).toHaveBeenCalledTimes(calls)
   })
 
-  it("适用条件无法判断时保留双方证据为人工确认事项，不自动合并", async () => {
+  it("适用条件无法判断时，检查点保留双方引文和原因，不发布待办或自动合并", async () => {
     await writeFileRaw(`${project.path}/${a}`, page("缓存", "允许缓存。"))
     await writeFileRaw(`${project.path}/${b}`, page("缓存说明", "禁止缓存。"))
     vi.mocked(streamChat).mockImplementation(async (_config, messages, callbacks) => {
       const system = String(messages[0].content), input = JSON.parse(String(messages[1].content))
-      if (system.includes("事实适用范围复核器")) callbacks.onToken('{"incomplete":true,"reason":"缺少版本条件","missingContext":["适用版本"]}')
+      if (system.includes("事实适用范围复核器")) callbacks.onToken('{"decision":"insufficient-evidence","reason":"缺少适用版本条件"}')
       else if (system.includes("type=contradiction|duplicate")) callbacks.onToken(JSON.stringify({ issues: [{ type: "contradiction", title: "缓存规则不同", description: "需要核实适用条件", evidence: input.materials.map((entry: { id: string; path: string }) => ({ id: entry.id, quote: entry.path === a ? "允许缓存。" : "禁止缓存。" })) }] }))
       else callbacks.onToken('{"issues":[]}')
       callbacks.onDone()
     })
     const report = await runWikiReview(project.path, config)
     expect(report.status).toBe("complete")
-    expect(report.items).toMatchObject([{ type: "confirm", description: expect.stringContaining("适用版本"), evidence: [expect.anything(), expect.anything()] }])
+    expect(report.items).toEqual([])
+    expect(await loadReviewItems(project.path)).toEqual([])
+    expect(Object.values(JSON.parse(await readFileRaw(checkpointFile())).modules)).toMatchObject([{
+      scopeChecks: [{ verdict: {}, evidence: [expect.objectContaining({ text: "允许缓存。" }), expect.objectContaining({ text: "禁止缓存。" })], reason: expect.stringContaining("适用版本") }],
+    }])
     expect(compareAndWriteFile).not.toHaveBeenCalled()
+  })
+
+  it("复核驳回 Wiki 修复候选时，正式页没有写入且能查看失败原因", async () => {
+    const original = page("缓存", "共同事实。")
+    const proposed = page("缓存", "候选正文。")
+    await writeFileRaw(`${project.path}/${a}`, original)
+    const item: ReviewItem = { id: "rejected-repair", type: "duplicate", title: "重复", description: "重复事实", options: [], resolved: false, createdAt: 0, affectedPages: [a],
+      evidence: [{ path: a, text: "共同事实。", revision: await contentRevision(original), startLine: 9, endLine: 9 }] }
+    vi.mocked(streamChat).mockImplementation(async (_config, messages, callbacks) => {
+      if (String(messages[0].content).includes("独立复核器")) {
+        expect(compareAndWriteFile).not.toHaveBeenCalled()
+        expect(await readFileRaw(`${project.path}/${a}`)).toBe(original)
+        callbacks.onToken('{"passed":false,"reason":"候选稿丢失独有事实"}')
+      } else callbacks.onToken(JSON.stringify({ reason: "合并", changes: [{ path: a, content: proposed }] }))
+      callbacks.onDone()
+    })
+
+    const result = await repairWikiReviewIssues(project.path, "knowledge", [item], config, "", [a])
+    expect(await readFileRaw(`${project.path}/${a}`)).toBe(original)
+    expect(compareAndWriteFile).not.toHaveBeenCalled()
+    expect(result[0]).toMatchObject({ repair: { status: "unresolved", reason: "候选稿丢失独有事实" }, outcome: expect.stringContaining("未提交") })
+    expect(JSON.parse(await readFileRaw(`${project.path}/.llm-wiki/wiki-review-repairs.json`)).attempts[0]).toMatchObject({
+      status: "failed", pages: { [a]: { before: original, proposed } },
+    })
+  })
+
+  it("有结构化证据的关键冲突复用已有入库待办，普通补充只留检查结果", async () => {
+    const originalA = page("缓存", "该接口允许缓存。")
+    const originalB = page("缓存说明", "该接口禁止缓存。")
+    await writeFileRaw(`${project.path}/${a}`, originalA); await writeFileRaw(`${project.path}/${b}`, originalB)
+    const basis = { subject: "缓存接口", rule: "缓存许可", version: "V1", conditions: "默认模式",
+      claims: ["允许缓存", "禁止缓存"] as [string, string], reason: "已核对两页规则，缺少权威版本", impact: "调用方无法配置缓存" }
+    const existing: ReviewItem = { id: "from-ingest", type: "contradiction", critical: true, conflictReview: basis, title: "原有冲突", description: "两份资料不一致",
+      logicalId: "from-ingest", evidenceVersion: "v1", schemaVersion: 2, runIds: ["original-ingest-run"], options: [], resolved: false, createdAt: 0, affectedPages: [a,b],
+      evidence: await Promise.all([originalA, originalB].map(async (text, index) => ({
+        path: index ? b : a, text: index ? "该接口禁止缓存。" : "该接口允许缓存。", revision: await contentRevision(text), startLine: 9, endLine: 9,
+      }))) }
+    await saveReviewItems(project.path, [existing])
+    const originalId = (await loadReviewItems(project.path))[0].id
+    vi.mocked(streamChat).mockImplementation(async (_config, messages, callbacks) => {
+      const system = String(messages[0].content), input = JSON.parse(String(messages[1].content))
+      if (system.includes("事实适用范围复核器")) callbacks.onToken(JSON.stringify({
+        decision: "conflict", reason: basis.reason,
+        publication: { ...basis, claims: basis.claims.map((statement, index) => ({ statement, evidenceId: `e${index + 1}` })) },
+      }))
+      else if (system.includes("type=contradiction|duplicate")) callbacks.onToken(JSON.stringify({ issues: [{
+        type: "contradiction", title: "缓存许可冲突", description: "同一接口规则不一致",
+        evidence: input.materials.map((entry: { id: string; path: string }) => ({ id: entry.id, quote: entry.path === a ? "该接口允许缓存。" : "该接口禁止缓存。" })),
+      }] }))
+      else callbacks.onToken(JSON.stringify({ issues: [{ type: "suggestion", title: "补充默认模式", description: "明确采用默认模式的情形", evidence: [{ id: input.materials[0].id, quote: "该接口允许缓存。" }] }] }))
+      callbacks.onDone()
+    })
+
+    const report = await runWikiReview(project.path, config)
+    expect(report.status).toBe("complete")
+    expect(report.items.map((item) => item.type)).toEqual(["contradiction", "suggestion"])
+    expect(await loadReviewItems(project.path)).toMatchObject([{ id: originalId, critical: true, conflictReview: basis, runIds: ["original-ingest-run"] }])
+  })
+
+  it("续跑只重查有旧版未核实冲突的批次，复核后归档旧待办", async () => {
+    await twoModules()
+    await runWikiReview(project.path, config)
+    const saved = JSON.parse(await readFileRaw(checkpointFile()))
+    const module = Object.values(saved.modules).find((entry) => (entry as { moduleId: string }).moduleId === "leaf") as { items: ReviewItem[] }
+    const old: ReviewItem = { id: "legacy", type: "confirm", title: "旧版待确认", description: "缺少适用版本", affectedPages: [a], options: [], resolved: false, createdAt: 0 }
+    await saveReviewItems(project.path, [old])
+    module.items = await loadReviewItems(project.path)
+    await writeFileRaw(checkpointFile(), JSON.stringify(saved))
+    vi.mocked(retrieveEvidence).mockClear()
+
+    const report = await runWikiReview(project.path, config)
+
+    expect(report.items).toEqual([])
+    expect(recalledPaths()).toEqual([a])
+    expect(await loadReviewItems(project.path)).toMatchObject([{ title: old.title, historical: true }])
   })
 
   it("多页合并部分提交失败时保留实际结果，重试不因自动产生的新版本刷新额度", async () => {
@@ -521,8 +603,10 @@ describe("公共材料准备与 Wiki 模块调度", () => {
     await writeFileRaw(`${project.path}/${a}`, original); await writeFileRaw(`${project.path}/${b}`, original)
     const item: ReviewItem = { id: "partial", type: "duplicate", title: "重复", description: "需要归并", options: [], resolved: false, createdAt: 0, affectedPages: [a, b], evidence: await Promise.all([a, b].map(async (path) => ({ path, text: "共同事实。", revision: await contentRevision(original), startLine: 9, endLine: 9 }))) }
     vi.mocked(compareAndWriteFile).mockImplementation(async (...args) => { if (args[1] === b) throw new Error("第二页写入失败"); await realFs.compareAndWriteFile(...args) })
-    vi.mocked(streamChat).mockImplementation(async (_config, _messages, callbacks) => {
-      callbacks.onToken(JSON.stringify({ reason: "合并", changes: [{ path: a, content: merged }, { path: b, content: page("缓存", "参见 [[concepts/a]]。") }] })); callbacks.onDone()
+    vi.mocked(streamChat).mockImplementation(async (_config, messages, callbacks) => {
+      const response = String(messages[0].content).includes("独立复核器") ? { passed: true, reason: "独有事实已保全" }
+        : { reason: "合并", changes: [{ path: a, content: merged }, { path: b, content: page("缓存", "参见 [[concepts/a]]。") }] }
+      callbacks.onToken(JSON.stringify(response)); callbacks.onDone()
     })
     const result = await repairWikiReviewIssues(project.path, "knowledge", [item], config, "", [a, b])
     expect(await readFileRaw(`${project.path}/${a}`)).toBe(merged)

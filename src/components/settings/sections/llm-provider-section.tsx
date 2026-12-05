@@ -510,6 +510,7 @@ function PresetRow({
                 {(
                   [
                     { value: "chat_completions", labelKey: "settings.sections.llm.wireOpenAi" },
+                    { value: "openai_responses", labelKey: "settings.sections.llm.wireOpenAiResponses" },
                     { value: "anthropic_messages", labelKey: "settings.sections.llm.wireAnthropic" },
                   ] as const
                 ).map((m) => {
@@ -524,7 +525,7 @@ function PresetRow({
                         // OpenAI, /apps/anthropic for Anthropic), flip
                         // the URL alongside the mode so users don't have
                         // to know both URLs or edit manually.
-                        const patch: ProviderOverride = { apiMode: m.value }
+                        const patch: ProviderOverride = { apiMode: m.value, strictJsonSchema: active ? ov.strictJsonSchema : false }
                         const nextBaseUrl = preset.baseUrlByMode?.[m.value]
                         if (nextBaseUrl) patch.baseUrl = nextBaseUrl
                         onChange(patch)
@@ -548,7 +549,7 @@ function PresetRow({
               value={baseUrl}
               mode={preset.provider === "azure" ? "azure" : apiMode}
               placeholder={preset.baseUrl ?? "https://your-api.example.com/v1"}
-              onChange={(v) => onChange({ baseUrl: v })}
+              onChange={(v) => onChange({ baseUrl: v, ...(v !== baseUrl ? { strictJsonSchema: false } : {}) })}
             />
           )}
 
@@ -734,6 +735,16 @@ function PresetRow({
 
           {!isLocalCliProvider && (
             <>
+            {preset.provider !== "google" && (
+              <label className="flex items-center gap-2 text-sm">
+                <input
+                  type="checkbox"
+                  checked={ov.strictJsonSchema === true}
+                  onChange={(event) => onChange({ strictJsonSchema: event.target.checked })}
+                />
+                {t("settings.sections.llm.strictJsonSchema")}
+              </label>
+            )}
             <div className="space-y-2">
               <Label>{t("settings.sections.llm.customHeaders")}</Label>
               <textarea
@@ -929,7 +940,7 @@ function ReasoningControls({
 
 interface EndpointFieldProps {
   value: string
-  mode: "chat_completions" | "anthropic_messages" | "azure"
+  mode: Parameters<typeof normalizeEndpoint>[1]
   placeholder: string
   onChange: (value: string) => void
 }

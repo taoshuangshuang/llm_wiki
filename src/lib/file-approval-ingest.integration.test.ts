@@ -1,8 +1,11 @@
+import { isGenerationPrompt, isMergePrompt } from "@/test-helpers/ingest-stage"
+import { referenceContextFromFiles } from "@/test-helpers/reference-context"
 /** 验证入库遇到真实后端的“待审核”协议时，保留原文且不生成备用覆盖草稿。 */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { createTempProject, fileExists, readFileRaw, realFs, writeFileRaw } from "@/test-helpers/fs-temp"
 
 const proposals = vi.hoisted(() => ({ contents: [] as string[] }))
+vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn(async (command: string, args) => command === "wiki_reference_context" ? referenceContextFromFiles(args) : command === "retrieve_evidence" ? { status: "disabled", evidence: [], targetResults: [], execution: {} } : undefined) }))
 vi.mock("@/commands/fs", () => ({
   ...realFs,
   compareAndWriteFile: async (projectPath: string, relativePath: string, expected: string | null, contents: string) => {
@@ -50,7 +53,9 @@ beforeEach(async () => {
     const system = String(messages[0].content)
     const response = system.startsWith("核对新知识页和候选页")
       ? JSON.stringify({ decisions: JSON.parse(String(messages[1].content)).candidates.map((page: { path: string }) => ({ path: page.path, verdict: "same" })) })
-      : system.includes("generate wiki files") ? generated : "资料分析结果。"
+      : isGenerationPrompt(system) ? generated : isMergePrompt(system)
+        ? JSON.stringify({ status: "merged", content: `${original}\n\n这是需要人工审核的新正文。` })
+        : "资料分析结果。"
     callbacks.onToken(response)
     callbacks.onDone()
   })

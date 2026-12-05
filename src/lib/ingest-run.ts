@@ -30,10 +30,19 @@ export interface IngestRunEvent {
   candidates?: string[]
   /** 目标核对的校验错误、模型理由和原始响应，供人工追溯。 */
   details?: string
+  /** 已提交正文的合并结论。deferred 继续核查关键差异。 */
+  mergeDisposition?: "merged" | "unchanged" | "deferred" | "legacy"
   /** 合并目标不确定时固定候选全文，后台审阅不依赖候选页仍保持原样。 */
   candidateSnapshots?: Record<string, string>
-  /** 仅实际执行失败转人工；主动不合并和成功事件只记日志。 */
+  /** 历史记录可能保留旧版合并关注标记。 */
   reviewRequired?: boolean
+  /** 兼容已记录的写入前核查历史证据。 */
+  criticalBefore?: string
+}
+
+interface IngestCommitMetadata {
+  event?: IngestRunEvent
+  redirects?: Record<string, string>
 }
 
 /** 兼容历史自动修复日志；当前流程不再创建修复任务，仅保留原始记录供人工查看。 */
@@ -66,7 +75,16 @@ export interface IngestRepairAttempt {
   startedAt: number
   reason?: string
   verificationStarted?: boolean
+  /** 候选正文在提交前已通过复查，审批或中断恢复时复用该结果。 */
+  candidateVerificationReason?: string
   pages: Record<string, { before: string; proposed: string; actual?: string; status: "proposed" | "applied" | "failed" | "approval-required" }>
+}
+
+export interface IngestGenerationPart {
+  id: string
+  main: string
+  headingPath: string
+  depth: number
 }
 
 export interface IngestRun {
@@ -97,11 +115,24 @@ export interface IngestRun {
   reviewDismissal?: { at: number; revision: number }
   pages: Record<string, IngestRunPage>
   events: IngestRunEvent[]
-  generation?: { raw: string; analysis: string; sourceContext: string; incomplete: boolean; unfinishedPaths?: string[]; inputFingerprint?: string }
+  matchWriteStarted?: boolean
+  generationStatus?: "pending" | "running" | "complete" | "partial" | "failed" | "cancelled"
+  reviewRetry?: { paths: string[]; all: boolean; previousError?: string }
+  generation?: {
+    raw: string
+    analysis: string
+    sourceContext: string
+    incomplete: boolean
+    unfinishedPaths?: string[]
+    inputFingerprint?: string
+    /** 兼容已开始写入的旧版分段恢复。 */
+    recoveryNext?: number
+    recovery?: { pending: IngestGenerationPart[] }
+  }
   /** 明确的请求名称到实际落盘路径；恢复时继续维护尚未更新的历史引用。 */
   linkRedirects?: Record<string, string>
   completedUnits: Record<string, string>
-  pending?: { path: string; before: string | null; after: string; unitId: string; mode: IngestWriteMode }
+  pending?: { path: string; before: string | null; after: string; unitId: string; mode: IngestWriteMode; metadata?: IngestCommitMetadata }
   /** 新流程的一轮修复账本；不随重新审阅、规则变更或检查点失效清空。 */
   repairAttempts?: IngestRepairAttempt[]
   autoRepair?: IngestAutoRepair
@@ -127,10 +158,10 @@ export interface IngestRun {
     coverageChecks?: Record<string, { summary: string; issues: import("./ingest-acceptance").AcceptanceIssue[] }>
     commonChecks?: Record<string, { status: "complete" | "incomplete"; items: ReviewItem[]; reason?: string; materialRefs?: { path: string; revision: string; startLine?: number; endLine?: number }[] }>
     historical?: boolean
-    scopeChecks?: { verdict: Record<string, boolean>; evidence: ReviewEvidence[] }[]
+    scopeChecks?: { verdict: Record<string, boolean | string>; evidence: ReviewEvidence[]; reason?: string }[]
     knowledgeChecks?: Record<string, { status: "complete" | "incomplete"; items: ReviewItem[]; reason?: string }>
   }
-  reviewHistory?: NonNullable<IngestRun["review"]>[]
+  reviewHistory?: (NonNullable<IngestRun["review"]> & { error?: string })[]
 }
 
 /** 固定十页批次；目标结果与模型分项独立保存，重试不重排成员。 */
@@ -236,6 +267,9 @@ async function registerCommit(run: IngestRun, pending: NonNullable<IngestRun["pe
     unitIds: [...new Set([...(previous?.unitIds ?? []), pending.unitId])],
   }
   run.completedUnits[pending.unitId] = pending.path
+  const { event, redirects } = pending.metadata ?? {}
+  if (event) run.events.push(event)
+  if (redirects) run.linkRedirects = { ...run.linkRedirects, ...redirects }
   run.revision++
   run.reviewRequested = true
   run.reviewStatus = "pending"
@@ -261,10 +295,10 @@ export async function recoverIngestRun(projectPath: string, runId: string): Prom
 }
 
 /** 持久意图与旧快照必须成功后才能提交；结果登记失败仍保留可恢复意图。 */
-export async function commitIngestPage(projectPath: string, runId: string, path: string, before: string | null, after: string, unitId: string, mode: IngestWriteMode): Promise<void> {
+export async function commitIngestPage(projectPath: string, runId: string, path: string, before: string | null, after: string, unitId: string, mode: IngestWriteMode, metadata?: IngestCommitMetadata): Promise<void> {
   await updateIngestRun(projectPath, runId, (run) => {
     if (run.pending) throw new Error("上次页面提交尚未恢复，停止新的覆盖")
-    run.pending = { path, before, after, unitId, mode }
+    run.pending = { path, before, after, unitId, mode, metadata }
   })
   try {
     await compareAndWriteFile(projectPath, path, before, after)
@@ -288,7 +322,10 @@ export async function commitIngestPage(projectPath: string, runId: string, path:
 
 /** 后续子块改变共享页时保留旧报告与原快照，仅更新其适用性和待办历史标记。 */
 async function markPreviousPageReviewsHistorical(projectPath: string, runId: string, path: string, after: string): Promise<void> {
-  const previous = (await listIngestRuns(projectPath)).filter((run) => run.runId !== runId && run.pages[path] && run.pages[path].after !== after && run.review)
+  const previous = (await listIngestRuns(projectPath)).filter((run) => {
+    const reviewedText = run.review?.currentPages?.[path] ?? run.pages[path]?.after
+    return run.runId !== runId && run.review && reviewedText !== undefined && reviewedText !== after
+  })
   if (!previous.length) return
   for (const run of previous) await updateIngestRun(projectPath, run.runId, (record) => {
     if (record.review) record.review.historical = true
@@ -299,6 +336,11 @@ async function markPreviousPageReviewsHistorical(projectPath: string, runId: str
   const ids = new Set(previous.map((run) => run.runId))
   const local = useWikiStore.getState().project?.path === projectPath ? useReviewStore.getState().items : []
   const items = [...await loadReviewItems(projectPath), ...local].filter((item) => item.runIds?.some((id) => ids.has(id)) && item.evidence?.some((entry) => entry.path === path && entry.revision !== undefined))
-  await saveReviewItems(projectPath, items.map((item) => ({ ...item, historical: true })))
+  await saveReviewItems(projectPath, items.filter((item) => item.type !== "contradiction" || item.resolved)
+    .map((item) => ({ ...item, historical: true })))
+  if (items.some((item) => item.type === "contradiction" && !item.resolved)) {
+    const { queueChangedConflicts } = await import("./conflict-recheck")
+    await queueChangedConflicts(projectPath, path)
+  }
   if (useWikiStore.getState().project?.path === projectPath) useReviewStore.getState().setItems(await loadReviewItems(projectPath))
 }

@@ -478,7 +478,7 @@ pub async fn search_with_evidence(
     }));
     let result = evidence::retrieve(evidence::Request {
         project_path, scene: "search".into(), targets: vec![evidence::Target { id: "query".into(), text: query, title: None, path: None }],
-        scope: None, channels: None, budget: None, checkpoint: None,
+        scope: None, channels: None, budget: None, checkpoint: None, candidate_paths_only: false,
     }, config, query_embedding).await?;
     let mut results: Vec<ProjectSearchResult> = Vec::new();
     let mut token_hits = 0;

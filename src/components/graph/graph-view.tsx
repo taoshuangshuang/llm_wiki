@@ -17,7 +17,7 @@ import { buildWikiGraph, type GraphNode, type GraphEdge, type CommunityInfo } fr
 import { findSurprisingConnections, detectKnowledgeGaps, type SurprisingConnection, type KnowledgeGap } from "@/lib/graph-insights"
 import { getFileName, normalizePath } from "@/lib/path-utils"
 import { getFileCategory } from "@/lib/file-types"
-import { applyGraphFilters, hasActiveGraphFilters, type GraphFilterState } from "@/lib/graph-filters"
+import { applyGraphFilters, hasActiveGraphFilters, isGraphTypeHidden, setGraphTypeVisible, type GraphFilterState } from "@/lib/graph-filters"
 import { applyGraphSearch } from "@/lib/graph-search"
 import { wikiTypeLabel } from "@/lib/wiki-page-types"
 import { useTranslation } from "react-i18next"
@@ -1235,14 +1235,10 @@ export function GraphView() {
                         <label key={type} className="flex min-w-0 items-center gap-1.5">
                           <input
                             type="checkbox"
-                            checked={!filters.hiddenTypes.has(type)}
+                            checked={!isGraphTypeHidden(type, filters)}
                             onChange={(e) => {
-                              setFilters((prev) => {
-                                const next = new Set(prev.hiddenTypes)
-                                if (e.target.checked) next.delete(type)
-                                else next.add(type)
-                                return { ...prev, hiddenTypes: next }
-                              })
+                              const checked = e.target.checked
+                              setFilters((prev) => setGraphTypeVisible(prev, type, checked))
                             }}
                           />
                           <span className="truncate">{label}</span>
@@ -1320,12 +1316,12 @@ export function GraphView() {
                 {colorMode === "type" ? t("graph.nodeTypesLabel") : t("graph.communitiesLabel")}
               </span>
               <div className="flex items-center gap-1">
-                {colorMode === "type" && filters.hiddenTypes.size > 0 && (
+                {colorMode === "type" && (filters.visibleTypes !== undefined || filters.hiddenTypes.size > 0) && (
                   <Button
                     variant="ghost"
                     size="sm"
                     className="h-6 text-[10px] px-1"
-                    onClick={() => setFilters((prev) => ({ ...prev, hiddenTypes: new Set() }))}
+                    onClick={() => setFilters((prev) => ({ ...prev, visibleTypes: undefined, hiddenTypes: new Set() }))}
                     title={t("graph.showAllTypes")}
                   >
                     {t("graph.showAll")}
@@ -1349,7 +1345,7 @@ export function GraphView() {
                     {Object.entries(nodeTypeLabelMap)
                       .filter(([type]) => (typeCounts[type] ?? 0) > 0)
                       .map(([type, label]) => {
-                        const isHidden = filters.hiddenTypes.has(type)
+                        const isHidden = isGraphTypeHidden(type, filters)
                         return (
                           <div
                             key={type}
@@ -1357,15 +1353,7 @@ export function GraphView() {
                             onMouseEnter={() => setHoveredType(type)}
                             onMouseLeave={() => setHoveredType(null)}
                             onDoubleClick={() => {
-                              setFilters((prev) => {
-                                const next = new Set(prev.hiddenTypes)
-                                if (next.has(type)) {
-                                  next.delete(type)
-                                } else {
-                                  next.add(type)
-                                }
-                                return { ...prev, hiddenTypes: next }
-                              })
+                              setFilters((prev) => setGraphTypeVisible(prev, type, isGraphTypeHidden(type, prev)))
                             }}
                             title={t("graph.doubleClickToggle")}
                           >
