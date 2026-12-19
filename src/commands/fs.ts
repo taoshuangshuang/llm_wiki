@@ -20,6 +20,11 @@ export async function readFile(
   })
 }
 
+/** 后端只返回历史摘要，不将正文和审阅证据传入前端。 */
+export function listIngestHistorySummaries<T>(projectPath: string, kind: "runs" | "documents", filter?: import("@/lib/ingest-history-summary").IngestHistoryFilter): Promise<T[]> {
+  return invoke("list_ingest_history_summaries", { projectPath, kind, filter })
+}
+
 export interface SourceContentHit {
   path: string
   name: string

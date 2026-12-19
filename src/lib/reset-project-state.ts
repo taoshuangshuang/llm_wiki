@@ -35,7 +35,7 @@ export async function resetProjectState(): Promise<void> {
     streamingContent: "",
     conversationStreams: {},
     useWebSearch: false,
-    useAnyTxtSearch: false,
+    useCodeSearch: false,
     agentMode: "standard",
     retrievalMode: "standard",
     selectedSkills: [],

@@ -1,3 +1,4 @@
+import { listIngestRunSummaries, listIngestDocumentSummaries, type IngestRunSummary } from "@/lib/ingest-history-summary"
 import { readFile } from "@/commands/fs"
 /** 导入过程只读取持久化历史并发出操作，任务执行独立于视图生命周期。 */
 import { useEffect, useState } from "react"
@@ -5,7 +6,7 @@ import { Archive, Download, FileText, Search, Trash2 } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { useWikiStore } from "@/stores/wiki-store"
 import { useReviewStore } from "@/stores/review-store"
-import { listIngestRuns, updateIngestRun, type IngestRun } from "@/lib/ingest-run"
+import { updateIngestRun } from "@/lib/ingest-run"
 import { cancelIngestReview, retryIngestReview } from "@/lib/ingest-review-queue"
 import { canIgnoreAndArchiveIngestReview, ignoreAndArchiveIngestReview } from "@/lib/ingest-review-archive"
 import { cancelTask, enqueueIngest, getQueue, getQueueSummary, removeStoppedTasks, type IngestTask } from "@/lib/ingest-queue"
@@ -15,7 +16,7 @@ import { useActivityStore } from "@/stores/activity-store"
 import { useFileSyncStore } from "@/stores/file-sync-store"
 import { ImportProcessDocumentRow } from "./import-process-document-row"
 import { withIngestPipeline } from "@/lib/ingest-pipeline"
-import { listIngestDocuments, loadIngestDocument, updateIngestDocument } from "@/lib/ingest-document"
+import { loadIngestDocument, updateIngestDocument } from "@/lib/ingest-document"
 import { loadIngestRun } from "@/lib/ingest-run"
 import { ImportProcessRunRow, IMPORT_ROW_GRID, StatusBadge } from "./import-process-run-row"
 import { exportIngestLog } from "@/lib/ingest-log-export"
@@ -40,16 +41,16 @@ function isActiveTask(task: IngestTask) {
   return task.status === "pending" || task.status === "processing"
 }
 
-function isReviewActive(run: IngestRun) {
+function isReviewActive(run: IngestRunSummary) {
   return run.reviewStatus === "running" || (run.reviewStatus === "pending" && run.reviewRequested && Object.keys(run.pages).length > 0)
 }
 
-function canRetryReview(run: IngestRun) {
+function canRetryReview(run: IngestRunSummary) {
   return run.writeStatus === "complete" && !isReviewActive(run)
     && ["pending", "partial", "incomplete", "cancelled"].includes(run.reviewStatus) && Object.keys(run.pages).length > 0
 }
 
-function groupKey(run: IngestRun) {
+function groupKey(run: IngestRunSummary) {
   return run.documentRunId && (run.chunk?.total ?? 1) > 1 ? run.documentRunId : run.runId
 }
 // 取消同样属于未完成写入，单条删除和批量清理使用相同范围。
@@ -66,7 +67,7 @@ function pathParts(path: string) {
 }
 
 /** 以完整写入为阶段边界分类；部分写入仍算失败，后台审阅不能掩盖写入故障。 */
-function runStatus(run: IngestRun, needsAttention: boolean): RunStatus {
+function runStatus(run: IngestRunSummary, needsAttention: boolean): RunStatus {
   if (run.writeStatus === "skipped") return "skipped"
   if (["pending", "running"].includes(run.writeStatus)) return "active"
   if (run.writeStatus !== "complete") return "writeFailed"
@@ -84,8 +85,8 @@ function taskStatus(task: IngestTask): RunStatus {
 }
 
 /** 来源归档以父记录为准，避免批量修改一半子块后留下不完整父行。 */
-async function visibleIngestRuns(path: string): Promise<IngestRun[]> {
-  const [records, documents] = await Promise.all([listIngestRuns(path), listIngestDocuments(path)])
+async function visibleIngestRuns(path: string): Promise<IngestRunSummary[]> {
+  const [records, documents] = await Promise.all([listIngestRunSummaries(path), listIngestDocumentSummaries(path)])
   const archived = new Set(documents.filter((document) => document.archived).map((document) => document.documentRunId))
   return records.filter((run) => !run.archived && (!run.documentRunId || !archived.has(run.documentRunId)))
 }
@@ -96,7 +97,7 @@ export function ImportProcessView() {
   const activities = useActivityStore((state) => state.items)
   const syncTasks = useFileSyncStore((state) => state.tasks)
   const syncError = useFileSyncStore((state) => state.lastError)
-  const [runs, setRuns] = useState<IngestRun[]>([])
+  const [runs, setRuns] = useState<IngestRunSummary[]>([])
   const [tasks, setTasks] = useState<readonly IngestTask[]>([])
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState("")
@@ -167,13 +168,13 @@ export function ImportProcessView() {
       if (useWikiStore.getState().project?.path === project?.path) setBusy(undefined)
     }
   }
-  async function exportLog(id: string, sourcePath: string, run?: IngestRun, task?: IngestTask) {
+  async function exportLog(id: string, sourcePath: string, run?: IngestRunSummary, task?: IngestTask) {
     if (!project || exporting) return
     setExporting(id)
     setExportMessage("")
     setExportError("")
     try {
-      const destination = await exportIngestLog(project.path, sourcePath, run, task)
+      const destination = await exportIngestLog(project.path, sourcePath, run ? await loadIngestRun(project.path, run.runId) : undefined, task)
       if (useWikiStore.getState().project?.path === project.path && destination) setExportMessage(`日志已导出：${destination}`)
     } catch (failure) {
       if (useWikiStore.getState().project?.path === project.path) setExportError(`导出日志失败：${String(failure)}`)
@@ -188,7 +189,7 @@ export function ImportProcessView() {
     const prefix = `${normalizePath(path)}/`
     return normalized.startsWith(prefix) ? normalized.slice(prefix.length) : normalized
   }
-  const sourceMatches = (task: IngestTask, run: IngestRun) => {
+  const sourceMatches = (task: IngestTask, run: IngestRunSummary) => {
     if (task.documentRunId) return task.documentRunId === run.documentRunId
     if (run.documentRunId && ["pending", "processing"].includes(task.status)) return false
     return relativePath(task.sourcePath) === relativePath(run.sourcePath)
@@ -213,7 +214,7 @@ export function ImportProcessView() {
     const key = groupKey(row.run)
     grouped.set(key, [...(grouped.get(key) ?? []), row])
   }
-  const latestBySource = new Map<string, IngestRun>()
+  const latestBySource = new Map<string, IngestRunSummary>()
   for (const run of runs) {
     const source = relativePath(run.sourcePath)
     const latest = latestBySource.get(source)
@@ -302,8 +303,8 @@ export function ImportProcessView() {
   }
   const completedRuns = groups.filter(({ status }) => status === "completed").flatMap((group) => group.children.map((row) => row.run))
   const canArchive = completedRuns.length > 0
-  const activeTaskFor = (run: IngestRun) => groups.find((group) => group.id === groupKey(run))?.activeTask
-  const canRemoveRun = (run: IngestRun) =>
+  const activeTaskFor = (run: IngestRunSummary) => groups.find((group) => group.id === groupKey(run))?.activeTask
+  const canRemoveRun = (run: IngestRunSummary) =>
     (run.chunk?.total ?? 1) <= 1 &&
     REMOVABLE_WRITE_STATUSES.includes(run.writeStatus) &&
     run.reviewStatus !== "running" &&
@@ -314,7 +315,7 @@ export function ImportProcessView() {
   const removableCount = removableRuns.length + removableTaskIds.length
 
   /** 仅清理队列/显示记录，保留来源、已生成页面、前后快照及导出日志。 */
-  async function removeFailureRecords(taskIds: string[], records: IngestRun[]) {
+  async function removeFailureRecords(taskIds: string[], records: IngestRunSummary[]) {
     const ids = new Set(taskIds)
     for (const run of records) {
       for (const task of tasks) {
@@ -328,7 +329,7 @@ export function ImportProcessView() {
     })
   }
 
-  async function archiveDocument(id: string, first: IngestRun) {
+  async function archiveDocument(id: string, first: IngestRunSummary) {
     return withIngestPipeline(async () => {
       const document = await loadIngestDocument(path, id)
       const records = await Promise.all(document.chunks.map((chunk) => loadIngestRun(path, chunk.runId)))
@@ -339,7 +340,7 @@ export function ImportProcessView() {
     })
   }
 
-  function continueWork(group: Group, recheck?: IngestRun) {
+  function continueWork(group: Group, recheck?: IngestRunSummary) {
     const action = recheck ? "review" : group.continuation
     if (!action || busy || group.active) return
     const { id, status, children } = group
@@ -389,6 +390,7 @@ export function ImportProcessView() {
       <ImportProcessRunRow
         key={run.runId}
         run={run}
+        projectPath={path}
         relatedCount={related.length}
         pendingCount={pendingCount}
         optionalPendingCount={related.filter((item) => reviewImportance(item) === "optional" && !item.resolved && !item.hidden).length}

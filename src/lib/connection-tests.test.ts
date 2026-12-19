@@ -6,6 +6,7 @@ import {
   testEmbeddingFunction,
   testLlmConnection,
   testLlmFunction,
+  testLlmStrictJsonSchema,
 } from "./connection-tests"
 import { fetchEmbedding, getLastEmbeddingError } from "@/lib/embedding"
 import { streamChat } from "@/lib/llm-client"
@@ -46,6 +47,48 @@ beforeEach(() => {
 })
 
 describe("provider connection tests", () => {
+  it("probes the actual schema even when the preset is currently disabled", async () => {
+    streamChatMock.mockImplementationOnce(async (_cfg, _messages, callbacks) => {
+      callbacks.onToken('{"schemaProbe":"LLM_WIKI_SCHEMA_OK"}')
+      callbacks.onDone()
+    })
+
+    expect(await testLlmStrictJsonSchema({ ...llmConfig, strictJsonSchema: false })).toBe("supported")
+    expect(streamChatMock).toHaveBeenCalledWith(
+      expect.objectContaining({ strictJsonSchema: true }), expect.any(Array), expect.any(Object), undefined,
+      expect.objectContaining({ structuredOutput: expect.objectContaining({ name: "llm_wiki_schema_probe" }) }),
+    )
+    expect(JSON.stringify(streamChatMock.mock.calls[0]?.[1])).not.toContain("LLM_WIKI_SCHEMA_OK")
+  })
+
+  it.each([
+    ["HTTP 400: response_format json_schema is not supported", "unsupported"],
+    ["HTTP 422: Invalid schema for response_format", "indeterminate"],
+    ["HTTP 401: unauthorized", "indeterminate"],
+    ["HTTP 429: rate limit", "indeterminate"],
+    ["Network error reaching gateway", "indeterminate"],
+  ] as const)("classifies schema probe error %s", async (message, status) => {
+    streamChatMock.mockImplementationOnce(async (_cfg, _messages, callbacks) => {
+      callbacks.onError(new Error(message))
+    })
+
+    expect(await testLlmStrictJsonSchema(llmConfig)).toBe(status)
+  })
+
+  it("detects a gateway returning the requested plain text instead of following the schema", async () => {
+    streamChatMock.mockImplementationOnce(async (_cfg, _messages, callbacks) => {
+      callbacks.onToken("LLM_WIKI_TEST_OK")
+      callbacks.onDone()
+    })
+
+    expect(await testLlmStrictJsonSchema(llmConfig)).toBe("unsupported")
+  })
+
+  it("does not send a schema probe for transports without app-side support", async () => {
+    expect(await testLlmStrictJsonSchema({ ...llmConfig, provider: "codex-cli" })).toBe("not-applicable")
+    expect(streamChatMock).not.toHaveBeenCalled()
+  })
+
   it("reports embedding connection dimensions", async () => {
     fetchEmbeddingMock.mockResolvedValueOnce([0.1, 0.2, 0.3])
 

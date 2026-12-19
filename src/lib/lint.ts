@@ -15,11 +15,12 @@ import { mapWikiBodyText } from "@/lib/ingest-sanitize"
 import { isReviewContentPath } from "@/lib/review-checks/types"
 
 export interface LintResult {
-  type: StructuralLintFinding["type"] | "structure" | "semantic"
+  type: StructuralLintFinding["type"] | "structure" | "semantic" | "relation" | "boundary"
   severity: "warning" | "info"
   page: string
   detail: string
   affectedPages?: string[]
+  isolated?: boolean
   brokenTarget?: string
   suggestedTarget?: string
   suggestedSource?: string
@@ -47,11 +48,11 @@ function flattenMdFiles(nodes: FileNode[]): FileNode[] {
 
 function extractWikilinks(content: string): string[] {
   const links: string[] = []
-  const regex = /\[\[([^\]|]+?)(?:\|[^\]]+?)?\]\]/g
-  let match: RegExpExecArray | null
-  while ((match = regex.exec(content)) !== null) {
-    links.push(match[1].trim())
-  }
+  const regex = /(?<!!)\[\[([^\]|]+?)(?:\|[^\]]+?)?\]\]/g
+  mapWikiBodyText(content, segment => {
+    for (const match of segment.matchAll(regex)) links.push(match[1].trim())
+    return segment
+  })
   return links
 }
 
@@ -180,29 +181,27 @@ export async function runStructuralLint(
 
   const contentFiles = flattenMdFiles(tree).flatMap((file) => {
     const shortName = getRelativePath(file.path, wikiRoot)
-    const skipLinkChecks = file.name === "index.md" || file.name === "log.md"
-    const checkLength = isReviewContentPath(`wiki/${shortName}`) && shortName !== "schema.md"
-    return skipLinkChecks && !checkLength ? [] : [{ file, shortName, skipLinkChecks, checkLength }]
+    return isReviewContentPath(`wiki/${shortName}`) && shortName !== "schema.md" ? [{ file, shortName }] : []
   })
 
   const pages: StructuralLintPage[] = []
 
   for (let index = 0; index < contentFiles.length; index += 1) {
     if (options.signal?.aborted) throw new DOMException("Structural lint cancelled", "AbortError")
-    const { file, shortName, skipLinkChecks, checkLength } = contentFiles[index]
+    const { file, shortName } = contentFiles[index]
     try {
       const content = await readFile(file.path)
       const slug = relativeToSlug(shortName)
       const title = extractTitle(content, shortName)
-      const outlinks = skipLinkChecks ? [] : [...new Set([
+      const outlinks = [...new Set([
         ...extractWikilinks(content),
         ...extractRelatedReferences(content),
       ])]
       const slugName = getFileName(slug)
-      const tokens = skipLinkChecks ? [] : Array.from(tokenizeForSuggestion(`${title}\n${slugName}\n${content.slice(0, SUGGESTION_TOKEN_WINDOW)}`))
-      const splitSuggestion = checkLength ? suggestPageSplit(content) : undefined
-      pages.push({ shortName, slug, title, outlinks, tokens, skipLinkChecks, splitSuggestion })
-      if (checkLength) options.onPageChecked?.(shortName)
+      const tokens = Array.from(tokenizeForSuggestion(`${title}\n${slugName}\n${content.slice(0, SUGGESTION_TOKEN_WINDOW)}`))
+      const splitSuggestion = suggestPageSplit(content)
+      pages.push({ shortName, slug, title, outlinks, tokens, splitSuggestion })
+      options.onPageChecked?.(shortName)
     } catch {
       // skip unreadable files
     }
@@ -276,7 +275,8 @@ export async function projectLintFindingsToReview(
 /** 公共审阅事项投影为 Wiki 检查卡片，原始证据及人工状态随卡片保留。 */
 export function reviewItemsToLint(items: ReviewItem[]): LintResult[] {
   return items.map((item) => ({
-    type: item.type === "structure" ? item.subtype === "失效引用" ? "broken-link" : "structure" : "semantic",
+    type: item.subtype === "缺失知识关联" ? "relation" : item.subtype === "知识边界补充" ? "boundary" :
+      item.type === "structure" ? item.subtype === "失效引用" ? "broken-link" : "structure" : "semantic",
     severity: item.type === "suggestion" ? "info" : "warning",
     page: (item.affectedPages?.[0] ?? "").replace(/^wiki\//, ""), detail: `[${item.type}] ${item.title}\n${item.description}`,
     affectedPages: item.affectedPages?.map((path) => path.replace(/^wiki\//, "")), reviewItem: item }))

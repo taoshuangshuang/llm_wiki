@@ -33,20 +33,25 @@ export interface Conversation {
 export interface MessageReference {
   title: string
   path: string
-  kind?: "wiki" | "external" | "workspace"
+  kind?: "wiki" | "external" | "workspace" | "code"
   source?: string
   url?: string
   snippet?: string
   graphRelations?: string[]
 }
 
+/** 按题序保存审阅选择，重试时无需从自然语言猜测授权。 */
+export type ReviewAction = "verify" | "confirm" | "investigate"
+
 export interface DisplayMessage {
+  reviewActions?: ReviewAction[]
   id: string
   role: "user" | "assistant" | "system"
   content: string
   timestamp: number
   conversationId: string
   references?: MessageReference[]  // pages cited in this response, saved at creation time
+  elapsedMs?: number  // 本轮从请求开始到答复完成的实际用时
   agentSteps?: ChatAgentStep[]  // agent tool calls and routing decisions saved with assistant replies
   agentFileChanges?: ChatAgentFileChange[]  // concrete project files changed by this Agent turn
   userInputRequest?: ChatUserInputRequest  // dynamic schema-driven form requested by backend Agent
@@ -56,6 +61,7 @@ export interface DisplayMessage {
 
 /** 每个会话独立保存未完成的回答、工具进度和请求标识。 */
 export interface ConversationStream {
+  startedAt?: number
   content: string
   agentEvents: ChatAgentEvent[]
   runId?: string
@@ -70,7 +76,7 @@ interface ChatState {
   conversationStreams: Record<string, ConversationStream>
   maxHistoryMessages: number
   useWebSearch: boolean
-  useAnyTxtSearch: boolean
+  useCodeSearch: boolean
   agentMode: ChatAgentMode
   retrievalMode: ChatRetrievalMode
   selectedSkills: string[]
@@ -85,7 +91,7 @@ interface ChatState {
 
   // Message management
   addMessage: (role: DisplayMessage["role"], content: string, images?: MessageImage[]) => void
-  addMessageToConversation: (conversationId: string, role: DisplayMessage["role"], content: string, images?: MessageImage[], contextFiles?: string[]) => void
+  addMessageToConversation: (conversationId: string, role: DisplayMessage["role"], content: string, images?: MessageImage[], contextFiles?: string[], reviewActions?: ReviewAction[]) => void
   setMessages: (messages: DisplayMessage[]) => void
   setConversations: (conversations: Conversation[]) => void
   setStreaming: (streaming: boolean, conversationId?: string, runId?: string) => void
@@ -97,7 +103,7 @@ interface ChatState {
   clearMessages: () => void
   setMaxHistoryMessages: (n: number) => void
   setUseWebSearch: (enabled: boolean) => void
-  setUseAnyTxtSearch: (enabled: boolean) => void
+  setUseCodeSearch: (enabled: boolean) => void
   setAgentMode: (mode: ChatAgentMode) => void
   setRetrievalMode: (mode: ChatRetrievalMode) => void
   setSelectedSkills: (skills: string[]) => void
@@ -145,7 +151,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
   conversationStreams: {},
   maxHistoryMessages: 10,
   useWebSearch: false,
-  useAnyTxtSearch: false,
+  useCodeSearch: false,
   agentMode: "standard",
   retrievalMode: "standard",
   selectedSkills: [],
@@ -212,7 +218,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
     get().addMessageToConversation(activeConversationId, role, content, images)
   },
 
-  addMessageToConversation: (conversationId, role, content, images, contextFiles) =>
+  addMessageToConversation: (conversationId, role, content, images, contextFiles, reviewActions) =>
     set((state) => {
       const { conversations } = state
       if (!conversations.some((conversation) => conversation.id === conversationId)) return state
@@ -225,6 +231,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
         conversationId,
         ...(images && images.length > 0 ? { images } : {}),
         ...(contextFiles && contextFiles.length > 0 ? { contextFiles } : {}),
+        ...(reviewActions?.length ? { reviewActions } : {}),
       }
 
       // Auto-set title from first user message (first 50 chars)
@@ -274,7 +281,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
     // conversation until the next token arrives.
     return streamState({
       ...state.conversationStreams,
-      [id]: { content: "", agentEvents: [], runId },
+      [id]: { content: "", agentEvents: [], runId, startedAt: Date.now() },
     }, state.activeConversationId)
   }),
 
@@ -320,11 +327,14 @@ export const useChatStore = create<ChatState>((set, get) => ({
         return withoutStream(state, conversationId)
       }
 
+      const startedAt = state.conversationStreams[conversationId]?.startedAt
+      const timestamp = Date.now()
       const newMessage: DisplayMessage = {
         id: nextId(),
         role: "assistant" as const,
         content,
-        timestamp: Date.now(),
+        timestamp,
+        ...(startedAt !== undefined ? { elapsedMs: Math.max(0, timestamp - startedAt) } : {}),
         conversationId,
         references,
         agentSteps,
@@ -354,8 +364,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
   setMaxHistoryMessages: (maxHistoryMessages) => set({ maxHistoryMessages }),
 
   setUseWebSearch: (useWebSearch) => set({ useWebSearch }),
+  setUseCodeSearch: (useCodeSearch) => set({ useCodeSearch }),
 
-  setUseAnyTxtSearch: (useAnyTxtSearch) => set({ useAnyTxtSearch }),
 
   setAgentMode: (agentMode) => set({ agentMode }),
 

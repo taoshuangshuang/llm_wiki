@@ -91,12 +91,17 @@ export function renderIngestPromptTemplate(
 }
 
 /** 旧版创建项目时落盘的默认文件按内容识别，读取时使用新版，保留用户编辑过的文件。 */
-const previousDefaults: Partial<Record<keyof IngestPrompts, string>> = {
-  analysis: "sha256:ce693f5c68a49bcf8db35df04825f50381d0102039041ec640d8dcdd136046fd",
-  mergeTemplate: "sha256:00b5d935213cae4482feda52ccad967b88e17c14e5ecbd63e018440192240e71",
-  merge: "sha256:7edd3d529131fc137b72471f01cbec9a4b3b74241b3ef70034d39043c6deb66a",
-  pageMatchTemplate: "sha256:8c2f63c0d9e65dfb705efb596fe058376a9989a43980bc02ae843443860e8460",
-  backgroundReview: "sha256:5478d0c320ab437fba92ee04c643c3b60f8d29c4b865ef674422b9ff7c124c8c",
+const previousDefaults: Partial<Record<keyof IngestPrompts, readonly string[]>> = {
+  analysis: ["sha256:ce693f5c68a49bcf8db35df04825f50381d0102039041ec640d8dcdd136046fd"],
+  mergeTemplate: ["sha256:00b5d935213cae4482feda52ccad967b88e17c14e5ecbd63e018440192240e71"],
+  merge: ["sha256:7edd3d529131fc137b72471f01cbec9a4b3b74241b3ef70034d39043c6deb66a"],
+  pageMatchTemplate: ["sha256:8c2f63c0d9e65dfb705efb596fe058376a9989a43980bc02ae843443860e8460"],
+  // 冲突复核改为“仅在原文明确写出时比对版本和条件”，旧默认提示词随新版升级。
+  review: ["sha256:3902c221064ba7cbaf82c2758fa5024d75b125df5bdf5cc3113b9ebf82272dab"],
+  backgroundReview: [
+    "sha256:5478d0c320ab437fba92ee04c643c3b60f8d29c4b865ef674422b9ff7c124c8c",
+    "sha256:3fadeca73979f99d78c0a92901418b3bf6e25e89262b3b22b4e57766d1926a04",
+  ],
 }
 
 const legacyGenerationRuleFiles = [
@@ -163,7 +168,7 @@ export async function effectiveIngestPrompt(key: keyof IngestPrompts, content: s
   const previous = previousDefaults[key]
   const effective = key === "generationTemplate"
     ? await effectiveGenerationTemplate(content, directory)
-    : !text || previous && await contentRevision(text) === previous ? DEFAULT_INGEST_PROMPTS[key] : content!
+    : !text || previous && previous.includes(await contentRevision(text)) ? DEFAULT_INGEST_PROMPTS[key] : content!
   const criteria = legacyCaseCriteria[key]
   return criteria ? effective.replace(...criteria) : effective
 }

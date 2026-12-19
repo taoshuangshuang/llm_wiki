@@ -2,7 +2,8 @@
 import { createElement } from "react"
 import { act, create, type ReactTestRenderer } from "react-test-renderer"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
-import type { IngestRun } from "@/lib/ingest-run"
+import type { IngestRepairAttempt, IngestRun } from "@/lib/ingest-run"
+import { toIngestRunSummary } from "@/test-helpers/ingest-history-summary"
 
 const mocks = vi.hoisted(() => ({
   list: vi.fn(),
@@ -19,14 +20,14 @@ const mocks = vi.hoisted(() => ({
   removeStopped: vi.fn(),
   ignoreAndArchive: vi.fn(),
 }))
-vi.mock("@/lib/ingest-document", () => ({ listIngestDocuments: mocks.documents, loadIngestDocument: mocks.loadDocument }))
+vi.mock("@/lib/ingest-document", () => ({ loadIngestDocument: mocks.loadDocument }))
+vi.mock("@/lib/ingest-history-summary", () => ({ listIngestRunSummaries: mocks.list, listIngestDocumentSummaries: mocks.documents }))
 vi.mock("@/lib/ingest-review-archive", async (importOriginal) => ({
   ...await importOriginal<typeof import("@/lib/ingest-review-archive")>(),
   ignoreAndArchiveIngestReview: mocks.ignoreAndArchive,
 }))
 vi.mock("@/lib/ingest-log-export", () => ({ exportIngestLog: mocks.exportLog }))
 vi.mock("@/lib/ingest-run", () => ({
-  listIngestRuns: mocks.list,
   loadIngestRun: mocks.loadRun,
   updateIngestRun: mocks.update,
 }))
@@ -81,6 +82,10 @@ const fixture = (): IngestRun => ({
   completedUnits: { a: "wiki/a.md" },
   events: [],
 })
+const repairAttempt = (id: string, stage: IngestRepairAttempt["stage"], status: IngestRepairAttempt["status"]): IngestRepairAttempt => ({
+  id, stage, status, startedAt: 0, inputRevision: "source", issueKeys: [], issues: [], pages: {},
+  ...(status === "failed" ? { reason: "补录 JSON 解析失败" } : {}),
+})
 beforeEach(() => {
   vi.clearAllMocks()
   mocks.update.mockReset()
@@ -95,6 +100,7 @@ beforeEach(() => {
   })
   useReviewStore.setState({ items: [] })
   mocks.documents.mockResolvedValue([])
+  mocks.loadRun.mockImplementation(async (_path: string, id: string) => (await mocks.list()).find((run: IngestRun) => run.runId === id))
   mocks.queue.mockReturnValue([])
 })
 afterEach(async () => {
@@ -128,6 +134,37 @@ function button(label: string) {
 }
 
 describe("导入过程按需渲染", () => {
+  it("列表只持有摘要；展开才读取详情，版本未变的轮询不重读，外部改动后刷新", async () => {
+    vi.useFakeTimers()
+    const full = fixture()
+    const summary = toIngestRunSummary(full, "file-version-1")
+    mocks.list.mockResolvedValue([summary])
+    mocks.loadRun.mockResolvedValue(full)
+    await act(async () => { view = create(createElement(ImportProcessView)) })
+    expect(mocks.loadRun).not.toHaveBeenCalled()
+    expect(JSON.stringify(summary)).not.toContain("旧正文")
+    const row = view!.root.findAllByType("details").find((node) => node.props.className?.includes("group/run"))!
+    const element = { open: true }
+    await act(async () => row.props.onToggle({ target: element, currentTarget: element }))
+    expect(mocks.loadRun).toHaveBeenCalledExactlyOnceWith("/project", full.runId)
+    expect(JSON.stringify(view!.toJSON())).toContain("旧正文")
+    await act(async () => { await vi.advanceTimersByTimeAsync(3000) })
+    expect(mocks.loadRun).toHaveBeenCalledTimes(1)
+    // 外部修改没有更新业务 updatedAt，仍需按原生文件版本刷新详情。
+    const updated = structuredClone(full)
+    updated.pages["wiki/a.md"].after = "外部修改后的正文"
+    mocks.list.mockResolvedValue([toIngestRunSummary(updated, "file-version-2")])
+    mocks.loadRun.mockResolvedValue(updated)
+    await act(async () => { await vi.advanceTimersByTimeAsync(1000) })
+    expect(mocks.loadRun).toHaveBeenCalledTimes(2)
+    expect(JSON.stringify(view!.toJSON())).toContain("外部修改后的正文")
+    element.open = false
+    await act(async () => row.props.onToggle({ target: element, currentTarget: element }))
+    expect(view!.root.findAllByType("pre")).toHaveLength(0)
+    await act(async () => { await vi.advanceTimersByTimeAsync(1000) })
+    expect(mocks.loadRun).toHaveBeenCalledTimes(2)
+  })
+
   it("历史尚未读完时立即展示内存任务与加载提示，不误报暂无记录", async () => {
     let finish!: (runs: IngestRun[]) => void
     mocks.list.mockReturnValue(new Promise<IngestRun[]>((resolve) => { finish = resolve }))
@@ -184,6 +221,7 @@ describe("导入过程按需渲染", () => {
     expect(row.props.open).toBe(true)
     const updated = fixture()
     updated.pages["wiki/a.md"].after = "后台更新后的正文"
+    updated.updatedAt++
     mocks.list.mockResolvedValue([updated])
     await act(async () => { await vi.advanceTimersByTimeAsync(1000) })
     expect(row.props.open).toBe(true)
@@ -237,6 +275,41 @@ describe("来源父行与子块", () => {
     expect(parentSummary).toContain("0/2 完成 · 子块 1 执行中")
   })
 
+  it("来源折叠时直接显示各子块的补录失败总数，展开后展示子块各自的次数", async () => {
+    const runs = children()
+    runs[0].repairAttempts = [repairAttempt("a", "content", "failed"), repairAttempt("b", "merge", "failed")]
+    runs[1].repairAttempts = [repairAttempt("c", "content", "failed"), repairAttempt("d", "content", "failed"), repairAttempt("e", "content", "verified")]
+
+    const folded = await render(runs, false)
+    expect(folded).toContain("3 次补录失败")
+    expect(folded).not.toContain("子块 1 · 章节1")
+    expect(folded).not.toContain("补录 JSON 解析失败")
+    expect(button("已完成").findByType("span").children.join("")).toBe("1")
+
+    const document = view!.root.findAllByType("details")[0]
+    await act(async () => document.props.onToggle({ currentTarget: { open: true } }))
+    const expanded = JSON.stringify(view!.toJSON())
+    expect(expanded).toContain("1 次补录失败")
+    expect(expanded).toContain("2 次补录失败")
+    expect(expanded).toContain("审阅完成")
+  })
+
+  it("单块审阅完成时显示补录失败，不将待审批修复计入失败", async () => {
+    const run: IngestRun = { ...fixture(), reviewStatus: "complete", reviewRequested: false,
+      repairAttempts: [repairAttempt("a", "content", "failed"), repairAttempt("b", "content", "approval-required")] }
+
+    const folded = await render(run, false)
+    expect(folded).toContain("审阅完成")
+    expect(folded).toContain("1 次补录失败")
+    expect(folded).not.toContain("未发现问题")
+    expect(folded).not.toContain("补录 JSON 解析失败")
+
+    const row = view!.root.findAllByType("details")[0]
+    const element = { open: true }
+    await act(async () => row.props.onToggle({ currentTarget: element, target: element }))
+    expect(JSON.stringify(view!.toJSON())).toContain("补录 JSON 解析失败")
+  })
+
   it("父来源归档后隐藏全部子块，不改写子块的审阅结果或归档标记", async () => {
     const runs = children()
     mocks.documents.mockResolvedValue([{ documentRunId: "document-1", archived: true }])
@@ -274,7 +347,7 @@ describe("来源父行与子块", () => {
     const runs = children()
     runs[1].reviewStatus = "incomplete"
     mocks.loadDocument.mockResolvedValue({ chunks: runs.map(({ runId }) => ({ runId })) })
-    mocks.loadRun.mockImplementation((_path, runId) => runs.find((run) => run.runId === runId))
+    mocks.loadRun.mockImplementation(async (_path, runId) => runs.find((run) => run.runId === runId))
     await render(runs)
     await act(async () => button("继续未完成工作").props.onClick())
     expect(mocks.retry).toHaveBeenCalledExactlyOnceWith("/project", runs[1].runId)

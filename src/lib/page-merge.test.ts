@@ -8,7 +8,7 @@
  * actual generation model.
  */
 import { describe, it, expect, vi } from "vitest"
-import { applyPageMergeEdits, mergePageContent, recoverTrailingMergeReason, stripMergeScaffolding } from "./page-merge"
+import { mergeTargetPreview, pageMergeTargets, pageMergeSchema, applyPageMergeEdits, mergePageContent, recoverTrailingMergeReason, stripMergeScaffolding } from "./page-merge"
 
 const PAGE = (fm: string, body: string) => `---\n${fm}\n---\n\n${body}`
 
@@ -38,6 +38,51 @@ describe("合并响应末尾游离的 reason", () => {
 
 describe("局部正文合并", () => {
   const old = PAGE("title: 旧内容", "## 方法\n旧内容\n\n## 约束\n保留本节。")
+
+  it("以编号区分重复表格行，保留反引号、空行和 CRLF，跳过无变化项", () => {
+    const row = "| `pager` | 分页 | `pageIndex`、`pageSize` |"
+    const header = "---\r\nsources: [old.md]\r\ntags: [query]\r\n---\r\n"
+    const page = header + row + "\r\n\r\n" + row + "\r\n"
+    const changed = row.replace("分页", "分页参数")
+    expect([...pageMergeTargets(page).keys()]).toEqual(["p1", "p2"])
+    expect(applyPageMergeEdits(page, [{ targetId: "p1", newText: row }, { targetId: "p2", newText: changed }]))
+      .toBe(header + row + "\r\n\r\n" + changed + "\r\n")
+  })
+
+  it("兼容旧回复的页头数组与无变化项，不丢弃有效正文，也不覆盖页头", () => {
+    const page = PAGE("sources: [old.md]\ntags: [query]", "旧事实")
+    expect(applyPageMergeEdits(page, [
+      { oldText: "sources: [old.md]", newText: "sources: [other.md]" },
+      { oldText: "tags: [query]", newText: "tags: [other]" },
+      { oldText: "目前子查询仅支持条件里的 in 操作。", newText: "目前子查询仅支持条件里的 in 操作。" },
+      { oldText: "旧事实", newText: "旧事实及例外" },
+    ])).toBe(page + "及例外")
+  })
+
+  it("暂缓修改必须保留目标原文，纯空操作和无效编号不能冒充成功", () => {
+    const patch = { targetId: "p2", newText: "新结论" }
+    expect(() => applyPageMergeEdits(old, [patch], true)).toThrow("只允许保留")
+    expect(() => applyPageMergeEdits(old, [{ ...patch, newText: "旧内容" }])).toThrow("没有实际修改")
+    expect(() => applyPageMergeEdits(old, [patch, patch])).toThrow("重复使用")
+    expect(() => applyPageMergeEdits(old, [patch, { ...patch, targetId: "p5" }])).toThrow("第 2 项编号无效")
+    expect(() => applyPageMergeEdits(old, [{ ...patch, oldText: "旧内容" }])).toThrow("编号无效")
+    expect(() => applyPageMergeEdits(old, [patch, { oldText: "旧内容", newText: "另一个结论" }])).toThrow("重叠")
+  })
+
+  it("拒绝把长行索引中的省略摘要写回正文", () => {
+    const line = "详细条件及例外。".repeat(16)
+    const page = PAGE("title: 长行", line)
+    expect(() => applyPageMergeEdits(page, [{ targetId: "p1", newText: mergeTargetPreview(line) + "补充" }])).toThrow("摘要")
+  })
+
+  it("每页独立限制可选编号，长页仍执行本地边界校验", () => {
+    const ids = Array.from({ length: 1094 }, (_, i) => "p" + (i + 1))
+    const schema = (keys: string[]) => pageMergeSchema(keys).schema.properties.edits.items.properties.targetId
+    expect(schema(["p1"])).toEqual({ type: "string", enum: ["p1"] })
+    expect(schema(ids)).toEqual({ type: "string", enum: ids })
+    const page = PAGE("title: 长页", ids.join("\n"))
+    expect(() => applyPageMergeEdits(page, [{ targetId: "p1095", newText: "越界" }])).toThrow("编号无效")
+  })
 
   it("仅编辑命中片段，按原文位置合并并保留元数据和无关正文", () => {
     const edited = applyPageMergeEdits(old, [

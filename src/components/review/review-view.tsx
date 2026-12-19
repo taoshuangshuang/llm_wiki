@@ -23,7 +23,6 @@ import { reviewTypeConfig } from "@/components/review/review-type-config"
 import { isLegacyMergeNotice, isPageTargetFailure, pageTargetFailureNote } from "@/lib/merge-review"
 import { retryConflictReview, retryIngestReview } from "@/lib/ingest-review-queue"
 import { needsReviewAttention, reviewImportance } from "@/lib/review-priority"
-import { runReviewCodeAnalysis } from "@/lib/review-code-analysis"
 import { CodeAnalysisDetails } from "./code-analysis-details"
 import { ReviewDocumentLink } from "./review-document-link"
 
@@ -89,16 +88,6 @@ export function ReviewView() {
   const handleResolve = useCallback(async (id: string, action: string) => {
     const pp = project ? normalizePath(project.path) : ""
     const item = items.find((i) => i.id === id)
-    if (action === "__verify_code__" && project && item) {
-      setReviewWorking(id, true)
-      setReviewError(id, null)
-      try {
-        const state = useWikiStore.getState()
-        await runReviewCodeAnalysis(pp, item, state.llmConfig, state.outputLanguage)
-      } catch (error) { setReviewError(id, error) }
-      finally { setReviewWorking(id, false) }
-      return
-    }
     if (action === "__retry_conflict__" && project && item) {
       setReviewWorking(id, true)
       setReviewError(id, null)
@@ -558,10 +547,6 @@ function ReviewCard({
           {item.recheck && <Button variant="outline" size="sm" className="h-7 text-xs" disabled={!project || working || item.recheck.status === "pending"}
             onClick={() => onResolve(item.id, "__retry_conflict__")}>{t("review.retryConflict")}</Button>}
           {!item.recheck && conversationButton}
-          {!item.recheck && (item.type === "contradiction" || item.type === "confirm") && !!item.evidence?.length && <Button variant="outline" size="sm"
-            className="h-7 text-xs" disabled={!project || working || item.historical} onClick={() => onResolve(item.id, "__verify_code__")}>
-            {working ? "正在核验…" : item.codeAnalysis ? "重新核验源码" : "源码核验"}
-          </Button>}
           {legacyMerge && item.runIds?.length ? <Button variant="outline" size="sm" className="h-7 text-xs" disabled={!project || working} onClick={() => onResolve(item.id, "__recheck_merge__")}>
             重新核查
           </Button> : null}

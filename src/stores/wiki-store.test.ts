@@ -111,8 +111,8 @@ describe("wiki preview store actions", () => {
       externalPreview: {
         title: "External",
         path: "remote",
-        source: "AnyTXT",
-        url: "anytxt://remote",
+        source: "Web",
+        url: "https://example.test/page",
         snippet: "snippet",
       },
     })
@@ -136,8 +136,8 @@ describe("wiki preview store actions", () => {
       externalPreview: {
         title: "External",
         path: "remote",
-        source: "AnyTXT",
-        url: "anytxt://remote",
+        source: "Web",
+        url: "https://example.test/page",
         snippet: "snippet",
       },
     })

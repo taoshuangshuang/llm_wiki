@@ -29,7 +29,7 @@ async function configFromFile(): Promise<LlmConfig> {
 async function runCase(id: string, issue: Parameters<typeof verifyConflictScope>[1], materials: ConflictMaterial[]) {
   const project = await createTempProject("real-conflict-replay")
   try {
-    const logger = new IngestProcessLog(project.path, "raw/sources/replay.md", id, "conflict-replay")
+    const logger = new IngestProcessLog(project.path, "raw/sources/replay.md", id, "conflict-replay", true)
     const config = await configFromFile()
     const verdict = await verifyConflictScope(observeLlmCalls(config, (call) => logger.observeCall(call)), issue, materials, AbortSignal.timeout(90_000), logger)
     await logger.flush()

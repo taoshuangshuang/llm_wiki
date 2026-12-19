@@ -253,6 +253,7 @@ describe("自动入库的项目锁", () => {
     await writeFileRaw(`${project.path}/schema.md`, schema)
     stage = "embedding" // 未启用 embedding，首次入库正常完成。
     await ingest()
+    await writeFileRaw(`${project.path}/${target}`, original) // 缺少模块标签才触发缓存补分类。
     stage = "classification"
     const operation = ingest()
     await entered.promise

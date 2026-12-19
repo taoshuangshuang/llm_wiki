@@ -1,4 +1,6 @@
-import { useState, type ReactNode } from "react"
+import { loadIngestRun } from "@/lib/ingest-run"
+import type { IngestRunSummary } from "@/lib/ingest-history-summary"
+import { useEffect, useState, type ReactNode } from "react"
 import { AlertCircle, Check, ChevronRight, Clock3, Download, FileText, Loader2 } from "lucide-react"
 import type { IngestRun, IngestWriteStatus, IngestReviewStatus } from "@/lib/ingest-run"
 import { normalizePath } from "@/lib/path-utils"
@@ -14,7 +16,7 @@ const GENERATION_LABELS = {
   skipped: "已跳过",
 }
 
-export function generationStatus(run: IngestRun): keyof typeof GENERATION_LABELS {
+export function generationStatus(run: IngestRunSummary): keyof typeof GENERATION_LABELS {
   if (run.writeStatus === "skipped") return "skipped"
   return run.generationStatus ?? (
     run.generation ? run.generation.incomplete ? "partial" : "complete"
@@ -23,11 +25,15 @@ export function generationStatus(run: IngestRun): keyof typeof GENERATION_LABELS
   )
 }
 
-export function matchingWriteStatus(run: IngestRun): IngestWriteStatus {
+export function matchingWriteStatus(run: IngestRunSummary): IngestWriteStatus {
   return run.matchWriteStarted === false || (
     run.matchWriteStarted === undefined && run.generationStatus !== undefined && !Object.keys(run.pages).length &&
     ["pending", "running", "failed", "cancelled"].includes(run.generationStatus) && run.writeStatus !== "skipped"
   ) ? "pending" : run.writeStatus
+}
+
+export function countFailedContentRepairs(run: IngestRunSummary): number {
+  return run.repairAttempts?.filter((attempt) => attempt.stage === "content" && attempt.status === "failed").length ?? 0
 }
 
 const WRITE_LABELS: Record<IngestWriteStatus, string> = {
@@ -55,7 +61,7 @@ const STEP_LABELS: Record<string, string> = {
   format: "格式校验",
   content: "内容校验",
   conflict: "历史本轮互查",
-  supplement: "知识补充建议",
+  supplement: "知识关联与补充建议",
   knowledge: "全库相关知识",
 }
 const MODE_LABELS = {
@@ -97,7 +103,8 @@ function pathParts(path: string) {
 }
 
 interface ImportProcessRunRowProps {
-  run: IngestRun
+  run: IngestRunSummary
+  projectPath: string
   relatedCount: number
   pendingCount: number
   optionalPendingCount?: number
@@ -113,6 +120,7 @@ interface ImportProcessRunRowProps {
 /** 展示一条导入记录；执行动作由页面传入，折叠不影响后台任务。 */
 export function ImportProcessRunRow({
   run,
+  projectPath,
   relatedCount,
   pendingCount,
   optionalPendingCount = 0,
@@ -125,7 +133,21 @@ export function ImportProcessRunRow({
   exportDisabled,
 }: ImportProcessRunRowProps) {
   const [open, setOpen] = useState(false)
+  const detailKey = `${projectPath}\0${run.runId}\0${run.historyVersion ?? `${run.updatedAt}:${run.revision}`}`
+  const [detail, setDetail] = useState<{ key: string; run: IngestRun }>()
+  const [detailError, setDetailError] = useState("")
+  useEffect(() => {
+    let stopped = false
+    setDetail(undefined)
+    setDetailError("")
+    if (open) void loadIngestRun(projectPath, run.runId).then((record) => {
+      if (!stopped) setDetail({ key: detailKey, run: record })
+    }).catch((error) => { if (!stopped) setDetailError(String(error)) })
+    return () => { stopped = true }
+  }, [open, detailKey])
+
   const count = Object.keys(run.pages).length
+  const failedRepairs = countFailedContentRepairs(run)
   const optionalFailure = hasOnlyOptionalReviewFailures(run)
   const source = pathParts(run.sourceIdentity)
   const incompleteSteps = Object.entries(run.review?.steps ?? {}).filter(([, result]) => result.status === "incomplete")
@@ -155,7 +177,7 @@ export function ImportProcessRunRow({
   const currentBatch = batches.find((batch) => batch.batchId === run.review?.activeBatchId)
   const completedBatches = batches.filter((batch) => batch.status === "complete").length
   const reviewSummary = run.reviewStatus === "complete" && count > 0
-    ? run.writeStatus !== "complete" ? "仅检查已写页面" : relatedCount === 0 ? unpublishedChecks.length ? "检查记录已保存" : "未发现问题" : ""
+    ? run.writeStatus !== "complete" ? "仅检查已写页面" : relatedCount === 0 && failedRepairs === 0 ? unpublishedChecks.length ? "检查记录已保存" : "未发现问题" : ""
     : ""
   const notice = [
     (run.writeError ?? run.error) && `${generated === "failed" ? "页面生成" : run.writeStatus === "complete" ? "写入后处理" : "匹配写入"}：${run.writeError ?? run.error}`,
@@ -211,6 +233,7 @@ export function ImportProcessRunRow({
             <div className="min-w-0 @min-[44rem]/import-list:row-start-1 @min-[44rem]/import-list:col-start-4">
               <p className="text-xs text-muted-foreground @min-[44rem]/import-list:sr-only">后置审阅</p>
               <StatusBadge label={optionalFailure ? "重要审阅完成" : REVIEW_LABELS[run.reviewStatus]} tone={reviewTone} />
+              {failedRepairs > 0 && <div className="mt-0.5"><StatusBadge label={`${failedRepairs} 次补录失败`} tone="warning" /></div>}
               {(batches.length > 0 || reviewSummary) && (
                 <div className="flex flex-wrap gap-x-1.5 text-[11px] leading-4 text-muted-foreground">
                   {batches.length > 0 && <span>{currentBatch ? `第 ${currentBatch.index}/${batches.length} 批 · ` : ""}{completedBatches}/{batches.length} 批完成</span>}
@@ -246,6 +269,28 @@ export function ImportProcessRunRow({
           <h2 className="font-medium">任务详情</h2>
           {children}
         </div>
+        {detail?.key === detailKey
+          ? <RunEvidence run={detail.run} phase={phase} notice={notice} onOpenPage={onOpenPage} />
+          : <p role={detailError ? "alert" : "status"}>{detailError ? `读取详情失败：${detailError}` : "正在加载详情…"}</p>}
+
+      </div>}
+    </details>
+  )
+}
+
+/** 仅展开时挂载详情；折叠后释放该条记录的正文与证据。 */
+function RunEvidence({ run, phase, notice, onOpenPage }: {
+  run: IngestRun; phase?: string; notice: string; onOpenPage: (path: string) => void
+}) {
+  const unpublishedChecks = Object.entries(run.review?.stepItems ?? {}).map(([step, entries]) => ({
+    step, items: entries.filter((item) => !run.review?.issueIds.includes(item.id)),
+  })).filter(({ items }) => items.length)
+  const checksAreCurrent = run.review?.revision === run.revision && !run.review?.historical
+  const incompleteSteps = Object.entries(run.review?.steps ?? {}).filter(([, result]) => result.status === "incomplete")
+  const batches = run.review?.batches ?? []
+  const completedBatches = batches.filter((batch) => batch.status === "complete").length
+  const optionalFailure = hasOnlyOptionalReviewFailures(run)
+  return <>
         {!!run.repairAttempts?.length && <details className="rounded-lg border p-3">
           <summary className="cursor-pointer font-medium">自动处理记录（每个问题限一轮）</summary>
           {run.repairAttempts.map((attempt) => <details key={attempt.id} className="mt-3 rounded border p-2">
@@ -269,6 +314,12 @@ export function ImportProcessRunRow({
               {items.map((item) => <div key={item.id} className="rounded border p-2">
                 <p>{item.title}</p>
                 {item.description !== item.title && <p className="mt-1 whitespace-pre-wrap break-words text-muted-foreground">{item.description}</p>}
+                {(item.subtype === "缺失知识关联" || item.subtype === "知识边界补充") && item.evidence?.map(entry => (
+                  <blockquote key={entry.path} className="mt-1 break-words border-l-2 pl-2 text-xs">
+                    <div className="text-muted-foreground">{entry.path} · L{entry.startLine}</div>
+                    {entry.text}
+                  </blockquote>
+                ))}
                 {item.repair?.reason && <p className="mt-1 whitespace-pre-wrap break-words text-muted-foreground">{item.repair.reason}</p>}
               </div>)}
             </div>)}
@@ -344,6 +395,8 @@ export function ImportProcessRunRow({
           {batches.map((batch) => <details key={batch.batchId} className="rounded border p-3">
             <summary className="cursor-pointer">第 {batch.index}/{batches.length} 批 · {batch.pageRefs.length} 页 · {batch.status === "complete" ? "已完成" : batch.status === "running" ? "执行中" : batch.status === "incomplete" ? "未完成" : "等待处理"}</summary>
             <p className="mt-2 text-muted-foreground">第 {batch.attempts} 次执行 · 累计 {(batch.elapsedMs / 1000).toFixed(1)} 秒</p>
+            {Object.entries(batch.checks ?? {}).map(([id, check]) => id.startsWith("relations") && check.status === "complete" && check.reason
+              ? <p key={id} className="mt-2 text-muted-foreground">{check.reason}</p> : null)}
             {batch.error && <p className="mt-2 whitespace-pre-wrap text-amber-700 dark:text-amber-400">{batch.error}</p>}
             <ul className="mt-2 space-y-1">{batch.pageRefs.map((ref) => <li key={ref.path} className="break-all">{ref.path} · {({ matched: "已检索", no_match: "检索无命中", incomplete: "检查不完整", not_run: "未执行" })[batch.retrieval?.targetResults.find((target) => target.targetId === ref.targetId)?.status ?? "not_run"]}</li>)}</ul>
           </details>)}
@@ -363,9 +416,7 @@ export function ImportProcessRunRow({
             </p>
           </div>
         </details>
-      </div>}
-    </details>
-  )
+  </>
 }
 
 /** 目标页面与前后快照合并展示，按需展开正文证据。 */

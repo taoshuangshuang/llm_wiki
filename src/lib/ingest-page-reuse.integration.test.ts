@@ -6,7 +6,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { createTempProject, fileExists, readFileRaw, realFs, writeFileRaw } from "@/test-helpers/fs-temp"
 import { ingestStage } from "@/test-helpers/ingest-stage"
 
-vi.mock("@/commands/fs", () => realFs)
+vi.mock("@/commands/fs", () => ({ ...realFs, compareAndWriteFile: vi.fn(realFs.compareAndWriteFile) }))
+import { compareAndWriteFile } from "@/commands/fs"
 vi.mock("./evidence-retrieval", () => ({ retrieveEvidence: vi.fn() }))
 vi.mock("./llm-client", () => ({ streamChat: vi.fn() }))
 vi.mock("./ingest-acceptance", () => ({
@@ -191,7 +192,8 @@ it.each(["merged", "deferred", "trailing-reason", "strict-deferred"])("未裁定
     const response = status === "trailing-reason" ? `${JSON.stringify(body)},"reason":${JSON.stringify(reason)}}`
       : JSON.stringify(status === "merged" ? { ...body, reason }
         : { status: "deferred", reason, ...(strict ? { content: null } : {}), unresolvedConflict: { existingQuote: "Old cache evidence.", incomingQuote: "New cache evidence." },
-            edits: [{ oldText: "Old cache evidence.", newText: "Old cache evidence.\nIndependent cache note." }] })
+            edits: strict ? [{ targetId: "p2", newText: "Old cache evidence. [[cache|旧主题]]\nIndependent cache note." }]
+              : [{ oldText: "Old cache evidence.", newText: "Old cache evidence.\nIndependent cache note." }] })
     args[2].onToken(response)
     args[2].onDone()
   })
@@ -224,6 +226,29 @@ it.each([
   const stored = await readFileRaw(`${project.path}/${target}`)
   expect(stored).toContain("Old cache evidence.")
   expect(stored.includes("New cache evidence.")).toBe(status === "patch")
+})
+
+it.each([true, false])("局部合并只给正文编号，按原快照整行替换，严格模式 %s", async (strict) => {
+  const row = "| `pager` | 分页 | `pageIndex`、`pageSize` |"
+  await prepare("同路径", original + "\n\n" + row)
+  useWikiStore.setState(state => ({ llmConfig: { ...state.llmConfig, strictJsonSchema: strict } }))
+  const changed = row.replace("分页", "分页参数")
+  mergeResponse = JSON.stringify({ status: "patch", reason: "明确分页参数", content: null,
+    edits: [{ targetId: "p3", newText: changed }], unresolvedConflict: null })
+  expect(await ingest()).toContain(target)
+  const calls = vi.mocked(streamChat).mock.calls.filter(call => ingestStage(String(call[1][0].content)) === "merge")
+  expect(calls).toHaveLength(1)
+  const material = JSON.parse(String(calls[0][1][1].content)).previously_collected_material
+  expect(material.targets).toEqual({ p1: "# Cache", p2: "Old cache evidence. [[cache|旧主题]]", p3: row })
+  const output = calls[0][4]?.structuredOutput
+  if (strict) expect(output?.schema).toMatchObject({ properties: { edits: { items: {
+    required: ["targetId", "newText"], properties: { targetId: { enum: ["p1", "p2", "p3"] } },
+  } } } })
+  else expect(output).toBeUndefined()
+  const saved = await readFileRaw(`${project.path}/${target}`)
+  expect(saved).toContain(changed)
+  expect(saved).toContain("Old cache evidence.")
+  expect(parseSources(saved)).toEqual(["other.md", "incoming.md"])
 })
 
 it.each(["有效", "遗漏", "重复", "未知"])("严格主题核对遇到%s候选编号时沿用本地校验", async (mode) => {
@@ -439,4 +464,82 @@ it("召回未完成时保留生成草稿，重试恢复写入且不重新生成"
   expect(completed.generation?.raw).toBe(failed.generation?.raw)
   const generationCalls = vi.mocked(streamChat).mock.calls.filter(([, messages]) => ingestStage(String(messages[0].content)) === "generation")
   expect(generationCalls).toHaveLength(1)
+})
+
+describe("归属核对同时维护知识关联", () => {
+  const incomingQuote = "子查询未继承根查询的多语特征，最终返回字符串。"
+  const candidateQuote = "执行器按当前查询的多语开关转换结果。"
+  const old = original.replace("Old cache evidence. [[cache|旧主题]]", candidateQuote)
+  beforeEach(async () => {
+    await prepare("语义召回", old)
+    generation = `---FILE: ${requested}---\n---\ntype: concept\ntitle: Cache\nsources: [incoming.md]\n---\n# Cache\n${incomingQuote}\n---END FILE---`
+  })
+
+  it.each(["both", "forward", "backward"])("独立建页使用同一次请求按 %s 方向引用，不覆盖旧结论", async direction => {
+    responseOverride = JSON.stringify({ decisions: [{ id: "c1", verdict: "different" }], selectedId: null,
+      relations: [{ id: "c1", direction, kind: "boundary", incomingQuote, candidateQuote }] })
+    const written = await ingest()
+    expect(compareInputs).toHaveLength(1)
+    expect(mergeCalls).toBe(0)
+    const after = await readFileRaw(`${project.path}/${target}`)
+    const created = await readFileRaw(`${project.path}/${requested}`)
+    expect(created.includes("[[expiry]]")).toBe(direction !== "backward")
+    expect(after.includes("[[cache]]")).toBe(direction !== "forward")
+    expect(after).toContain(candidateQuote)
+    expect(parseSources(after)).toEqual(["other.md"])
+    if (direction !== "forward") {
+      expect(written).toContain(target)
+      expect(after).toContain(incomingQuote)
+      const [run] = await listIngestRuns(project.path)
+      expect(run.pages[target]).toMatchObject({ mode: "maintenance", before: old, after })
+      expect(run.pendingRelations).toBeUndefined()
+    } else expect(after).toBe(old)
+  })
+
+  it.each([false, true])("主页面已写但维护中断，恢复时核对旧页版本（编辑=%s）", async changed => {
+    responseOverride = JSON.stringify({ decisions: [{ id: "c1", verdict: "different" }], selectedId: null,
+      relations: [{ id: "c1", direction: "both", kind: "boundary", incomingQuote, candidateQuote }] })
+    let interrupted = false
+    vi.mocked(compareAndWriteFile).mockImplementation(async (...args) => {
+      if (args[1] === target && !interrupted) { interrupted = true; throw new Error("模拟旧页提交中断") }
+      return realFs.compareAndWriteFile(...args)
+    })
+    try {
+      await expect(ingest()).rejects.toThrow()
+      const [failed] = await listIngestRuns(project.path)
+      expect(failed.pendingRelations).toHaveLength(1)
+      if (changed) await writeFileRaw(`${project.path}/${target}`, old + "\n人工编辑")
+      await ingest()
+      const [completed] = await listIngestRuns(project.path)
+      expect(completed.runId).toBe(failed.runId)
+      expect(completed.pendingRelations ?? []).toHaveLength(0)
+      const result = await readFileRaw(`${project.path}/${target}`)
+      if (changed) expect(result).toBe(old + "\n人工编辑")
+      else expect(result.split(incomingQuote)).toHaveLength(2)
+      expect(compareInputs).toHaveLength(1)
+    } finally { vi.mocked(compareAndWriteFile).mockImplementation(realFs.compareAndWriteFile) }
+  })
+
+  it("合并后反向引用最终承载页，已存在的正向引用不重复写入", async () => {
+    const carrier = "wiki/designs/actual.md"
+    await writeFileRaw(`${project.path}/${carrier}`, original)
+    vi.mocked(retrieveEvidence).mockResolvedValue({ status: "completed", evidence: [{ path: carrier }, { path: target }],
+      targetResults: [], relations: [], execution: { warnings: [] } } as unknown as Awaited<ReturnType<typeof retrieveEvidence>>)
+    responseOverride = JSON.stringify({ decisions: [{ id: "c1", verdict: "same" }, { id: "c2", verdict: "different" }], selectedId: "c1",
+      relations: [{ id: "c2", direction: "both", kind: "contrast", incomingQuote, candidateQuote }] })
+    mergeResponse = original + "\n" + incomingQuote + "\n\n[[expiry|原理]]"
+    await ingest()
+    expect(await readFileRaw(`${project.path}/${target}`)).toContain("[[actual]]")
+    expect((await readFileRaw(`${project.path}/${carrier}`)).split("[[expiry")).toHaveLength(2)
+    expect(await fileExists(`${project.path}/${requested}`)).toBe(false)
+  })
+
+  it("引文不符或虚构候选不能改动任何旧页", async () => {
+    responseOverride = JSON.stringify({ decisions: [{ id: "c1", verdict: "different" }], selectedId: null,
+      relations: [{ id: "c1", direction: "both", kind: "reference", incomingQuote: "伪造的引用内容。", candidateQuote },
+        { id: "c9", direction: "both", kind: "reference", incomingQuote, candidateQuote }] })
+    await ingest()
+    expect(await readFileRaw(`${project.path}/${target}`)).toBe(old)
+    expect(await readFileRaw(`${project.path}/${requested}`)).not.toContain("[[expiry]]")
+  })
 })

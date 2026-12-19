@@ -48,7 +48,7 @@ import { requireRemainingOutputTokens } from "@/lib/context-budget"
 export function buildDedupLlmCall(
   llmConfig: LlmConfig,
 ): DedupLlmCall {
-  return async (systemPrompt, userMessage, signal) => {
+  return async (systemPrompt, userMessage, signal, structuredOutput) => {
     const maxTokens = requireRemainingOutputTokens(llmConfig.maxContextSize, systemPrompt.length + userMessage.length)
     let result = ""
     let streamError: Error | null = null
@@ -74,7 +74,7 @@ export function buildDedupLlmCall(
         },
         signal,
         // 思考和最终正文共用剩余输出空间，思考模式仍沿用入库偏好。
-        { temperature: 0.1, reasoning: resolveIngestReasoning(llmConfig), max_tokens: maxTokens },
+        { temperature: 0.1, reasoning: resolveIngestReasoning(llmConfig), max_tokens: maxTokens, ...(structuredOutput ? { structuredOutput } : {}) },
       ).catch((err) => {
         streamError = err instanceof Error ? err : new Error(String(err))
         resolve()

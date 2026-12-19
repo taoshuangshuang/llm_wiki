@@ -13,6 +13,7 @@ export interface StructuralLintFinding {
   severity: "warning" | "info"
   page: string
   detail: string
+  isolated?: boolean
   brokenTarget?: string
   suggestedTarget?: string
   suggestedSource?: string
@@ -133,11 +134,14 @@ export function computeStructuralLint(
     return undefined
   }
   const inboundCounts = new Map<number, number>()
-  for (const page of pages) {
+  const outgoing = new Set<number>()
+  for (const [index, page] of pages.entries()) {
     if (page.skipLinkChecks) continue
     for (const link of page.outlinks) {
       const target = linkedPage(link)
-      if (target !== undefined) inboundCounts.set(target, (inboundCounts.get(target) ?? 0) + 1)
+      if (target === undefined || target === index) continue
+      outgoing.add(index)
+      inboundCounts.set(target, (inboundCounts.get(target) ?? 0) + 1)
     }
   }
 
@@ -204,18 +208,19 @@ export function computeStructuralLint(
     if (!skipLinkChecks && !config.ignoreOrphan && !inboundCounts.has(pageIndex)) {
       results.push({
         type: "orphan",
+        isolated: !outgoing.has(pageIndex),
         severity: "info",
         page: page.shortName,
         detail: "No other pages link to this page.",
         suggestedSource: relatedCandidate(pageIndex, "source")?.shortName,
       })
     }
-    if (!skipLinkChecks && !config.ignoreNoOutlinks && page.outlinks.length === 0) {
+    if (!skipLinkChecks && !config.ignoreNoOutlinks && !outgoing.has(pageIndex)) {
       results.push({
         type: "no-outlinks",
         severity: "info",
         page: page.shortName,
-        detail: "This page has no outgoing page references.",
+        detail: "This page has no valid references to other pages.",
         suggestedTarget: relatedCandidate(pageIndex, "target")?.shortName,
       })
     }

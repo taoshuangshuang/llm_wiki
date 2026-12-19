@@ -55,8 +55,60 @@
  * which means re-ingesting an old file once cleans it up
  * permanently.
  */
+import { fileExists } from "@/commands/fs"
 import { parseFrontmatter } from "./frontmatter"
+import { findImageReferences } from "./image-caption-pipeline"
 import { parseFrontmatterArray, writeFrontmatterArray } from "./sources-merge"
+
+/** Confluence 导出的站内链接离开来源站点后仍需保留原目标。 */
+export function expandConfluenceSourceLinks(content: string): string {
+  const sourceUrl = parseFrontmatter(content).frontmatter?.sourceConfluenceUrl
+  if (typeof sourceUrl !== "string") return content
+  let base: URL
+  try { base = new URL(sourceUrl) } catch { return content }
+  if (base.protocol !== "https:" && base.protocol !== "http:") return content
+  return mapWikiBodyText(content, (segment) => segment.replace(
+    /(?<!!)(\[[^\]\n]*\]\(<?)(\/pages\/viewpage\.action\?[^\s)>]+)/g,
+    (_, prefix: string, target: string) => prefix + new URL(target, base).href,
+  ))
+}
+
+function wikiMediaReferences(content: string): Map<string, string> {
+  const refs = new Map<string, string>()
+  mapWikiBodyText(content, (segment) => {
+    for (const { url } of findImageReferences(segment)) {
+      const path = url.split(/[?#]/, 1)[0].replace(/^(?:\.\/|\.\.\/)/, "")
+      if (!path.startsWith("media/")) continue
+      try { refs.set(url, decodeURIComponent(path)) }
+      catch { refs.set(url, path) }
+    }
+    return segment
+  })
+  return refs
+}
+
+/** 只校验本次新增的 Wiki 媒体引用，避免顺手改写历史正文。 */
+export async function missingNewWikiMedia(projectPath: string, before: string, after: string): Promise<Set<string>> {
+  const existing = new Set(wikiMediaReferences(before).values())
+  const missing = new Set<string>()
+  for (const [url, path] of wikiMediaReferences(after)) {
+    if (existing.has(path)) continue
+    if (path.split("/").some((part) => !part || part === "." || part === "..")
+      || /[\\\x00]/.test(path)
+      || !(await fileExists(`${projectPath}/wiki/${path}`))) missing.add(url)
+  }
+  return missing
+}
+
+export function omitMissingWikiMedia(content: string, missing: ReadonlySet<string>): string {
+  if (!missing.size) return content
+  return mapWikiBodyText(content, (segment) => {
+    for (const ref of findImageReferences(segment).reverse()) {
+      if (missing.has(ref.url)) segment = segment.slice(0, ref.index) + ref.alt + segment.slice(ref.index + ref.length)
+    }
+    return segment
+  })
+}
 
 export function sanitizeIngestedFileContent(content: string): string {
   let cleaned = content

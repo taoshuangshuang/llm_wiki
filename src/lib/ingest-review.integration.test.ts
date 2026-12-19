@@ -169,7 +169,8 @@ describe("统一后台审阅", () => {
     expect(read.mock.calls.filter(([path]) => relatedPaths.some((relative) => path === `${project.path}/${relative}`))).toEqual([])
     const checks = vi.mocked(streamChat).mock.calls.map(([, messages]) => JSON.parse(String(messages[1].content)))
       .filter((input) => input.projectPurpose !== undefined)
-    expect(checks).toHaveLength(2)
+    expect(checks).toHaveLength(3)
+    expect(JSON.stringify(checks)).toContain("知识关联与旧页影响分析")
     for (const input of checks) {
       const expected = input.task.includes("原始来源") ? ["after-0", "source", "existing-evidence"] : ["after-0", "existing-evidence"]
       expect(input.materials.map((entry: { id: string }) => entry.id)).toEqual(expected)
@@ -205,7 +206,8 @@ describe("统一后台审阅", () => {
     const checks = vi.mocked(streamChat).mock.calls.map(([, messages]) => ({
       system: String(messages[0].content), input: JSON.parse(String(messages[1].content)),
     })).filter(({ input }) => input.projectPurpose !== undefined)
-    expect(checks).toHaveLength(2)
+    expect(checks).toHaveLength(3)
+    expect(JSON.stringify(checks)).toContain("知识关联与旧页影响分析")
     for (const { system, input } of checks) {
       expect(input).not.toHaveProperty("relations")
       expect(JSON.stringify(input)).not.toContain("relation-0")
@@ -418,7 +420,9 @@ describe("统一后台审阅", () => {
     expect(saved.reviewStatus).toBe("complete")
   })
 
-  it("模型输入输出和审阅结果追加到来源日志，原有请求统计仍准确", async () => {
+  it.each([false, true])("详细日志开启=%s 时审阅请求统计仍准确", async (detailedIngestLogs) => {
+    const { generalConfig, setGeneralConfig } = useWikiStore.getState()
+    setGeneralConfig({ ...generalConfig, detailedIngestLogs })
     const run = await prepared()
     vi.mocked(streamChat).mockImplementation(async (config, messages, callbacks) => {
       // 模拟真实传输层的观测回调，验证诊断观测与业务统计能同时生效。
@@ -431,15 +435,19 @@ describe("统一后台审阅", () => {
       callbacks.onDone()
       await observation?.finish(false)
     })
-    await runIngestReview(project.path, run.runId, { ...useWikiStore.getState().llmConfig, maxContextSize: 128000 })
+    try {
+      await runIngestReview(project.path, run.runId, { ...useWikiStore.getState().llmConfig, maxContextSize: 128000 })
+    } finally {
+      setGeneralConfig(generalConfig)
+    }
     const saved = await loadIngestRun(project.path, run.runId)
     const records = (await readSourceProcessLog(project.path, run.sourcePath)).text.trim().split("\n").map((line) => JSON.parse(line))
     const calls = records.filter((entry) => entry.event === "llm-start")
     expect(calls.length).toBeGreaterThan(0)
-    expect(calls.every((entry) => entry.runId === run.runId && entry.data.messages.length > 0)).toBe(true)
+    expect(calls.every((entry) => entry.runId === run.runId && (entry.data.messages?.length > 0) === detailedIngestLogs)).toBe(true)
     expect(calls.some((entry) => entry.stage === "background-review")).toBe(true)
-    expect(records.some((entry) => entry.event === "llm-output")).toBe(true)
-    expect(records.some((entry) => entry.data?.name === "review-result.json")).toBe(true)
+    expect(records.some((entry) => entry.event === "llm-output")).toBe(detailedIngestLogs)
+    expect(records.some((entry) => entry.data?.name === "review-result.json")).toBe(detailedIngestLogs)
     expect(saved.review?.statistics?.requests).toBe(calls.length)
     expect(saved.review?.statistics?.failedRequests).toBe(0)
     expect(saved.reviewStatus).toBe("complete")
@@ -465,6 +473,7 @@ describe("统一后台审阅", () => {
     expect((await loadIngestRun(project.path, run.runId)).reviewStatus).toBe("complete")
     const verification = vi.mocked(streamChat).mock.calls.find(([, messages]) => String(messages[0].content).includes("事实适用范围复核器"))!
     const inputChars = verification[1].reduce((sum, message) => sum + String(message.content).length, 0)
+      + (verification[4]?.structuredOutput?.promptSuffix?.length ?? 0)
     expect(verification[4]?.max_tokens).toBe(Math.min(65_536, Math.floor((128_000 - inputChars - 1_024) / 4)))
   })
 
@@ -501,7 +510,7 @@ describe("统一后台审阅", () => {
     expect(saved.writeStatus).toBe("complete")
     expect(saved.reviewStatus).toBe("complete")
     expect(Object.keys(saved.review!.steps)).toEqual(["format", "content", "knowledge", "supplement"])
-    expect(Object.keys(saved.review!.batches![0].checks)).toEqual(["existing-knowledge", "suggestion"])
+    expect(Object.keys(saved.review!.batches![0].checks)).toEqual(["existing-knowledge", "relations", "suggestion"])
     // 正常路径只有覆盖、已有知识联合初筛、知识补充三次请求。
     expect(vi.mocked(streamChat)).toHaveBeenCalledTimes(3)
     expect(await realFs.fileExists(`${project.path}/.llm-wiki/acceptance`)).toBe(false)
@@ -588,4 +597,64 @@ describe("统一后台审阅", () => {
     expect((await loadIngestRun(project.path, run.runId)).review?.steps.knowledge.status).toBe("complete")
   })
 
+})
+
+it("独立建页后核对未合并的旧页，保留旧页影响方向与证据，不自动改写", async () => {
+  const run = await prepared()
+  const old = "wiki/designs/旧页.md"
+  const text = "# 旧页\n原有  规则。"
+  await writeFileRaw(`${project.path}/${old}`, text)
+  await updateIngestRun(project.path, run.runId, state => {
+    state.events.push({ kind: "execution", id: "choice", at: Date.now(), path: page, candidates: [old, page, old], reason: "用途不同", outcome: "正常独立建页" })
+  })
+  vi.mocked(streamChat).mockImplementation(async (_, messages, callbacks) => {
+    const input = JSON.parse(String(messages[1].content))
+    if (input.task === "知识关联与旧页影响分析") {
+      expect(input.materials.map((m: { path: string }) => m.path)).toEqual([page, old])
+      callbacks.onToken(JSON.stringify({ issues: [{ type: "suggestion", subtype: "缺失知识关联", title: "无效引用", description: "不应采纳",
+        evidence: [{ id: input.materials[1].id, quote: "不存在。" }, { id: input.materials[0].id, quote: "原始事实。" }] },
+        { type: "suggestion", subtype: "知识边界补充", title: "补充适用条件", description: "旧页补充例外",
+        evidence: [{ id: input.materials[1].id, quote: "原有规则。" }, { id: input.materials[0].id, quote: "原始事实。" }] }] }))
+    } else callbacks.onToken('{"summary":"核对完成","issues":[]}')
+    callbacks.onDone()
+  })
+  await runIngestReview(project.path, run.runId, { ...useWikiStore.getState().llmConfig, maxContextSize: 128000 })
+  const saved = await loadIngestRun(project.path, run.runId)
+  expect(saved.reviewStatus).toBe("complete")
+  expect(saved.review?.stepItems.supplement).toMatchObject([{ subtype: "知识边界补充", affectedPages: [old, page] }])
+  expect(saved.review?.batches?.[0].checks.relations.items[0].evidence).toHaveLength(2)
+  expect(saved.review?.batches?.[0].checks.relations.reason).toContain("跳过 1 条")
+  expect(saved.review?.stepItems.supplement[0].evidence?.[0].text).toBe("原有  规则。")
+  expect(await readFileRaw(`${project.path}/${old}`)).toBe(text)
+  expect(saved.repairAttempts ?? []).toHaveLength(0)
+})
+
+it("关联响应截断保留未完成状态，缓存恢复时用当前正文，原始覆盖报告可追溯", async () => {
+  const run = await prepared()
+  const old = "wiki/designs/旧页.md"
+  await writeFileRaw(`${project.path}/${old}`, "# 旧页\n旧规则。")
+  await updateIngestRun(project.path, run.runId, state => {
+    state.events.push({ kind: "execution", id: "choice", at: 1, path: page, candidates: [old], reason: "不同", outcome: "独立" })
+  })
+  const config = { ...useWikiStore.getState().llmConfig, maxContextSize: 128000 }
+  let interrupted = true
+  let consumed = ""
+  vi.mocked(streamChat).mockImplementation(async (_, messages, callbacks) => {
+    const input = JSON.parse(String(messages[1].content))
+    const relation = input.task === "知识关联与旧页影响分析"
+    if (relation) consumed = input.materials[0].text
+    callbacks.onToken('{"summary":"核对完成","issues":[]}')
+    callbacks.onDone({ truncated: relation && interrupted })
+  })
+  await runIngestReview(project.path, run.runId, config)
+  expect((await loadIngestRun(project.path, run.runId)).reviewStatus).toBe("incomplete")
+  interrupted = false
+  const latest = markdown + "\n后续子块写入的条件。"
+  await writeFileRaw(`${project.path}/${page}`, latest)
+  await runIngestReview(project.path, run.runId, config)
+  const saved = await loadIngestRun(project.path, run.runId)
+  expect(consumed).toContain("后续子块写入的条件。")
+  expect(saved.pages[page].after).toBe(markdown)
+  expect(saved.reviewHistory?.some(r => r.steps.content?.status === "complete")).toBe(true)
+  expect(saved.reviewStatus).toBe("complete")
 })

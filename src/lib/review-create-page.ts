@@ -2,6 +2,7 @@ import type { ReviewItem } from "@/stores/review-store"
 import { makeQueryFileName, makeQuerySlug } from "@/lib/wiki-filename"
 import { fileExists, readFile, writeFile } from "@/commands/fs"
 import { parseWikiSchemaRouting, type WikiSchemaRouting } from "@/lib/wiki-schema"
+import { strictJsonObject } from "./llm-json"
 import { streamChat } from "@/lib/llm-client"
 import type { LlmConfig } from "@/stores/wiki-store"
 import { loadProjectSchema } from "@/lib/project-schema"
@@ -144,7 +145,14 @@ export async function planReviewPages(
       onToken: (token) => { output += token },
       onDone: (completion) => { if (completion?.truncated) failure = new Error("页面类型分类输出被截断，请重试。") },
       onError: (error) => { failure = error },
-    }, undefined, { temperature: 0.1, reasoning: config.ingestReasoning ?? { mode: "off" } })
+    }, undefined, {
+      temperature: 0.1,
+      reasoning: config.ingestReasoning ?? { mode: "off" },
+      structuredOutput: {
+        name: "review_page_type",
+        schema: strictJsonObject({ type: { type: "string", enum: types } }),
+      },
+    })
     if (failure) throw failure
     const raw = output.trim().replace(/^```(?:json)?\s*\n([\s\S]*?)\n```$/i, "$1")
     const result = JSON.parse(raw) as { type?: unknown } | null

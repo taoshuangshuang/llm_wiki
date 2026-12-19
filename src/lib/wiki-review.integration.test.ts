@@ -190,7 +190,7 @@ describe("公共材料准备与 Wiki 模块调度", () => {
     expect(snapshots.every((items) => items.length === 0)).toBe(true)
   })
 
-  it("按上次进度续跑，忽略全库版本变化并读取未完成批次的最新文件", async () => {
+  it("续跑时已完成页面变化只刷新关联，未完成批次读取最新文件", async () => {
     await twoModules()
     const controller = new AbortController()
     await runWikiReview(project.path, config, controller.signal, (progress) => {
@@ -207,10 +207,11 @@ describe("公共材料准备与 Wiki 模块调度", () => {
     const progress: { completed: number; total: number; detail: string }[] = []
     const resumed = await runWikiReview(project.path, config, undefined, (value) => progress.push(value))
     expect(resumed.status).toBe("complete")
-    expect(recalledPaths()).toEqual([b])
-    expect(progress[0].completed).toBe(1)
+    expect(recalledPaths()).toEqual([a, b])
+    expect(progress[0].completed).toBe(0)
+    expect(streamChat).toHaveBeenCalledTimes(2)
     expect(progress[progress.length - 1]?.completed).toBe(2)
-    const request = vi.mocked(retrieveEvidence).mock.calls[0][0]
+    const request = vi.mocked(retrieveEvidence).mock.calls[1][0]
     expect(request.targets[0].text).toContain("当前实际文件中的新事实。")
   })
 
@@ -339,14 +340,15 @@ describe("公共材料准备与 Wiki 模块调度", () => {
     expect(streamChat).not.toHaveBeenCalled()
   })
 
-  it("新增其他模块的页面只增加待执行批次，不重查已有完成批次", async () => {
+  it("新增其他模块的页面时旧模块仅刷新关联，未命中候选不调用模型", async () => {
     await twoModules()
     expect((await runWikiReview(project.path, config)).status).toBe("complete")
     const c = "wiki/concepts/c.md"
     await writeFileRaw(`${project.path}/${c}`, page("页面C", "新加入的实际文件。", "unclassified"))
     vi.mocked(retrieveEvidence).mockClear(); vi.mocked(streamChat).mockClear()
     expect((await runWikiReview(project.path, config)).status).toBe("complete")
-    expect(recalledPaths()).toEqual([c])
+    expect(recalledPaths()).toEqual([a, b, c])
+    expect(streamChat).toHaveBeenCalledTimes(2)
   })
 
   it("检查点仅保存批次进度与事项，不写入模型配置或密钥", async () => {
@@ -618,4 +620,43 @@ describe("公共材料准备与 Wiki 模块调度", () => {
     expect(streamChat).toHaveBeenCalledTimes(calls)
     expect(compareAndWriteFile).toHaveBeenCalledTimes(2)
   })
+})
+
+it("模块内关联支持双向建议、按方向排除已有链接，证据变化只重跑关联", async () => {
+  await writeFileRaw(`${project.path}/${a}`, page("页面A", "根开关开启。\n[[b|对照]]"))
+  await writeFileRaw(`${project.path}/${b}`, page("页面B", "远端仍为字符串。"))
+  vi.mocked(streamChat).mockImplementation(async (_, messages, callbacks) => {
+    const input = JSON.parse(String(messages[1].content))
+    const evidence = [{ id: input.materials[0].id, quote: "根开关开启。" }, { id: input.materials[1].id, quote: "远端仍为字符串。" }]
+    const issue = { type: "suggestion", subtype: "缺失知识关联", title: "排查对照", description: "说明不同原因", evidence }
+    callbacks.onToken(JSON.stringify({ issues: input.task === "知识关联与旧页影响分析"
+      ? [issue, { ...issue, evidence: [...evidence].reverse() }, { ...issue, subtype: "知识边界补充" }] : [] }))
+    callbacks.onDone()
+  })
+  const initial = await runWikiReview(project.path, config)
+  expect(initial.status).toBe("complete")
+  expect(initial.items).toMatchObject([{ subtype: "缺失知识关联", affectedPages: [b, a] }, { subtype: "知识边界补充", affectedPages: [a, b] }])
+  expect(compareAndWriteFile).not.toHaveBeenCalled()
+  vi.mocked(streamChat).mockClear()
+  await runWikiReview(project.path, config)
+  expect(streamChat).not.toHaveBeenCalled()
+  await writeFileRaw(`${project.path}/${b}`, page("页面B", "远端仍为字符串。\n[[a]]"))
+  const changed = await runWikiReview(project.path, config)
+  expect(changed.items).toMatchObject([{ subtype: "知识边界补充" }])
+  expect(streamChat).toHaveBeenCalledTimes(1)
+})
+
+it("关联建议只有单方证据时单独跳过，不阻断检查或自动修复", async () => {
+  await writeFileRaw(`${project.path}/${a}`, page("页面A", "条件。"))
+  await writeFileRaw(`${project.path}/${b}`, page("页面B", "结果。"))
+  vi.mocked(streamChat).mockImplementation(async (_, messages, callbacks) => {
+    const input = JSON.parse(String(messages[1].content))
+    callbacks.onToken(JSON.stringify({ issues: input.task === "知识关联与旧页影响分析"
+      ? [{ type: "suggestion", subtype: "缺失知识关联", title: "关联", description: "参考", evidence: [{ id: input.materials[0].id, quote: "条件。" }] }] : [] }))
+    callbacks.onDone()
+  })
+  const report = await runWikiReview(project.path, config)
+  expect(report.status).toBe("complete")
+  expect(report.items).toEqual([])
+  expect(compareAndWriteFile).not.toHaveBeenCalled()
 })

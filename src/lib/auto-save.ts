@@ -50,7 +50,7 @@ export async function flushAndSuspendAutoSave(): Promise<void> {
     saveLintState(projectPath, lint),
     saveChatPreferences(projectPath, {
       useWebSearch: chat.useWebSearch,
-      useAnyTxtSearch: chat.useAnyTxtSearch,
+      useCodeSearch: chat.useCodeSearch,
       agentMode: chat.agentMode,
       retrievalMode: chat.retrievalMode,
       selectedSkills: chat.selectedSkills,
@@ -126,7 +126,7 @@ export function setupAutoSave(): void {
         Promise.allSettled([
           saveChatPreferences(projectPath, {
             useWebSearch: state.useWebSearch,
-            useAnyTxtSearch: state.useAnyTxtSearch,
+            useCodeSearch: state.useCodeSearch,
             agentMode: state.agentMode,
             retrievalMode: state.retrievalMode,
             selectedSkills: state.selectedSkills,

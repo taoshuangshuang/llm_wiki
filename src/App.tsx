@@ -608,7 +608,7 @@ function App() {
         const savedChatPreferences = await loadChatPreferences(proj.path)
         useChatStore.getState().setMaxHistoryMessages(await loadHistoryMessageLimit())
         useChatStore.getState().setUseWebSearch(savedChatPreferences.useWebSearch)
-        useChatStore.getState().setUseAnyTxtSearch(savedChatPreferences.useAnyTxtSearch)
+        useChatStore.getState().setUseCodeSearch(savedChatPreferences.useCodeSearch)
         useChatStore.getState().setAgentMode(savedChatPreferences.agentMode)
         useChatStore.getState().setRetrievalMode(savedChatPreferences.retrievalMode)
         useChatStore.getState().setDisabledSkills(savedChatPreferences.disabledSkills)

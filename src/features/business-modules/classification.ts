@@ -1,12 +1,11 @@
-import { commitIngestPage, contentRevision } from "@/lib/ingest-run"
-import { readFile, writeFile } from "@/commands/fs"
+import { readFile, compareAndWriteFile } from "@/commands/fs"
 import { parseFrontmatter } from "@/lib/frontmatter"
 import { streamChat } from "@/lib/llm-client"
 import { supportsStrictJsonSchema, type StructuredOutputSchema } from "@/lib/llm-providers"
 import type { LlmConfig } from "@/stores/wiki-store"
 import { normalizePath } from "@/lib/path-utils"
 import { parseModuleCatalog, normalizeModuleIds, UNCLASSIFIED_ID, type ModuleCatalog } from "./catalog"
-import { replaceModuleTags } from "./page-tags"
+import { replaceModuleTags, readTaggedModuleIds } from "./page-tags"
 import { DEFAULT_INGEST_PROMPTS, renderIngestPromptTemplate } from "@/lib/ingest-prompts"
 import { resolveIngestReasoning } from "@/lib/reasoning-capabilities"
 import { withLlmStage } from "@/lib/llm-observer"
@@ -87,6 +86,7 @@ export async function createModuleTagWriter(
   projectPath: string, config: LlmConfig, signal?: AbortSignal,
   classificationPolicy: string = DEFAULT_INGEST_PROMPTS.classification,
   classificationTemplate: string = DEFAULT_INGEST_PROMPTS.classificationTemplate,
+  preserveValidTags = false,
 ): Promise<ModuleTagWriter> {
   let catalog: ModuleCatalog | null
   let configurationWarning = ""
@@ -103,6 +103,13 @@ export async function createModuleTagWriter(
   const enabledCatalog = catalog
   return Object.assign(async (content: string) => {
     signal?.throwIfAborted()
+    if (preserveValidTags) {
+      if (configurationWarning) return { content, warnings: [configurationWarning] }
+      const existing = readTaggedModuleIds(content)
+      if (existing.length && existing.every(id => id !== UNCLASSIFIED_ID && enabledCatalog.byId.has(id))) {
+        return { content, warnings: [] }
+      }
+    }
     let ids = [UNCLASSIFIED_ID]
     const warnings: string[] = configurationWarning ? [configurationWarning] : []
     if (!configurationWarning) {
@@ -119,16 +126,15 @@ export async function createModuleTagWriter(
   }, { enabled: true })
 }
 
-/** 缓存命中也基于现有最终正文重分类，保留原正文和未改动源文档的缓存。 */
+/** 缓存命中只补缺失、未分类或失效的标签，分类维护不挂到首个子块的正文版本上。 */
 export async function refreshCachedModuleTags(
   projectPath: string, paths: readonly string[], config: LlmConfig,
   signal?: AbortSignal, onFileWritten?: (path: string) => void,
   classificationPolicy: string = DEFAULT_INGEST_PROMPTS.classification,
   classificationTemplate: string = DEFAULT_INGEST_PROMPTS.classificationTemplate,
   runCommit: <T>(operation: () => Promise<T>) => Promise<T> = (operation) => withProjectLock(projectPath, operation),
-  runId?: string,
 ): Promise<{ updated: number; warnings: string[] }> {
-  const classify = await createModuleTagWriter(projectPath, config, signal, classificationPolicy, classificationTemplate)
+  const classify = await createModuleTagWriter(projectPath, config, signal, classificationPolicy, classificationTemplate, true)
   if (!classify.enabled) return { updated: 0, warnings: [] }
   const warnings: string[] = []
   let updated = 0
@@ -149,8 +155,7 @@ export async function refreshCachedModuleTags(
       await runCommit(async () => {
         signal?.throwIfAborted()
         await assertIngestSnapshotsUnchanged(root, new Map([[path, previous]]))
-        if (runId) await commitIngestPage(projectPath, runId, path, previous, result.content, `maintenance-modules-${(await contentRevision(result.content)).slice(7)}`, "maintenance")
-        else await writeFile(fullPath, result.content)
+        await compareAndWriteFile(projectPath, path, previous, result.content)
         updated++
         onFileWritten?.(path)
       })

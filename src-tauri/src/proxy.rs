@@ -127,12 +127,15 @@ fn apply_proxy_env_with_exceptions(config: &ProxyConfig, exceptions: Option<Stri
 
     std::env::set_var("HTTP_PROXY", url);
     std::env::set_var("HTTPS_PROXY", url);
-    if config.bypass_local {
-        std::env::set_var("NO_PROXY", DEFAULT_BYPASS_LIST);
-    } else {
-        // Bypass off — clear NO_PROXY so a previously-set value
-        // doesn't leak through.
-        std::env::remove_var("NO_PROXY");
+    // 启用代理时也必须叠加系统例外：`ExceptionsList` 是 OS 级路由策略
+    // （浏览器同样遵守），内网域名（如 `*.yyrd.com`）只能直连，否则会被
+    // 送进外部代理并在 TLS 阶段失败。`bypass_local` 只决定是否再叠加
+    // 回环 / RFC1918 白名单，不决定是否保留系统例外。
+    let no_proxy = merge_no_proxy(config.bypass_local, exceptions.as_deref());
+    match no_proxy {
+        Some(value) => std::env::set_var("NO_PROXY", value),
+        // 没有任何例外时清掉旧值，避免上一次的配置泄漏。
+        None => std::env::remove_var("NO_PROXY"),
     }
     format!(
         "enabled ({}, bypass_local={}, accept_invalid_certs={})",
@@ -142,6 +145,46 @@ fn apply_proxy_env_with_exceptions(config: &ProxyConfig, exceptions: Option<Stri
     )
 }
 
+/// 合并 `DEFAULT_BYPASS_LIST`（可选）与系统代理例外，逗号拼接。
+/// 顺序固定为「内置白名单在前、系统例外在后」，按大小写不敏感去重，
+/// 保证同一主机只出现一次。返回 `None` 表示不应设置 NO_PROXY。
+fn merge_no_proxy(include_bypass_local: bool, exceptions: Option<&str>) -> Option<String> {
+    let mut entries: Vec<String> = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
+    if include_bypass_local {
+        for entry in DEFAULT_BYPASS_LIST.split(',') {
+            push_no_proxy_entry(entry, &mut entries, &mut seen);
+        }
+    }
+    if let Some(exceptions) = exceptions {
+        for entry in exceptions.split(',') {
+            push_no_proxy_entry(entry, &mut entries, &mut seen);
+        }
+    }
+    (!entries.is_empty()).then(|| entries.join(","))
+}
+
+fn push_no_proxy_entry(entry: &str, entries: &mut Vec<String>, seen: &mut Vec<String>) {
+    let entry = entry.trim();
+    if entry.is_empty() {
+        return;
+    }
+    let key = entry.to_ascii_lowercase();
+    if seen.contains(&key) {
+        return;
+    }
+    seen.push(key);
+    entries.push(entry.to_string());
+}
+
+/// 从 macOS 系统代理设置读出 `ExceptionsList`，转成 reqwest 可用的
+/// NO_PROXY 片段。
+///
+/// 注意：reqwest 的 NO_PROXY 只认主机名、IP、CIDR 与 `*.suffix`，不支持
+/// 任意位置的通配。`*yyrd*`、`*yonyou*` 这类条目会被有意丢弃——伪造一个
+/// 看似等价的映射（例如退化成 `yyrd`）会让匹配范围失控，宁可让用户在主
+/// 机级设置里补一条 `*.yyrd.com` 这样合法的后缀。丢弃是有损的，所以这里
+/// 明确记录，而不是悄悄回退。
 #[cfg(target_os = "macos")]
 fn system_proxy_exceptions() -> Option<String> {
     use system_configuration::{
@@ -345,9 +388,61 @@ mod tests {
                 bypass_local: false,
                 accept_invalid_certs: false,
             });
-            // The stale value must be cleared so the user's intent
-            // (everything goes through the proxy) is honored.
+            // Without system exceptions and without bypassLocal there
+            // is nothing to bypass; the stale value must be cleared so
+            // everything goes through the proxy.
             assert!(std::env::var("NO_PROXY").is_err());
+        });
+    }
+
+    #[test]
+    fn enabled_proxy_merges_system_exceptions() {
+        isolated(|| {
+            apply_proxy_env_with_exceptions(
+                &ProxyConfig {
+                    enabled: true,
+                    url: "http://127.0.0.1:7890".into(),
+                    bypass_local: true,
+                    accept_invalid_certs: false,
+                },
+                Some("*.yyrd.com,localhost,127.0.0.1".into()),
+            );
+            assert_eq!(
+                std::env::var("HTTP_PROXY").unwrap(),
+                "http://127.0.0.1:7890"
+            );
+            assert_eq!(
+                std::env::var("HTTPS_PROXY").unwrap(),
+                "http://127.0.0.1:7890"
+            );
+            let no_proxy = std::env::var("NO_PROXY").unwrap();
+            let entries: Vec<&str> = no_proxy.split(',').collect();
+            // 内网域名必须直连；这是本次修复的核心。
+            assert!(entries.contains(&"*.yyrd.com"), "{no_proxy}");
+            assert!(entries.contains(&"localhost"), "{no_proxy}");
+            assert!(entries.contains(&"192.168.0.0/16"), "{no_proxy}");
+            // 系统例外里的 localhost 与内置白名单重复，只应保留一份。
+            assert_eq!(
+                entries.iter().filter(|entry| **entry == "localhost").count(),
+                1,
+                "{no_proxy}"
+            );
+        });
+    }
+
+    #[test]
+    fn enabled_proxy_without_bypass_still_keeps_system_exceptions() {
+        isolated(|| {
+            apply_proxy_env_with_exceptions(
+                &ProxyConfig {
+                    enabled: true,
+                    url: "http://127.0.0.1:7890".into(),
+                    bypass_local: false,
+                    accept_invalid_certs: false,
+                },
+                Some("*.yyrd.com".into()),
+            );
+            assert_eq!(std::env::var("NO_PROXY").unwrap(), "*.yyrd.com");
         });
     }
 

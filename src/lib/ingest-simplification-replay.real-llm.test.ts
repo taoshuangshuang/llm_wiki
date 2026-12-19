@@ -46,7 +46,7 @@ async function nativeCall(request: object): Promise<unknown> {
 
 async function retrievalConfig(projectPath: string) {
   const read = async (file: string): Promise<Record<string, boolean>> => JSON.parse(await fs.readFile(file, "utf8").catch((error: NodeJS.ErrnoException) => { if (error.code === "ENOENT") return "{}"; throw error }))
-  const defaults = { title: true, keyword: true, vector: true, indexPage: true, graph: false, ...await read(path.join(path.dirname(configPath!), "retrieval-defaults.json")) }
+  const defaults = { title: true, keyword: true, vector: false, indexPage: true, graph: false, ...await read(path.join(path.dirname(configPath!), "retrieval-defaults.json")) }
   const overrides = await read(`${projectPath}/.llm-wiki/retrieval.json`)
   return { defaults, overrides, effective: { ...defaults, ...overrides } }
 }

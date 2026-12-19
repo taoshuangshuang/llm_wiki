@@ -1,5 +1,5 @@
+import type { IngestRunSummary } from "./ingest-history-summary"
 import type { ReviewItem } from "@/stores/review-store"
-import type { IngestRun } from "./ingest-run"
 
 export type ReviewImportance = "important" | "optional"
 
@@ -14,7 +14,7 @@ export function needsReviewAttention(item: ReviewItem): boolean {
 }
 
 /** 重要检查已完成时，非重要检查失败只保留提示，不把导入归为需审阅。 */
-export function hasOnlyOptionalReviewFailures(run: IngestRun): boolean {
+export function hasOnlyOptionalReviewFailures(run: IngestRunSummary): boolean {
   const review = run.review
   if (!review || review.historical || review.revision !== run.revision) return false
   const batches = review.batches?.length ? review.batches : [{ retrieval: review.retrieval, checks: review.knowledgeChecks ?? {} }]
@@ -28,7 +28,7 @@ export function hasOnlyOptionalReviewFailures(run: IngestRun): boolean {
     const combined = Object.keys(batch.checks).some((id) => id === "existing-knowledge" || id.startsWith("existing-knowledge:segment-"))
     return combined ? completed("existing-knowledge") : completed("existing-conflict") && completed("duplicate")
   })
-  const optionalFailed = batches.some((batch) => Object.entries(batch.checks).some(([id, check]) => /^(missing-page|suggestion)(:|$)/.test(id) && check.status === "incomplete"))
+  const optionalFailed = batches.some((batch) => Object.entries(batch.checks).some(([id, check]) => /^(missing-page|suggestion|relations)(:|$)/.test(id) && check.status === "incomplete"))
   const incomplete = Object.entries(review.steps).filter(([, step]) => step.status === "incomplete")
   return incomplete.length === 1 && ["knowledge", "supplement"].includes(incomplete[0][0]) &&
     ["format", "content"].every((id) => ["complete", "not-applicable"].includes(review.steps[id]?.status)) &&

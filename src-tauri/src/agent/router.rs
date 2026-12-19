@@ -24,7 +24,6 @@ pub struct RouterDecision {
     // available.
     pub should_search_wiki: bool,
     pub should_hint_web: bool,
-    pub should_hint_anytxt: bool,
     pub should_include_sources: bool,
     pub rationale: String,
 }
@@ -93,7 +92,6 @@ pub fn route_query(message: &str, mode: AgentMode, tools: &AgentToolOptions) -> 
         intent,
         should_search_wiki,
         should_hint_web: tools.web,
-        should_hint_anytxt: tools.anytxt,
         should_include_sources: explicit_raw || matches!(mode, AgentMode::Deep),
         rationale: match intent {
             QueryIntent::NeedsExternalSearch => {
@@ -134,7 +132,7 @@ mod tests {
             &AgentToolOptions {
                 wiki: true,
                 web: true,
-                anytxt: false,
+                code: false,
             },
         );
         assert_eq!(decision.intent, QueryIntent::NeedsExternalSearch);

@@ -21,7 +21,7 @@ import { normalizeReviewTitle } from "@/lib/review-utils"
 import { hasUsableLlm } from "@/lib/has-usable-llm"
 import { getTaskLlmConfig } from "@/lib/llm-task-routing"
 import { parseFrontmatter } from "@/lib/frontmatter"
-import { extractJsonObject } from "./llm-json"
+import { extractJsonObject, strictJsonObject } from "./llm-json"
 
 export { extractJsonObject } from "./llm-json"
 
@@ -191,13 +191,19 @@ async function judgeBatch(
         onToken: (token) => {
           raw += token
         },
-        onDone: () => {},
+        onDone: (completion) => { if (completion?.truncated) hadError = true },
         onError: (err) => {
           hadError = true
           console.warn("[Sweep Reviews] LLM error:", err.message)
         },
       },
       signal,
+      {
+        structuredOutput: {
+          name: "resolved_review_items",
+          schema: strictJsonObject({ resolved: { type: "array", items: { type: "string" } } }),
+        },
+      },
     )
   } catch (err) {
     console.warn("[Sweep Reviews] LLM call failed:", err)

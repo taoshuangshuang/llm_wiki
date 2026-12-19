@@ -1,3 +1,4 @@
+import { strictJsonObject } from "./llm-json"
 import { streamChat } from "@/lib/llm-client"
 import type { ReviewConversationContext } from "@/stores/chat-store"
 import type { LlmConfig } from "@/stores/wiki-store"
@@ -31,7 +32,19 @@ export async function generateReviewQuestions(
     onToken: (token) => { output += token },
     onDone: (completion) => { if (completion?.truncated) failure = new Error("Incomplete review choices") },
     onError: (error) => { failure = error },
-  }, signal, { temperature: 0.1, reasoning: { mode: "off" } })
+  }, signal, {
+    temperature: 0.1,
+    reasoning: { mode: "off" },
+    structuredOutput: {
+      name: "review_conversation_questions",
+      schema: strictJsonObject({
+        questions: { type: "array", items: strictJsonObject({
+          question: { type: "string" },
+          options: { type: "array", items: { type: "string" } },
+        }) },
+      }),
+    },
+  })
   signal.throwIfAborted()
   if (failure) throw failure
   return parseReviewQuestions(output)
@@ -60,9 +73,4 @@ export function parseReviewQuestions(output: string): ReviewQuestion[] {
     questions.push({ question, options })
   }
   return questions
-}
-
-/** 将用户主动选择的结论及处理要求送入会话，明确结论直接用于页面修正。 */
-export function reviewChoiceMessage(questions: ReviewQuestion[], answers: Record<number, string>, introduction: string): string {
-  return [introduction, ...questions.map((question, index) => `${index + 1}. ${question.question}\n${answers[index]}`)].join("\n\n")
 }

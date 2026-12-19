@@ -179,6 +179,34 @@ describe("项目级入库提示词", () => {
     expect((await loadProjectIngestPrompts(project.path)).analysis).toBe("增加证据与版本边界检查。")
   })
 
+  it("旧默认审阅规则读取时升级为当前版本，用户改写的文件原样保留", async () => {
+    project = await createTempProject("ingest-prompts-upgrade")
+    // 升级前落盘的默认原文（内容哈希已登记），读取时应切换到新版规则，但磁盘文件不动。
+    const legacyReview = [
+      "# 待审查事项筛选规则",
+      "",
+      "只报告有材料依据、值得人工判断的问题，遵守当前任务指定的结果协议：",
+      "- 知识补充建议统一为 suggestion，只报告直接影响当前主题理解或使用、已有材料无法回答的重要问题。缺页与待研究描述的是同一未知时合并一条。",
+      "- 不因缺源码验证、未提供返回字段、版本范围或每个关联概念缺独立页而例行生成待办。已有章节能承载时不强求建页。",
+      "- 页面已明确标为未知、规划、待验证，且没有新的关键影响证据时，不再报告。",
+      "- 来源本来有而转换丢失，归内容校验，不再报补充建议。",
+      "- 冲突：同一对象、版本和条件下无法同时成立的主张，需双方证据；差异已解释不重复报告，不自动裁定事实。",
+      "- 实质重复：按整页或局部范围整理，保留独有内容、来源与有效引用；同时存在事实分歧时只报冲突。",
+      "不为凑数量制造事项。修复成功仅保存处理记录；修复失败与冲突交人工，知识补充建议供人工按需决定。",
+      "",
+      "优先保留 1–5 条高价值事项；重复必须提供至少两个页面的实质正文证据，仅名称相似不足以判定。没有值得审查的内容时返回空 issues 数组。",
+      "",
+    ].join("\n")
+    await writeFileRaw(`${project.path}/prompts/03-02-待审查事项筛选规则.md`, legacyReview)
+    expect((await loadProjectIngestPrompts(project.path)).review).toBe(DEFAULT_INGEST_PROMPTS.review)
+    expect(await readFileRaw(`${project.path}/prompts/03-02-待审查事项筛选规则.md`)).toBe(legacyReview)
+
+    // 展开编辑过的内容不命中旧默认哈希，视为用户配置，不能被静默替换。
+    const customReview = "只报告有正文依据的事实冲突。"
+    await writeFileRaw(`${project.path}/prompts/03-02-待审查事项筛选规则.md`, customReview)
+    expect((await loadProjectIngestPrompts(project.path)).review).toBe(customReview)
+  })
+
   it("模板单次展开上下文，保留来源中的占位符与特殊字符", () => {
     const template = "{{#schema}}\nSchema:\n{{schema}}\n{{/schema}}\n{{source}}\n{{optional}}"
     expect(renderIngestPromptTemplate(template, {

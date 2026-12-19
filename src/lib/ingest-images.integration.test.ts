@@ -28,6 +28,7 @@ vi.mock("./ingest-acceptance", () => ({
 }))
 
 import { autoIngest } from "./ingest"
+import { listIngestDocuments } from "./ingest-document"
 import { captionMarkdownImages } from "./image-caption-pipeline"
 import { streamChat } from "./llm-client"
 import { buildImageMarkdownSection, extractAndSaveSourceImages } from "./extract-source-images"
@@ -67,9 +68,54 @@ beforeEach(async () => {
   })
 })
 
-afterEach(async () => { await project.cleanup() })
+afterEach(async () => {
+  vi.mocked(captionMarkdownImages).mockReset()
+  await project.cleanup()
+})
 
 describe("移除来源摘要后的配图契约", () => {
+  it("同一 PDF 重试时复用原分块和图注，只生成未完成的子块", async () => {
+    const source = `${project.path}/raw/sources/source.pdf`
+    await writeFileRaw(source, [
+      "## Page 1", "First page prose. ".repeat(740),
+      "## Page 2", "Second page prose. ".repeat(740),
+    ].join("\n\n"))
+    const config = { ...useWikiStore.getState().llmConfig, model: "test", apiKey: "test", maxContextSize: 128000 }
+    const caption = vi.mocked(captionMarkdownImages)
+    caption.mockImplementationOnce(async (_path, text) => ({
+      enrichedMarkdown: text.replace("![](", "![原始图注]("), freshCaptions: 1, cachedCaptions: 0, failed: 0,
+    })).mockImplementationOnce(async (_path, text) => ({
+      enrichedMarkdown: text.replace("![](", "![重试生成的不同图注]("), freshCaptions: 1, cachedCaptions: 0, failed: 0,
+    }))
+    const model = vi.mocked(streamChat)
+    const respond = model.getMockImplementation()!
+    let failSecondChunk = true
+    model.mockImplementation(async (...args) => {
+      const [, messages, callbacks] = args
+      if (failSecondChunk && isGenerationPrompt(String(messages[0].content)) && JSON.stringify(messages).includes("Second page prose.")) {
+        callbacks.onError?.(new Error("模拟第二块生成失败"))
+        return
+      }
+      await respond(...args)
+    })
+
+    await expect(autoIngest(project.path, source, config)).rejects.toThrow("模拟第二块生成失败")
+    const [firstPlan] = await listIngestDocuments(project.path)
+    expect(firstPlan.chunks).toHaveLength(2)
+    expect(firstPlan.chunks[1].main).toContain("原始图注")
+    failSecondChunk = false
+    model.mockClear()
+
+    await autoIngest(project.path, source, config)
+
+    const plans = await listIngestDocuments(project.path)
+    expect(plans.map((plan) => plan.documentRunId)).toEqual([firstPlan.documentRunId])
+    expect(caption).toHaveBeenCalledTimes(1)
+    const generationInputs = model.mock.calls.filter(([, messages]) => isGenerationPrompt(String(messages[0].content)))
+    expect(generationInputs).toHaveLength(1)
+    expect(JSON.stringify(generationInputs[0][1])).toContain("原始图注")
+  })
+
   it("PDF 已定位的图片随对应正文分块，已有引用只保留一次", async () => {
     const source = `${project.path}/raw/sources/source.pdf`
     const firstImage = "media/source/first.png"
@@ -149,6 +195,7 @@ describe("移除来源摘要后的配图契约", () => {
     const config = { ...useWikiStore.getState().llmConfig, model: "test", apiKey: "test", maxContextSize: 128000 }
     const source = `${project.path}/raw/sources/source.md`
     selectedImage = "![相关架构图](../media/source/diagram.png)"
+    await writeFileRaw(`${project.path}/wiki/media/source/diagram.png`, "原图资源")
     await autoIngest(project.path, source, config)
     const first = await readFileRaw(`${project.path}/${pagePath}`)
     expect(first).toContain("../media/source/diagram.png")
@@ -161,6 +208,24 @@ describe("移除来源摘要后的配图契约", () => {
     expect(generationCalls).toBe(1)
     expect(await readFileRaw(`${project.path}/${pagePath}`)).toBe(first)
 
+  })
+  it("将来源站内链接展开，落盘时去掉新增的失效图片引用", async () => {
+    const config = { ...useWikiStore.getState().llmConfig, model: "test", apiKey: "test", maxContextSize: 128000 }
+    const source = `${project.path}/raw/sources/source.md`
+    const sourceText = "---\nsourceConfluenceUrl: https://wiki.example.com/pages/viewpage.action?pageId=1\n---\nArchitecture and component relationships. [配置](/pages/viewpage.action?pageId=2#section)\n"
+    await writeFileRaw(source, sourceText)
+    selectedImage = "![流程图](media/imeta/missing.png)\n\n`![示例](media/imeta/example.png)`"
+
+    await autoIngest(project.path, source, config)
+
+    const generated = await readFileRaw(`${project.path}/${pagePath}`)
+    expect(generated).toContain("流程图")
+    expect(generated).not.toContain("media/imeta/missing.png")
+    expect(generated).toContain("`![示例](media/imeta/example.png)`")
+    expect(vi.mocked(streamChat).mock.calls.some(([, messages]) =>
+      JSON.stringify(messages).includes("https://wiki.example.com/pages/viewpage.action?pageId=2#section"),
+    )).toBe(true)
+    expect(await readFileRaw(source)).toBe(sourceText)
   })
   it("QuerySchema 类长文提取多张图片，首导不追加，缓存复导仅清理可确认的旧配图区", async () => {
     const config = { ...useWikiStore.getState().llmConfig, model: "test", apiKey: "test", maxContextSize: 128000 }

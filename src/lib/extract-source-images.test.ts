@@ -43,6 +43,12 @@ describe("findLocalMarkdownImageRefs", () => {
 `)
     expect(refs).toEqual([])
   })
+
+  it("uses only the local path of an exported Confluence image", () => {
+    expect(findLocalMarkdownImageRefs(
+      "![流程图](./assets/process.png?pageId=261980201#figure)\n![文件名](./assets/a%3Fb.png)",
+    )).toEqual(["./assets/process.png", "./assets/a?b.png"])
+  })
 })
 
 describe("extractAndSaveSourceImages", () => {

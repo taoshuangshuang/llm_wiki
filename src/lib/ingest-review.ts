@@ -1,3 +1,5 @@
+import { isIngestKnowledgePath } from "./ingest-knowledge-path"
+import { checkKnowledgeRelations } from "./review-checks/relations"
 import { inspectWikiReferences } from "./wiki-reference-maintenance"
 /** 统一后台审阅：内部检查只返回证据化事项，由一次持久化提交发布。 */
 import { fileExists, listDirectory, readFile } from "@/commands/fs"
@@ -145,8 +147,10 @@ export async function runIngestReview(projectPath: string, runId: string, config
         diagnostics.event("review-start", { executionId, revision: run.revision, steps: run.review?.steps })
         try { await executeIngestReview(projectPath, runId, diagnostics.config, controller.signal, executionId, diagnostics) }
         finally {
-          try { await diagnostics.save("review-result.json", await loadIngestRun(projectPath, runId)) }
-          catch (error) { diagnostics.event("review-result-unavailable", { error: String(error) }) }
+          if (diagnostics.process.detailed) {
+            try { await diagnostics.save("review-result.json", await loadIngestRun(projectPath, runId)) }
+            catch (error) { diagnostics.event("review-result-unavailable", { error: String(error) }) }
+          }
         }
       })
       await Promise.race([execution, aborted])
@@ -174,6 +178,7 @@ async function executeIngestReview(projectPath: string, runId: string, config: L
     return {
       request: async (url, body) => { await observation?.request(url, body) },
       httpStatus: (status) => { observation?.httpStatus(status) },
+      structuredOutputFallback: observation?.structuredOutputFallback,
       rawResponse: (text) => { observation?.rawResponse(text) },
       token: (text) => { statistics.outputChars += text.length; observation?.token(text) },
       done: (completion) => { if (completion?.truncated) statistics.failedRequests++; observation?.done(completion) },
@@ -184,14 +189,19 @@ async function executeIngestReview(projectPath: string, runId: string, config: L
   let run = await loadIngestRun(projectPath, runId)
   // 取得共享执行位后再读取本轮正文；排队期间可能有其他子块更新同一页。
   const retry = run.reviewRetry
-  const retrySnapshot = !retry ? undefined : await withProjectLock(projectPath, async () => {
+  // 缓存恢复没有手动重试标记。原始覆盖检查结束后，继续审阅时同样核对磁盘版本。
+  const resume = run.review?.steps.content?.status === "complete" || run.review?.steps.content?.status === "not-applicable"
+  const retrySnapshot = !retry && !resume ? undefined : await withProjectLock(projectPath, async () => {
     const pages: Record<string, string> = {}
-    for (const path of new Set([...Object.keys(run.pages), ...Object.keys(run.review?.currentPages ?? {}), ...retry.paths])) {
+    for (const path of new Set([...Object.keys(run.pages), ...Object.keys(run.review?.currentPages ?? {}), ...(retry?.paths ?? [])])) {
       pages[path] = await readFile(`${projectPath}/${path}`)
     }
-    const changed = Object.entries(pages).some(([path, text]) => text !== (run.review?.currentPages?.[path] ?? run.pages[path]?.after))
+    // 同一任务有新提交时，原修复快照已被取代，应以最新提交为基准。
+    const baseline = run.review?.revision === run.revision ? run.review.currentPages : undefined
+    const changed = Object.entries(pages).some(([path, text]) => text !== (baseline?.[path] ?? run.pages[path]?.after))
+    if (!retry && !changed) return undefined
     const staleEvidence = Boolean(run.review) && !await hasCurrentReviewEvidence(projectPath, run)
-    return { pages, changed, staleEvidence, all: retry.all, previousError: retry.previousError }
+    return { pages, changed, staleEvidence, all: retry?.all, previousError: retry?.previousError ?? run.reviewError }
   })
   const repairedPages = retrySnapshot?.changed && run.autoRepair ? await recoverReviewRepair(projectPath, runId) : undefined
   const source = await readIngestRunSource(projectPath, runId)
@@ -200,7 +210,8 @@ async function executeIngestReview(projectPath: string, runId: string, config: L
   let materials: Material[] = []
   const rules = { schema, purpose, system: MODEL_RULES, background: prompts.backgroundReview, filter: prompts.review, content: prompts.acceptance }
   const { apiKey: _key, ...modelConfig } = config
-  const rulesRevision = await contentRevision(JSON.stringify({ engineVersion: 18, ...rules, modelConfig, outputLanguage: useWikiStore.getState().outputLanguage }))
+  // 冲突复核改为“仅在原文明确写出时比对版本和条件”，引擎版本递增使旧结论重新检查。
+  const rulesRevision = await contentRevision(JSON.stringify({ engineVersion: 20, ...rules, modelConfig, outputLanguage: useWikiStore.getState().outputLanguage }))
   const corpusIdentity = await reviewCorpusIdentity(projectPath)
   signal?.throwIfAborted()
   await updateIngestRun(projectPath, runId, (state) => {
@@ -387,6 +398,25 @@ async function executeIngestReview(projectPath: string, runId: string, config: L
   })
 }
 
+/** 归属核对未选中的旧页仍可能需要补充案例或适用条件。仅在关联阶段读取，避免污染覆盖和冲突判断。 */
+async function relationInputs(projectPath: string, run: IngestRun, inputs: Material[], signal?: AbortSignal): Promise<Material[]> {
+  const targets = new Set(inputs.filter(m => m.id.startsWith("after-")).map(m => m.path))
+  const included = new Set(inputs.map(m => m.path))
+  const result = [...inputs]
+  for (const event of run.events) {
+    if (!event.path || !targets.has(event.path)) continue
+    for (const path of event.candidates ?? []) {
+      signal?.throwIfAborted()
+      if (included.has(path) || !isIngestKnowledgePath(path) || path === "wiki/schema.md") continue
+      included.add(path)
+      if (!await fileExists(`${projectPath}/${path}`)) continue
+      const text = await readFile(`${projectPath}/${path}`)
+      result.push({ id: `candidate-${result.length}`, role: "related", path, text, revision: await contentRevision(text), startLine: 1, endLine: text.split("\n").length })
+    }
+  }
+  return result
+}
+
 /** 每批独立预算和检查点；失败批次本轮不自重试，后续批次仍会执行。 */
 async function executeKnowledgeBatches(
   projectPath: string, run: IngestRun, materials: Material[], config: LlmConfig,
@@ -403,7 +433,7 @@ async function executeKnowledgeBatches(
   const checks = stage === "knowledge" ? [{
     id: "existing-knowledge", types: ["contradiction", "duplicate"],
     task: "一次检查本次实际页面、原始来源及相关正文的关键事实冲突与实质重复。原始来源用于核对页面的事实、适用版本及条件。冲突保留双方证据，重复说明范围、独立用途和独有内容；有事实分歧时只报冲突，不通过去重决定事实取舍",
-  }] : [{ id: "suggestion", types: ["suggestion"], task: "一次核对必要的知识补充建议，合并缺页与研究的同一未知。只报直接影响当前主题理解或使用的重要未知；一般信息不全、缺源码验证、缺独立概念页不报。已标未知且无新关键影响证据不重复报告" }]
+  }] : [{ id: "relations", types: ["suggestion"], task: "知识关联与旧页影响分析" }, { id: "suggestion", types: ["suggestion"], task: "一次核对必要的知识补充建议，合并缺页与研究的同一未知。只报直接影响当前主题理解或使用的重要未知；一般信息不全、缺源码验证、缺独立概念页不报。已标未知且无新关键影响证据不重复报告" }]
 
   for (const batch of batches) {
     signal?.throwIfAborted()
@@ -435,7 +465,7 @@ async function executeKnowledgeBatches(
     await save()
     diagnostics.event("review-batch-start", { batchId: batch.batchId, index: batch.index, total: batches.length, pageRefs: batch.pageRefs, attempt: batch.attempts })
     try {
-      const retrieval = stage === "supplement" && batch.retrieval ? batch.retrieval : await retrieveReviewBatch(projectPath, run, batch, reusable, diagnostics.process, Math.max(40_000, Math.min(320_000, Math.floor((config.maxContextSize ?? 128_000) / 2))))
+      const retrieval = stage === "supplement" && reusable && batch.retrieval ? batch.retrieval : await retrieveReviewBatch(projectPath, run, batch, reusable, diagnostics.process, Math.max(40_000, Math.min(320_000, Math.floor((config.maxContextSize ?? 128_000) / 2))))
       signal?.throwIfAborted()
       // 证据变化会使消费它的模型结论失效；成功目标的检索断点仍保留。
       if (JSON.stringify(batch.retrieval?.evidence) !== JSON.stringify(retrieval.evidence)) batch.checks = {}
@@ -450,36 +480,43 @@ async function executeKnowledgeBatches(
           ...retrieval.evidence.map((entry) => ({ id: entry.id, path: entry.path, revision: entry.revision, text: entry.text, ...entry.range }))]
         const context = { projectPurpose: purpose, ...reviewRetrievalContext(retrieval) }
         // 小批次保持一次检查；超出容量时固定分段，每段都保存消费范围及独立结果。
-        const segments = reviewMaterialSegments(inputs, config.maxContextSize, prompts.backgroundReview.length + prompts.review.length + JSON.stringify(context).length)
-        for (const check of checks) for (const [index, segment] of segments.entries()) {
-          const checkId = segments.length === 1 ? check.id : `${check.id}:segment-${index + 1}`
-          if (batch.checks[checkId]?.status === "complete") continue
-          let items: ReviewItem[] = []
-          let error: string | undefined
-          try {
-            const checkOptions = {
-              llmConfig: config, task: `${check.task}。本次只允许 type=${check.types.join("|")}；检索范围有限，不宣称穷尽全库。`,
-              materials: segment, policy: `${prompts.backgroundReview}\n${prompts.review}`, signal, context,
-              outputLanguage: useWikiStore.getState().outputLanguage, processLog: diagnostics.process, checkId,
-              targetPaths: segment.filter((entry) => entry.id.startsWith("after-")).map((entry) => entry.path),
+        const policyLength = prompts.backgroundReview.length + prompts.review.length + JSON.stringify(context).length
+        for (const check of checks) {
+          const checkInputs = check.id === "relations" ? await relationInputs(projectPath, run, inputs, signal) : inputs
+          const segments = reviewMaterialSegments(checkInputs, config.maxContextSize, policyLength)
+          for (const [index, segment] of segments.entries()) {
+            const checkId = segments.length === 1 ? check.id : `${check.id}:segment-${index + 1}`
+            if (batch.checks[checkId]?.status === "complete") continue
+            let items: ReviewItem[] = []
+            let error: string | undefined
+            let note: string | undefined
+            try {
+              const checkOptions = {
+                llmConfig: config, task: `${check.task}。本次只允许 type=${check.types.join("|")}；检索范围有限，不宣称穷尽全库。`,
+                materials: segment, policy: `${prompts.backgroundReview}\n${prompts.review}`, signal, context,
+                outputLanguage: useWikiStore.getState().outputLanguage, processLog: diagnostics.process, checkId,
+                targetPaths: segment.filter((entry) => entry.id.startsWith("after-")).map((entry) => entry.path),
+              }
+              const result = stage === "knowledge"
+                ? await checkKnowledge({ ...checkOptions, criticalOnly: true, onScopeCheck: async (verdict, evidence, reason) => {
+                  await updateIngestRun(projectPath, run.runId, (state) => { if (state.review && state.reviewExecutionId === executionId) (state.review.scopeChecks ??= []).push({ verdict, evidence, reason }) })
+                } })
+                : check.id === "relations" ? await checkKnowledgeRelations(projectPath, checkOptions, Object.values(batch.checks).flatMap(saved => saved.items))
+                : await checkSupplements(checkOptions)
+              signal?.throwIfAborted()
+              if (check.id === "relations" && result.status === "complete") note = result.reason
+              const findings = result.issues
+              if (findings.some((issue) => !check.types.includes(issue.type))) throw new Error("审阅响应类型超出本次检查范围")
+              for (const issue of findings) items.push(await makeReview(run, { ...issue, critical: Boolean(issue.conflictReview) || undefined, options: [] }, check.id === "relations" ? JSON.stringify(issue.affectedPages) : `${issue.affectedPages.slice().sort().join("|")}\0${issue.evidence.map((entry) => entry.text).sort().join("|")}`))
+              if (result.status !== "complete") { error = result.reason ?? "知识检查未完成"; failures.push(`${checkId}：${error}`) }
+            } catch (failure) {
+              signal?.throwIfAborted()
+              error = failure instanceof Error ? failure.message : String(failure)
+              failures.push(`${checkId}：${error}`)
             }
-            const result = stage === "knowledge"
-              ? await checkKnowledge({ ...checkOptions, criticalOnly: true, onScopeCheck: async (verdict, evidence, reason) => {
-                await updateIngestRun(projectPath, run.runId, (state) => { if (state.review && state.reviewExecutionId === executionId) (state.review.scopeChecks ??= []).push({ verdict, evidence, reason }) })
-              } })
-              : await checkSupplements(checkOptions)
-            signal?.throwIfAborted()
-            const findings = result.issues
-            if (findings.some((issue) => !check.types.includes(issue.type))) throw new Error("审阅响应类型超出本次检查范围")
-            for (const issue of findings) items.push(await makeReview(run, { ...issue, critical: Boolean(issue.conflictReview) || undefined, options: [] }, `${issue.affectedPages.slice().sort().join("|")}\0${issue.evidence.map((entry) => entry.text).sort().join("|")}`))
-            if (result.status !== "complete") { error = result.reason ?? "知识检查未完成"; failures.push(`${checkId}：${error}`) }
-          } catch (failure) {
-            signal?.throwIfAborted()
-            error = failure instanceof Error ? failure.message : String(failure)
-            failures.push(`${checkId}：${error}`)
+            batch.checks[checkId] = { status: error ? "incomplete" : "complete", items, reason: error ?? note, materialRefs: segment.map(({ path, revision, startLine, endLine }) => ({ path, revision, startLine, endLine })) }
+            await save()
           }
-          batch.checks[checkId] = { status: error ? "incomplete" : "complete", items, reason: error, materialRefs: segment.map(({ path, revision, startLine, endLine }) => ({ path, revision, startLine, endLine })) }
-          await save()
         }
       }
       batch.status = failures.length ? "incomplete" : "complete"

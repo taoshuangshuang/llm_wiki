@@ -1,3 +1,4 @@
+import { insertRelationNote, type PendingRelation } from "./ingest-relations"
 /** 可靠入库业务日志：先持久化意图，再提交页面，重启后只核实和补登记。 */
 import { compareAndWriteFile, createDirectory, fileExists, readFile, writeFileAtomic } from "@/commands/fs"
 import { contentRevision } from "./content-revision"
@@ -6,6 +7,7 @@ import { withProjectLock } from "./project-mutex"
 import type { ReviewItem, ReviewEvidence } from "@/stores/review-store"
 import type { IngestSourceSkip } from "./ingest-source-content"
 import { readIngestHistory } from "./ingest-history"
+import { listIngestRunSummaries } from "./ingest-history-summary"
 
 export type IngestWriteStatus = "pending" | "running" | "complete" | "partial" | "failed" | "cancelled" | "recovery-required" | "skipped"
 export type IngestReviewStatus = "pending" | "running" | "complete" | "partial" | "incomplete" | "cancelled" | "superseded" | "not-applicable"
@@ -41,6 +43,8 @@ export interface IngestRunEvent {
 }
 
 interface IngestCommitMetadata {
+  relationAnchor?: string
+  relations?: PendingRelation[]
   event?: IngestRunEvent
   redirects?: Record<string, string>
 }
@@ -130,6 +134,7 @@ export interface IngestRun {
     recovery?: { pending: IngestGenerationPart[] }
   }
   /** 明确的请求名称到实际落盘路径；恢复时继续维护尚未更新的历史引用。 */
+  pendingRelations?: PendingRelation[]
   linkRedirects?: Record<string, string>
   completedUnits: Record<string, string>
   pending?: { path: string; before: string | null; after: string; unitId: string; mode: IngestWriteMode; metadata?: IngestCommitMetadata }
@@ -149,6 +154,8 @@ export interface IngestRun {
     activeBatchId?: string
     retrieval?: import("./evidence-retrieval").RetrievalResult
     currentPages?: Record<string, string>
+    /** 连续追加引用后的版本，仅用于确认维护链连续，不替代原审阅证据。 */
+    relationRevisions?: Record<string, string>
     /** 兼容旧版已落盘的修复结果，历史候选稿仍可按原来源核对覆盖。 */
     automaticRepair?: boolean
     /** 仅兼容旧版存储字段，当前审阅不再按此标记跳过检查。 */
@@ -223,7 +230,7 @@ export async function beginIngestRun(projectPath: string, projectId: string, sou
     if (existing.documentRunId !== options.documentRunId || existing.chunk?.id !== options.chunk?.id || existing.sourceRevision !== sourceRevision) throw new Error("子块身份与固定计划不一致")
     return existing
   }
-  const previous = options?.resume === false ? undefined : (await listIngestRuns(projectPath)).find((run) => !run.archived && run.sourceIdentity === sourceIdentity && run.sourceRevision === sourceRevision && run.documentRunId === options?.documentRunId && run.chunk?.id === options?.chunk?.id && run.writeStatus !== "complete")
+  const previous = options?.resume === false ? undefined : (await listIngestRunSummaries(projectPath, { sourceIdentity, sourceRevision })).find((run) => !run.archived && run.documentRunId === options?.documentRunId && run.chunk?.id === options?.chunk?.id && run.writeStatus !== "complete")
   if (previous) {
     await recoverIngestRun(projectPath, previous.runId)
     return updateIngestRun(projectPath, previous.runId, (run) => {
@@ -267,7 +274,13 @@ async function registerCommit(run: IngestRun, pending: NonNullable<IngestRun["pe
     unitIds: [...new Set([...(previous?.unitIds ?? []), pending.unitId])],
   }
   run.completedUnits[pending.unitId] = pending.path
-  const { event, redirects } = pending.metadata ?? {}
+  const { event, redirects, relations } = pending.metadata ?? {}
+  // 主页面与旧页维护计划一同登记。崩溃恢复沿用同一逻辑，已完成的维护不会重复提交。
+  if (relations?.length) run.pendingRelations = [...run.pendingRelations ?? [], ...relations]
+  if (run.pendingRelations) {
+    run.pendingRelations = run.pendingRelations.filter(item => item.unitId !== pending.unitId)
+    if (!run.pendingRelations.length) delete run.pendingRelations
+  }
   if (event) run.events.push(event)
   if (redirects) run.linkRedirects = { ...run.linkRedirects, ...redirects }
   run.revision++
@@ -317,19 +330,33 @@ export async function commitIngestPage(projectPath: string, runId: string, path:
     await registerCommit(run, run.pending)
     await writeFileAtomic(`${runDirectory(projectPath, runId)}/manifest.json`, JSON.stringify(run, null, 2))
   })
-  await markPreviousPageReviewsHistorical(projectPath, runId, path, after)
+  // 只豁免程序能原样重建的增量引用。普通合并、替换及其他维护仍按正文变化处理。
+  const note = metadata?.event?.details
+  const additive = mode === "maintenance" && before && metadata?.relationAnchor && note
+    && after !== before && insertRelationNote(before, metadata.relationAnchor, note) === after
+  await markPreviousPageReviewsHistorical(projectPath, runId, path, after, additive ? await contentRevision(before) : undefined)
 }
 
 /** 后续子块改变共享页时保留旧报告与原快照，仅更新其适用性和待办历史标记。 */
-async function markPreviousPageReviewsHistorical(projectPath: string, runId: string, path: string, after: string): Promise<void> {
-  const previous = (await listIngestRuns(projectPath)).filter((run) => {
-    const reviewedText = run.review?.currentPages?.[path] ?? run.pages[path]?.after
-    return run.runId !== runId && run.review && reviewedText !== undefined && reviewedText !== after
+async function markPreviousPageReviewsHistorical(projectPath: string, runId: string, path: string, after: string, preservedRevision?: string): Promise<void> {
+  const revision = await contentRevision(after)
+  const previous = (await listIngestRunSummaries(projectPath, { pagePath: path })).filter((run) => {
+    const reviewedRevision = run.review?.currentPageRevisions?.[path] ?? run.pages[path]?.afterRevision
+    return run.runId !== runId && run.review && reviewedRevision !== undefined && reviewedRevision !== revision
   })
   if (!previous.length) return
-  for (const run of previous) await updateIngestRun(projectPath, run.runId, (record) => {
-    if (record.review) record.review.historical = true
-  })
+  for (const run of previous) {
+    // 新任务负责审阅新增引用，旧任务保留原结论。具体冲突仍在下方按版本复核。
+    await updateIngestRun(projectPath, run.runId, (record) => {
+      if (!record.review || record.review.historical) return
+      const baseline = record.review.relationRevisions?.[path] ?? run.review?.currentPageRevisions?.[path] ?? run.pages[path]?.afterRevision
+      if (preservedRevision && baseline === preservedRevision) {
+        (record.review.relationRevisions ??= {})[path] = revision
+      } else {
+        record.review.historical = true
+      }
+    })
+  }
   const { loadReviewItems, saveReviewItems } = await import("./persist")
   const { useReviewStore } = await import("@/stores/review-store")
   const { useWikiStore } = await import("@/stores/wiki-store")

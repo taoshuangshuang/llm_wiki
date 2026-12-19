@@ -7,6 +7,7 @@ export interface LlmObservation {
   request: (url: string, body: unknown) => Promise<void>
   httpStatus: (status: number) => void
   transportError?: (error: Error, attempt: number) => void
+  structuredOutputFallback?: (schemaName: string, reason: string) => void
   rawResponse: (text: string) => void
   token: (text: string) => void
   done: (completion?: StreamCompletion) => void

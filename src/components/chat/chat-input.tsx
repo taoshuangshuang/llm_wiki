@@ -1,8 +1,7 @@
 import { useEffect, useMemo, useRef, useState, useCallback } from "react"
-import { BrainCircuit, ChevronDown, FileSearch, FileText, Globe2, ImagePlus, Send, Sparkles, Square, X } from "lucide-react"
+import { BrainCircuit, ChevronDown, Code2, FileText, Globe2, ImagePlus, Send, Sparkles, Square, X } from "lucide-react"
 import { useTranslation } from "react-i18next"
 import { Button } from "@/components/ui/button"
-import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip"
 import { isImeComposing } from "@/lib/keyboard-utils"
 import type { MessageImage } from "@/stores/chat-store"
 import type { ChatAgentMode, ChatRetrievalMode } from "@/lib/chat-agent-types"
@@ -17,7 +16,7 @@ import {
 
 export interface ChatSendOptions {
   useWebSearch: boolean
-  useAnyTxtSearch: boolean
+  useCodeSearch: boolean
   agentMode: ChatAgentMode
   retrievalMode: ChatRetrievalMode
   skills: string[]
@@ -134,7 +133,7 @@ interface ChatInputProps {
   onStop: () => void
   isStreaming: boolean
   useWebSearch: boolean
-  useAnyTxtSearch: boolean
+  useCodeSearch: boolean
   agentMode: ChatAgentMode
   retrievalMode: ChatRetrievalMode
   availableSkills: ChatSkillOption[]
@@ -142,12 +141,11 @@ interface ChatInputProps {
   availableContextFiles: string[]
   selectedContextFiles: string[]
   onUseWebSearchChange: (enabled: boolean) => void
-  onUseAnyTxtSearchChange: (enabled: boolean) => void
+  onUseCodeSearchChange: (enabled: boolean) => void
   onAgentModeChange: (mode: ChatAgentMode) => void
   onRetrievalModeChange: (mode: ChatRetrievalMode) => void
   onSelectedSkillsChange: (skills: string[]) => void
   onSelectedContextFilesChange: (paths: string[]) => void
-  anyTxtAvailable?: boolean
   imageInputAvailable?: boolean
   placeholder?: string
 }
@@ -157,7 +155,7 @@ export function ChatInput({
   onStop,
   isStreaming,
   useWebSearch,
-  useAnyTxtSearch,
+  useCodeSearch,
   agentMode,
   retrievalMode,
   availableSkills,
@@ -165,12 +163,11 @@ export function ChatInput({
   availableContextFiles,
   selectedContextFiles,
   onUseWebSearchChange,
-  onUseAnyTxtSearchChange,
+  onUseCodeSearchChange,
   onAgentModeChange,
   onRetrievalModeChange,
   onSelectedSkillsChange,
   onSelectedContextFilesChange,
-  anyTxtAvailable = true,
   imageInputAvailable = true,
   placeholder,
 }: ChatInputProps) {
@@ -234,10 +231,6 @@ export function ChatInput({
     && contextFileOptions.length > 0
     && !isStreaming
   )
-
-  useEffect(() => {
-    if (!anyTxtAvailable && useAnyTxtSearch) onUseAnyTxtSearchChange(false)
-  }, [anyTxtAvailable, onUseAnyTxtSearchChange, useAnyTxtSearch])
 
   useEffect(() => {
     setSlashSkillIndex(0)
@@ -373,8 +366,8 @@ export function ChatInput({
     }
     onSend(trimmed, images, {
       useWebSearch,
-      useAnyTxtSearch,
-      agentMode,
+      useCodeSearch,
+          agentMode,
       retrievalMode,
       skills: selectedSkills,
       contextFiles: selectedContextFiles,
@@ -387,7 +380,7 @@ export function ChatInput({
     if (textareaRef.current) {
       textareaRef.current.style.height = "auto"
     }
-  }, [agentMode, imageInputAvailable, images, isStreaming, onSend, retrievalMode, selectedContextFiles, selectedSkills, t, useAnyTxtSearch, useWebSearch, value])
+  }, [agentMode, imageInputAvailable, images, isStreaming, onSend, retrievalMode, selectedContextFiles, selectedSkills, t, useCodeSearch, useWebSearch, value])
 
   const applySlashSkill = useCallback(
     (skill: ChatSkillOption) => {
@@ -721,36 +714,22 @@ export function ChatInput({
                 }`}
               />
             </button>
-            <TooltipProvider delay={0}>
-              <Tooltip>
-                <TooltipTrigger
-                  render={
-                    <span className="inline-flex" />
-                  }
-                >
-                  <button
-                    type="button"
-                    aria-pressed={useAnyTxtSearch}
-                    onClick={() => onUseAnyTxtSearchChange(!useAnyTxtSearch)}
-                    disabled={isStreaming || !anyTxtAvailable}
-                    className={searchToggleClass(useAnyTxtSearch)}
-                  >
-                    <FileSearch className="h-3.5 w-3.5" />
-                    {t("chat.useAnyTxtSearch")}
-                    <span
-                      className={`ml-0.5 h-1.5 w-1.5 rounded-full ${
-                        useAnyTxtSearch ? "bg-emerald-500" : "bg-muted-foreground/30"
-                      }`}
-                    />
-                  </button>
-                </TooltipTrigger>
-                {!anyTxtAvailable && (
-                  <TooltipContent side="top" className="max-w-64 whitespace-normal leading-relaxed">
-                    {t("chat.enableAnyTxtInSettings")}
-                  </TooltipContent>
-                )}
-              </Tooltip>
-            </TooltipProvider>
+            <button
+              type="button"
+              aria-pressed={useCodeSearch}
+              title={t("chat.useCodeSearchHint")}
+              onClick={() => onUseCodeSearchChange(!useCodeSearch)}
+              disabled={isStreaming}
+              className={searchToggleClass(useCodeSearch)}
+            >
+              <Code2 className="h-3.5 w-3.5" />
+              {t("chat.useCodeSearch")}
+              <span
+                className={`ml-0.5 h-1.5 w-1.5 rounded-full ${
+                  useCodeSearch ? "bg-emerald-500" : "bg-muted-foreground/30"
+                }`}
+              />
+            </button>
             <div className="relative">
               <button
                 type="button"

@@ -1,14 +1,14 @@
 /** 模型审阅的共享协议与正文证据校验，不管理入库记录和文件写入。 */
-import { locateReviewQuote } from "./evidence"
+import { locateReviewQuote, resolveReviewQuote } from "./evidence"
 import { streamChat } from "../llm-client"
-import { parseLlmJson } from "../llm-json"
+import { parseLlmJson, strictJsonObject } from "../llm-json"
 import { computeRemainingOutputBudget } from "../context-budget"
 import { withLlmStage } from "../llm-observer"
 import type { KnowledgeCheckOptions, ReviewFinding } from "./types"
 
 export const MODEL_RULES = `你是知识库后台审阅器。只依据提供的正文和明确版本判断，不输出推理过程。
 输出 JSON：{"issues":[{"type":"contradiction|duplicate|suggestion","subtype":"本轮页面|覆盖前后|已有知识|内容成页|知识补充","title":"问题标题","description":"具体问题","risk":"风险","evidence":[{"id":"材料id","quote":"正文逐字引用"}]}]}。
-冲突需要双方不相容主张的逐字证据；版本、环境、对象不同不直接判冲突。同页矛盾无论是否已在正文中声明（如“暂分别保留”“待确认”），都需要双方引用报告，是否已消解由冲突复核判断。
+冲突需要双方不相容主张的逐字证据；对象或规则不同不直接判冲突，版本、环境、条件差异由复核按原文明确写出的范围比对，初筛不据此过滤。同页矛盾无论是否已在正文中声明（如“暂分别保留”“待确认”），都需要双方引用报告，是否已消解由冲突复核判断。
 同一来源的正文、矩阵、代码示例或流程图也可能互相冲突。先检查目标页及直接来源中的关键行为；如有同一适用条件下互不相容的路由、执行主体或结果，即使目标页已将两条记载并列，仍报告候选冲突。两条主张可以引用同一个材料编号下的两个不同原文片段；涉及本次目标页时，同时引用目标页中对应的行为或差异说明。材料顺序、表达形式和记载详略不能代替适用条件或事实裁定。
 内容覆盖由独立内容校验处理，本项不重复报告。重复需要实质内容重复，独立用途不同或只有背景相同不报整页重复。局部重复需保留各自独有用途。
 知识补充统一用 suggestion：只报告直接影响当前主题理解或使用、已有材料无法回答的重要问题。同一未知只生成一条；已标未知、规划、待验证且没有新的关键影响证据时不报告。
@@ -24,7 +24,21 @@ export async function requestReviewIssues(options: KnowledgeCheckOptions, checkT
   const task = options.task ?? defaultTask
   const allowedTypes = typeof checkTypes === "string" ? [checkTypes] : checkTypes
   const typeLabel = allowedTypes.join("|")
-  const system = `${MODEL_RULES}\n项目规则：\n${policy}\n本次检查仅允许 type=${typeLabel}。其他类型交对应检查，不在本次输出。${options.targetPaths ? "\n问题必须涉及 targetPaths 中的目标页面；其他材料只作对照，不审查对照页面之间的问题。" : ""}`
+  const relationTypes = ["缺失知识关联", "知识边界补充"]
+  const structuredOutput = {
+    name: "background_review_issues",
+    schema: strictJsonObject({
+      issues: { type: "array", items: strictJsonObject({
+        type: { type: "string", enum: allowedTypes },
+        subtype: { type: "string", enum: options.relationCheck ? relationTypes : ["本轮页面", "覆盖前后", "已有知识", "内容成页", "知识补充"] },
+        title: { type: "string" },
+        description: { type: "string" },
+        risk: { type: "string" },
+        evidence: { type: "array", items: strictJsonObject({ id: { type: "string" }, quote: { type: "string" } }) },
+      }) },
+    }),
+  }
+  const system = options.relationCheck ? policy : `${MODEL_RULES}\n项目规则：\n${policy}\n本次检查仅允许 type=${typeLabel}。其他类型交对应检查，不在本次输出。${options.targetPaths ? "\n问题必须涉及 targetPaths 中的目标页面；其他材料只作对照，不审查对照页面之间的问题。" : ""}`
   let lastError: unknown
   let truncated = false
   let candidates: ReviewFinding[] | undefined
@@ -47,7 +61,7 @@ export async function requestReviewIssues(options: KnowledgeCheckOptions, checkT
       onToken: (token) => { output += token },
       onDone: (completion) => { truncated = completion?.truncated ?? false },
       onError: (error) => { failure = error },
-    }, signal, { temperature: 0.1, reasoning: { mode: "off" }, max_tokens: outputTokens })
+    }, signal, { temperature: 0.1, reasoning: { mode: "off" }, max_tokens: outputTokens, structuredOutput })
     signal?.throwIfAborted()
     if (failure) throw failure
     if (truncated) {
@@ -71,6 +85,12 @@ export async function requestReviewIssues(options: KnowledgeCheckOptions, checkT
             const material = materials.find((entry) => entry.id === id)
             const label = JSON.stringify(id)?.slice(0, 256)
             if (!material) throw new Error(`审阅引用无法在消费正文中定位：材料编号 ${label} 不存在，只能引用 materials 中的编号`)
+            // 关联建议允许空白差异，但必须能唯一回溯，并保存磁盘原文而非模型改写。
+            if (options.relationCheck) {
+              const match = resolveReviewQuote([material], quote)
+              if ("reason" in match) throw new Error(match.reason)
+              return { ...material, text: match.text, startLine: match.startLine, endLine: match.endLine }
+            }
             const range = locateReviewQuote(material.text, quote)
             if (!range) {
               const matchingMaterialIds = quote.trim() ? materials.filter((entry) => entry.text.includes(quote)).map((entry) => entry.id) : []
@@ -85,9 +105,14 @@ export async function requestReviewIssues(options: KnowledgeCheckOptions, checkT
           }
           if (issue.type === "contradiction" && evidence.length < 2) throw new Error("冲突缺少双方证据")
           if (issue.type === "duplicate" && new Set(evidence.map((entry) => entry.path)).size < 2) throw new Error("疑似重复缺少两个页面的实质证据")
-          const subtype = issue.type === "contradiction" ? evidence.some((entry) => !entry.snapshot) ? "已有知识" : evidence.some((entry) => entry.snapshot?.side === "before") ? "覆盖前后" : "本轮页面" : undefined
+          if (options.relationCheck && (!relationTypes.includes(issue.subtype ?? "") || evidence.length !== 2 || new Set(evidencePaths).size !== 2)) {
+            throw new Error("关联建议需要明确类型及待完善页、依据页各一条逐字证据")
+          }
+          const subtype = options.relationCheck ? issue.subtype : issue.type === "contradiction" ? evidence.some((entry) => !entry.snapshot) ? "已有知识" : evidence.some((entry) => entry.snapshot?.side === "before") ? "覆盖前后" : "本轮页面" : undefined
           issues.push({ type: issue.type as ReviewFinding["type"], subtype, title: issue.title, description: issue.description, risk: issue.risk, evidence, affectedPages: [...new Set(evidence.filter((entry) => entry.path.startsWith("wiki/")).map((entry) => entry.path))] })
         } catch (error) {
+          // 单项证据错误不丢弃同批其他建议，响应截断和协议错误仍由外层处理。
+          if (options.relationCheck) options.onRelationSkipped?.()
           processLog?.record("review-issue-skipped", {
             task, checkId, attempt: attempt + 1,
             title: typeof issue?.title === "string" ? issue.title : undefined,

@@ -34,12 +34,22 @@ export async function buildIngestLogExport(projectPath: string, sourcePath: stri
     hasProcessLog: Boolean(text.trim()), recordingError: error,
     limitation: text.trim() ? "运行中的导出只包含当前已保存事件；未结束或被中断的步骤不代表成功。" : "此来源没有可读取的追加过程日志；以下仅为已有快照，无法还原每一步输入输出。",
   })
+  let runLogMode: boolean | undefined
+  let hasLegacyProcessLog = false
   // 进程异常退出可能留下不完整尾行，导出时单独标记，不掩盖损坏或截断。
   for (const line of text.split("\n").filter((line) => line.trim())) {
-    try { records.push(JSON.parse(line)) }
+    try {
+      const entry = JSON.parse(line) as { detailed?: boolean; runId?: string } | null
+      records.push(entry)
+      if (entry?.detailed === undefined && entry) hasLegacyProcessLog = true
+      if (entry?.runId && entry.runId === run?.runId && entry.detailed !== undefined) {
+        runLogMode = runLogMode === true || entry.detailed
+      }
+    }
     catch { snapshot("invalid-log-line", { raw: line, reason: "日志行损坏或写入中断，不能当作完整事件" }) }
   }
-  if (run) {
+  const includeSnapshots = runLogMode ?? (!text.trim() || hasLegacyProcessLog)
+  if (run && includeSnapshots) {
     let current = run
     try { current = JSON.parse(await readFile(`${projectPath}/.llm-wiki/ingest-runs/${run.runId}/manifest.json`)) as IngestRun }
     catch (error) { snapshot("snapshot-unavailable", { artifact: "manifest.json", error: String(error) }) }
@@ -47,7 +57,7 @@ export async function buildIngestLogExport(projectPath: string, sourcePath: stri
     try { snapshot("export-source-snapshot", JSON.parse(await readFile(`${projectPath}/.llm-wiki/ingest-runs/${run.runId}/source.json`))) }
     catch (error) { snapshot("snapshot-unavailable", { artifact: "source.json", error: String(error) }) }
   }
-  if (run?.documentRunId) {
+  if (run?.documentRunId && includeSnapshots) {
     try {
       const document = await loadIngestDocument(projectPath, run.documentRunId)
       snapshot("export-document-snapshot", document)
@@ -57,7 +67,7 @@ export async function buildIngestLogExport(projectPath: string, sourcePath: stri
       }
     } catch (error) { snapshot("snapshot-unavailable", { artifact: "document/chunks", error: String(error) }) }
   }
-  if (task) snapshot("export-queue-snapshot", task)
+  if (task && includeSnapshots) snapshot("export-queue-snapshot", task)
   if (!text.trim()) {
     const root = `${projectPath}/.llm-wiki/ingest-diagnostics`
     if (await fileExists(root)) for (const directory of await listDirectory(root, { maxDepth: 1 })) {

@@ -63,3 +63,23 @@ export function parseLlmJson(raw: string) {
     return JSON.parse(object)
   }
 }
+
+export function strictJsonObject(properties: Record<string, unknown>) {
+  return { type: "object", properties, required: Object.keys(properties), additionalProperties: false }
+}
+
+export class StructuredOutputUnsupportedError extends Error {}
+
+export function isStructuredOutputUnsupported(status: number, detail: string): boolean {
+  if (![400, 422, 501].includes(status)) return false
+  let rejection = detail.replace(/^HTTP \d{3}:(?:[^\r\n]*? — |\s*)/i, "")
+  try {
+    const { error, message } = JSON.parse(rejection)
+    if (typeof error === "string") rejection = error
+    else if (error?.message || message) rejection = [error?.message ?? message, error?.code, error?.param].join(" ")
+  } catch { /* 兼容返回纯文本错误的网关。 */ }
+  // 供应商的 Schema 校验错误保留为失败，避免掩盖契约定义错误。
+  if (/invalid (?:json )?schema|schema validation|additionalProperties|required propert|unsupported (?:schema )?keyword/i.test(rejection)) return false
+  return /response[_ ]format|json[_ -]?schema|output_config|text\.format|structured outputs?/i.test(rejection)
+    && /not support(?:ed)?|does not support|unsupported|not implemented|unrecognized|unknown (?:parameter|field|argument)|not permitted|not allowed|not enabled|不支持/i.test(rejection)
+}

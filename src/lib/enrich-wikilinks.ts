@@ -1,5 +1,6 @@
 import { listDirectory, readFile, writeFile } from "@/commands/fs"
 import type { FileNode } from "@/types/wiki"
+import { strictJsonObject } from "./llm-json"
 import { streamChat } from "./llm-client"
 import { useWikiStore, type LlmConfig } from "@/stores/wiki-store"
 import { buildLanguageDirective } from "./output-language"
@@ -42,6 +43,7 @@ export async function enrichWithWikilinks(
   // Much easier task than rewriting the whole page, and the model can't
   // corrupt anything it doesn't put in the list.
   let raw = ""
+  let incomplete = false
 
   await streamChat(
     llmConfig,
@@ -84,10 +86,20 @@ export async function enrichWithWikilinks(
     ],
     {
       onToken: (token) => { raw += token },
-      onDone: () => {},
-      onError: () => {},
+      onDone: (completion) => { incomplete = completion?.truncated === true },
+      onError: () => { incomplete = true },
+    },
+    undefined,
+    {
+      structuredOutput: {
+        name: "wiki_link_suggestions",
+        schema: strictJsonObject({
+          links: { type: "array", items: strictJsonObject({ term: { type: "string" }, target: { type: "string" } }) },
+        }),
+      },
     },
   )
+  if (incomplete) return
 
   // Parse the LLM response. Be tolerant of fences / prose wrappers.
   const pageSlugs = collectWikiPageSlugs(wikiTree)

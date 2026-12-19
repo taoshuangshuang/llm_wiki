@@ -336,7 +336,7 @@ export class LlmWikiApiClient {
     }
   }
 
-  async chat(projectId = "current", message: string, options: { sessionId?: string; mode?: string; topK?: number; includeContent?: boolean; wiki?: boolean; web?: boolean; anytxt?: boolean; skills?: string[]; persistSession?: boolean } = {}): Promise<ApiChatResponse> {
+  async chat(projectId = "current", message: string, options: { sessionId?: string; mode?: string; topK?: number; includeContent?: boolean; wiki?: boolean; web?: boolean; skills?: string[]; persistSession?: boolean } = {}): Promise<ApiChatResponse> {
     const json = await this.request(`/projects/${encodeURIComponent(projectId)}/chat`, {
       method: "POST",
       body: {
@@ -349,7 +349,6 @@ export class LlmWikiApiClient {
         tools: {
           wiki: options.wiki ?? true,
           web: options.web ?? false,
-          anytxt: options.anytxt ?? false,
         },
         skills: options.skills,
       },

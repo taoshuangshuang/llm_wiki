@@ -66,7 +66,7 @@ function isRemoteOrDataImageRef(raw: string): boolean {
 }
 
 function cleanMarkdownImageRef(raw: string): string {
-  const stripped = raw.trim().replace(/^<(.+)>$/, "$1")
+  const stripped = raw.trim().replace(/^<(.+)>$/, "$1").split(/[?#|]/, 1)[0]
   try {
     return decodeURIComponent(stripped)
   } catch {
@@ -117,7 +117,7 @@ export function findLocalMarkdownImageRefs(markdown: string): string[] {
   const seen = new Set<string>()
 
   const add = (raw: string) => {
-    const ref = cleanMarkdownImageRef(raw.split("#")[0].split("|")[0])
+    const ref = cleanMarkdownImageRef(raw)
     if (!ref || isRemoteOrDataImageRef(ref)) return
     const ext = getFileName(ref).split(".").pop()?.toLowerCase() ?? ""
     if (!MARKDOWN_IMAGE_EXTS.has(ext)) return

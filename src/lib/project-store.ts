@@ -305,6 +305,7 @@ export async function loadApiConfig(): Promise<ApiConfig | null> {
 const GENERAL_CONFIG_KEY = "generalConfig"
 
 export const DEFAULT_GENERAL_CONFIG: GeneralConfig = {
+  detailedIngestLogs: false,
   autostart: false,
   closeBehavior: "minimize",
 }
@@ -312,6 +313,7 @@ export const DEFAULT_GENERAL_CONFIG: GeneralConfig = {
 export function normalizeGeneralConfig(config?: Partial<GeneralConfig> | null): GeneralConfig {
   const closeBehavior = config?.closeBehavior
   return {
+    detailedIngestLogs: config?.detailedIngestLogs === true,
     autostart: typeof config?.autostart === "boolean" ? config.autostart : DEFAULT_GENERAL_CONFIG.autostart,
     closeBehavior:
       closeBehavior === "ask" || closeBehavior === "minimize" || closeBehavior === "exit"

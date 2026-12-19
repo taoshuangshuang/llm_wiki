@@ -53,7 +53,9 @@ export async function checkKnowledge(options: ExistingKnowledgeCheckOptions): Pr
           }
           issue.affectedPages.forEach((path) => unresolvedPaths.add(path))
           const { basis, evidence } = result.proof
-          issues.push({ ...issue, evidence, description: `${basis.claims.join("\n")}\n共同适用范围：${basis.version}；${basis.conditions}`, risk: basis.impact,
+          // 版本或条件可能本来就未在原文中声明，留空时明确标注，避免被读成“已确认共同范围”。
+          const scope = [basis.version, basis.conditions].filter(Boolean).join("；") || "原文未声明共同适用范围"
+          issues.push({ ...issue, evidence, description: `${basis.claims.join("\n")}\n共同适用范围：${scope}`, risk: basis.impact,
             conflictReview: basis, outcome: basis.reason })
         } else if (result.verdict.decision === "declared-conflict") {
           pending.push({ ...issue, description: `${issue.description}\n原文已声明该差异但未消解（如“暂分别保留”“待确认”），需人工裁决后统一。` })

@@ -12,6 +12,7 @@ pub mod file_history;
 pub mod file_sync;
 pub mod fs;
 pub mod ingest_log;
+pub mod ingest_history;
 pub mod ingest_retention;
 pub mod page_embedding;
 pub mod project;

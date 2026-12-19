@@ -58,6 +58,9 @@ pub struct LlmConfig {
     /// Missing keeps the historical streaming behavior for existing configs.
     #[serde(default)]
     pub streaming_enabled: Option<bool>,
+    /// 显式关闭原生工具调用时强制走文本 JSON 协议；缺省按供应商能力判断。
+    #[serde(default)]
+    pub native_tools: Option<bool>,
 }
 
 impl LlmConfig {
@@ -76,12 +79,60 @@ impl LlmConfig {
             _ => false,
         }
     }
+
+    /// 原生 tool calling 只用于协议明确支持 tools 的端点。google 暂保留文本
+    /// 兜底；ollama 的 OpenAI 兼容层对 tools 支持不稳定，同样走兜底。
+    /// custom（OpenAI 兼容网关）默认尝试原生；请求被拒绝时上层捕获
+    /// `tools_unsupported_error` 并降级到文本协议。
+    pub fn supports_native_tools(&self) -> bool {
+        if self.native_tools == Some(false) {
+            return false;
+        }
+        match self.provider.as_str() {
+            "openai" | "azure" | "anthropic" | "minimax" => true,
+            "custom" => true,
+            "google" | "ollama" => false,
+            _ => false,
+        }
+    }
 }
 
 /// 保留工具协议诊断所需的响应信息，不携带请求头或凭据。
 #[derive(Debug, Clone)]
 pub struct AgentLlmResponse {
     pub text: String,
+    pub finish_reason: Option<String>,
+    pub output_tokens: Option<u64>,
+}
+
+/// 原生工具调用协议使用的一条消息。与文本 JSON 协议并存：支持原生工具的
+/// 供应商走这里，其余仍由 runtime 的文本兜底处理。
+#[derive(Debug, Clone, PartialEq)]
+pub enum WireMessage {
+    User { text: String, images: Vec<AgentImage> },
+    Assistant { text: Option<String>, tool_calls: Vec<NativeToolCall> },
+    ToolResults(Vec<ToolResult>),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct NativeToolCall {
+    pub id: String,
+    pub name: String,
+    pub input: Value,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ToolResult {
+    /// 对应 NativeToolCall.id；Anthropic 用 tool_use_id。
+    pub id: String,
+    pub content: String,
+}
+
+/// 模型一轮返回的文本与工具调用。tool_calls 为空表示这是最终回答。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct AgentToolTurn {
+    pub text: Option<String>,
+    pub tool_calls: Vec<NativeToolCall>,
     pub finish_reason: Option<String>,
     pub output_tokens: Option<u64>,
 }
@@ -749,6 +800,239 @@ impl LlmClient {
         }
     }
 
+    /// 一轮原生工具对话。返回文本与 tool_calls；tool_calls 为空表示模型给出
+    /// 了最终回答。网关明确拒绝 tools 时返回 `tools_unsupported_error` 前缀，
+    /// 调用方据此降级到文本 JSON 协议。
+    pub async fn generate_turn_with_tools(
+        &self,
+        system: &str,
+        messages: &[WireMessage],
+        tools: &[ToolDefinition],
+        max_tokens: u32,
+    ) -> Result<AgentToolTurn, String> {
+        let config = self.config.clone();
+        match config.provider.as_str() {
+            "anthropic" => self.generate_anthropic_turn(system, messages, tools, max_tokens).await,
+            "minimax" => {
+                let base = if config.custom_endpoint.trim().is_empty() {
+                    "https://api.minimax.io/anthropic"
+                } else {
+                    config.custom_endpoint.trim()
+                };
+                let url = build_anthropic_url(base);
+                self.generate_anthropic_turn_with_url(&url, system, messages, tools, max_tokens).await
+            }
+            "custom" if config.api_mode.as_deref() == Some("anthropic_messages") => {
+                let url = build_anthropic_url(&config.custom_endpoint);
+                self.generate_anthropic_turn_with_url(&url, system, messages, tools, max_tokens).await
+            }
+            "custom" if config.api_mode.as_deref() == Some("openai_responses") => {
+                self.generate_responses_turn(system, messages, tools, max_tokens).await
+            }
+            "custom" => {
+                let url = build_custom_openai_url(&config);
+                self.generate_openai_turn(&url, system, messages, tools, max_tokens, !is_azure_endpoint(&url)).await
+            }
+            "openai" => {
+                self.generate_openai_turn("https://api.openai.com/v1/chat/completions", system, messages, tools, max_tokens, true).await
+            }
+            "azure" => {
+                let url = build_azure_url(&config)?;
+                self.generate_openai_turn(&url, system, messages, tools, max_tokens, false).await
+            }
+            other => Err(format!(
+                "Provider '{other}' does not support native tool calling"
+            )),
+        }
+    }
+
+    /// OpenAI chat completions 原生工具轮。
+    async fn generate_openai_turn(
+        &self,
+        url: &str,
+        system: &str,
+        messages: &[WireMessage],
+        tools: &[ToolDefinition],
+        max_tokens: u32,
+        include_model: bool,
+    ) -> Result<AgentToolTurn, String> {
+        let mut wire_messages = vec![json!({ "role": "system", "content": system })];
+        wire_messages.extend(messages.iter().flat_map(openai_wire_message));
+        let mut body = json!({
+            "messages": wire_messages,
+            "stream": false,
+            "max_tokens": max_tokens.max(256),
+        });
+        if !tools.is_empty() {
+            body["tools"] = json!(tools.iter().map(openai_tool_definition).collect::<Vec<_>>());
+            body["tool_choice"] = json!("auto");
+        }
+        if include_model {
+            body["model"] = json!(self.config.model);
+        }
+        adapt_openai_strict_completion_body(&mut body, &self.config);
+        apply_openai_reasoning(&mut body, &self.config);
+        let response = self.client.post(url)
+            .headers(openai_headers(&self.config, url)?)
+            .json(&body).send().await
+            .map_err(|err| format!("LLM request failed: {err}"))?;
+        let status = response.status();
+        let text = response.text().await.map_err(|err| format!("Failed to read LLM response: {err}"))?;
+        if !status.is_success() {
+            return Err(classify_tools_rejection(status, &text));
+        }
+        let parsed: Value = serde_json::from_str(&text).map_err(|err| format!("Invalid LLM JSON: {err}"))?;
+        self.ensure_complete_response(&parsed)?;
+        let message = parsed.pointer("/choices/0/message").cloned().unwrap_or(Value::Null);
+        let content = message.get("content").and_then(Value::as_str).map(str::trim).filter(|text| !text.is_empty()).map(str::to_string);
+        let mut tool_calls = Vec::new();
+        for call in message.get("tool_calls").and_then(Value::as_array).into_iter().flatten() {
+            let id = call.get("id").and_then(Value::as_str).unwrap_or_default();
+            let name = call.pointer("/function/name").and_then(Value::as_str).unwrap_or_default();
+            if name.is_empty() { continue; }
+            let input = call.pointer("/function/arguments").and_then(Value::as_str)
+                .map(|raw| serde_json::from_str(raw).unwrap_or_else(|_| Value::Null))
+                .unwrap_or(Value::Null);
+            tool_calls.push(NativeToolCall { id: id.to_string(), name: internal_tool_name(name, tools), input });
+        }
+        Ok(AgentToolTurn {
+            text: content,
+            tool_calls,
+            finish_reason: parsed.pointer("/choices/0/finish_reason").and_then(Value::as_str).map(str::to_string),
+            output_tokens: parsed.pointer("/usage/completion_tokens").and_then(Value::as_u64),
+        })
+    }
+
+    async fn generate_anthropic_turn(
+        &self,
+        system: &str,
+        messages: &[WireMessage],
+        tools: &[ToolDefinition],
+        max_tokens: u32,
+    ) -> Result<AgentToolTurn, String> {
+        self.generate_anthropic_turn_with_url("https://api.anthropic.com/v1/messages", system, messages, tools, max_tokens).await
+    }
+
+    async fn generate_anthropic_turn_with_url(
+        &self,
+        url: &str,
+        system: &str,
+        messages: &[WireMessage],
+        tools: &[ToolDefinition],
+        max_tokens: u32,
+    ) -> Result<AgentToolTurn, String> {
+        let mut body = json!({
+            "model": self.config.model,
+            "system": [{ "type": "text", "text": system }],
+            "messages": messages.iter().flat_map(anthropic_wire_messages).collect::<Vec<_>>(),
+            "max_tokens": max_tokens.max(256),
+        });
+        if !tools.is_empty() {
+            body["tools"] = json!(tools.iter().map(anthropic_tool_definition).collect::<Vec<_>>());
+        }
+        apply_anthropic_reasoning(&mut body, &self.config);
+        let response = self.client.post(url)
+            .headers(anthropic_headers(&self.config, url)?)
+            .json(&body).send().await
+            .map_err(|err| format!("LLM request failed: {err}"))?;
+        let status = response.status();
+        let text = response.text().await.map_err(|err| format!("Failed to read LLM response: {err}"))?;
+        if !status.is_success() {
+            return Err(classify_tools_rejection(status, &text));
+        }
+        let parsed: Value = serde_json::from_str(&text).map_err(|err| format!("Invalid LLM JSON: {err}"))?;
+        let mut content_text = String::new();
+        let mut tool_calls = Vec::new();
+        for block in parsed.get("content").and_then(Value::as_array).into_iter().flatten() {
+            match block.get("type").and_then(Value::as_str) {
+                Some("text") => {
+                    if let Some(text) = block.get("text").and_then(Value::as_str) { content_text.push_str(text); }
+                }
+                Some("tool_use") => {
+                    let id = block.get("id").and_then(Value::as_str).unwrap_or_default();
+                    let name = block.get("name").and_then(Value::as_str).unwrap_or_default();
+                    if name.is_empty() { continue; }
+                    tool_calls.push(NativeToolCall {
+                        id: id.to_string(),
+                        name: internal_tool_name(name, tools),
+                        input: block.get("input").cloned().unwrap_or_else(|| json!({})),
+                    });
+                }
+                _ => {}
+            }
+        }
+        Ok(AgentToolTurn {
+            text: (!content_text.trim().is_empty()).then(|| content_text.trim().to_string()),
+            tool_calls,
+            finish_reason: parsed.get("stop_reason").and_then(Value::as_str).map(str::to_string),
+            output_tokens: parsed.pointer("/usage/output_tokens").and_then(Value::as_u64),
+        })
+    }
+
+    async fn generate_responses_turn(
+        &self,
+        system: &str,
+        messages: &[WireMessage],
+        tools: &[ToolDefinition],
+        max_tokens: u32,
+    ) -> Result<AgentToolTurn, String> {
+        let base = self.config.custom_endpoint.trim().trim_end_matches('/');
+        let url = if base.to_ascii_lowercase().ends_with("/responses") { base.to_string() } else { format!("{base}/responses") };
+        let mut input = vec![json!({ "role": "system", "content": system })];
+        input.extend(messages.iter().flat_map(responses_wire_messages));
+        let mut body = json!({
+            "model": self.config.model,
+            "input": input,
+            "stream": false,
+            "store": false,
+            "max_output_tokens": max_tokens.max(256),
+        });
+        if !tools.is_empty() {
+            body["tools"] = json!(tools.iter().map(responses_tool_definition).collect::<Vec<_>>());
+            body["tool_choice"] = json!("auto");
+        }
+        let response = self.client.post(&url)
+            .headers(openai_headers(&self.config, &url)?)
+            .json(&body).send().await
+            .map_err(|err| format!("LLM request failed: {err}"))?;
+        let status = response.status();
+        let text = response.text().await.map_err(|err| format!("Failed to read LLM response: {err}"))?;
+        if !status.is_success() {
+            return Err(classify_tools_rejection(status, &text));
+        }
+        let parsed: Value = serde_json::from_str(&text).map_err(|err| format!("Invalid LLM JSON: {err}"))?;
+        check_openai_responses_status(&parsed)?;
+        let mut content_text = String::new();
+        let mut tool_calls = Vec::new();
+        for item in parsed.get("output").and_then(Value::as_array).into_iter().flatten() {
+            match item.get("type").and_then(Value::as_str) {
+                Some("message") => {
+                    for part in item.get("content").and_then(Value::as_array).into_iter().flatten() {
+                        if part.get("type").and_then(Value::as_str) == Some("output_text") {
+                            if let Some(text) = part.get("text").and_then(Value::as_str) { content_text.push_str(text); }
+                        }
+                    }
+                }
+                Some("function_call") => {
+                    let name = item.get("name").and_then(Value::as_str).unwrap_or_default();
+                    if name.is_empty() { continue; }
+                    let call_id = item.get("call_id").and_then(Value::as_str).unwrap_or_default();
+                    let input = item.get("arguments").and_then(Value::as_str)
+                        .map(|raw| serde_json::from_str(raw).unwrap_or_else(|_| Value::Null))
+                        .unwrap_or(Value::Null);
+                    tool_calls.push(NativeToolCall { id: call_id.to_string(), name: internal_tool_name(name, tools), input });
+                }
+                _ => {}
+            }
+        }
+        Ok(AgentToolTurn {
+            text: (!content_text.trim().is_empty()).then(|| content_text.trim().to_string()),
+            tool_calls,
+            finish_reason: parsed.get("status").and_then(Value::as_str).map(str::to_string),
+            output_tokens: parsed.pointer("/usage/output_tokens").and_then(Value::as_u64),
+        })
+    }
+
     /// 在文本进入工具协议解析前识别供应商明确标记的截断，避免接受部分写入内容。
     fn ensure_complete_response(&self, response: &Value) -> Result<(), String> {
         let reason = response.pointer("/choices/0/finish_reason")
@@ -771,6 +1055,196 @@ impl LlmClient {
             .max_tokens
             .unwrap_or(DEFAULT_MAX_TOKENS)
             .max(256)
+    }
+}
+
+/// 原生工具调用的工具定义，由 runtime 从 `ToolSpec` 转换而来。
+#[derive(Debug, Clone, PartialEq)]
+pub struct ToolDefinition {
+    pub name: String,
+    pub description: String,
+    pub parameters: Value,
+}
+
+const TOOLS_REJECTED_PREFIX: &str = "native-tools-unsupported: ";
+
+pub fn is_tools_unsupported_error(message: &str) -> bool {
+    message.starts_with(TOOLS_REJECTED_PREFIX)
+}
+
+/// 网关以 400/422 拒绝 tools 时标记为可降级错误；其他失败照常上抛。
+///
+/// 降级边界刻意收窄：只有错误文本明确提到 tools 才降级。覆盖两类报文：
+///   1. 能力缺失："does not support function calling" / "unsupported tools"
+///   2. 结构非法："The request parameter tools is invalid ... malformed"（如 one-api 400002）
+/// 不满足「涉及 tools」的普通 400 参数错误照常上抛，避免把真实故障静默
+/// 重试成另一种协议。
+fn classify_tools_rejection(status: reqwest::StatusCode, body: &str) -> String {
+    let detail = trim_error_body(body);
+    let lower = detail.to_ascii_lowercase();
+    let mentions_tools = ["tool", "function calling", "functions", "tool_choice"]
+        .iter()
+        .any(|needle| lower.contains(needle));
+    let unsupported = ["not support", "unsupported", "not implemented", "unrecognized", "unknown", "not allowed", "不支持"]
+        .iter()
+        .any(|needle| lower.contains(needle));
+    let malformed = ["invalid", "malformed", "illegal", "参数错误", "400002"]
+        .iter()
+        .any(|needle| lower.contains(needle));
+    if [400u16, 404, 422, 501].contains(&status.as_u16())
+        && mentions_tools
+        && (unsupported || malformed)
+    {
+        return format!("{TOOLS_REJECTED_PREFIX}LLM HTTP {status}: {detail}");
+    }
+    format!("LLM HTTP {status}: {detail}")
+}
+
+/// OpenAI / Anthropic / Responses 的 function name 只允许 `[a-zA-Z0-9_-]{1,64}`。
+/// 内置工具用点号分层（`wiki.search`），部分网关会以 400 拒绝，这里统一转成下划线。
+fn wire_tool_name(name: &str) -> String {
+    let mut out = String::with_capacity(name.len().min(64));
+    for ch in name.chars() {
+        if out.len() >= 64 {
+            break;
+        }
+        let normalized = if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
+            ch
+        } else {
+            '_'
+        };
+        // 多字节字符统一替换为单个 '_'，但 `out.len()` 按字节计，足够保守。
+        out.push(normalized);
+    }
+    if out.is_empty() { "tool".to_string() } else { out }
+}
+
+/// 把上游回传的名字映射回内部原名。先按 tools 清单做 sanitize 上的精确匹配，
+/// 未命中时原样返回——兼容上游直接返回原名（多数网关不会改写）或未声明的名字。
+fn internal_tool_name(wire: &str, tools: &[ToolDefinition]) -> String {
+    tools
+        .iter()
+        .find(|tool| wire_tool_name(&tool.name) == wire)
+        .map(|tool| tool.name.clone())
+        .unwrap_or_else(|| wire.to_string())
+}
+
+fn openai_wire_message(message: &WireMessage) -> Vec<Value> {
+    match message {
+        WireMessage::User { text, images } => vec![json!({
+            "role": "user",
+            "content": openai_user_content(text, images),
+        })],
+        WireMessage::Assistant { text, tool_calls } => vec![json!({
+            "role": "assistant",
+            "content": text.clone().unwrap_or_default(),
+            "tool_calls": tool_calls.iter().map(|call| json!({
+                "id": call.id,
+                "type": "function",
+                "function": {
+                    // 必须与 tools 声明一致，否则上游会拒绝历史回填。
+                    "name": wire_tool_name(&call.name),
+                    "arguments": call.input.to_string(),
+                }
+            })).collect::<Vec<_>>(),
+        })],
+        WireMessage::ToolResults(results) => results.iter().map(|result| json!({
+            "role": "tool",
+            "tool_call_id": result.id,
+            "content": result.content,
+        })).collect(),
+    }
+}
+
+fn openai_tool_definition(tool: &ToolDefinition) -> Value {
+    json!({
+        "type": "function",
+        "function": {
+            "name": wire_tool_name(&tool.name),
+            "description": tool.description,
+            "parameters": tool.parameters,
+        }
+    })
+}
+
+fn responses_tool_definition(tool: &ToolDefinition) -> Value {
+    json!({
+        "type": "function",
+        "name": wire_tool_name(&tool.name),
+        "description": tool.description,
+        "parameters": tool.parameters,
+    })
+}
+
+fn anthropic_tool_definition(tool: &ToolDefinition) -> Value {
+    json!({
+        "name": wire_tool_name(&tool.name),
+        "description": tool.description,
+        "input_schema": tool.parameters,
+    })
+}
+
+fn anthropic_wire_messages(message: &WireMessage) -> Vec<Value> {
+    match message {
+        WireMessage::User { text, images } => vec![json!({
+            "role": "user",
+            "content": anthropic_user_content(text, images),
+        })],
+        WireMessage::Assistant { text, tool_calls } => {
+            let mut blocks: Vec<Value> = text.iter().map(|text| json!({ "type": "text", "text": text })).collect();
+            blocks.extend(tool_calls.iter().map(|call| json!({
+                "type": "tool_use",
+                "id": call.id,
+                "name": wire_tool_name(&call.name),
+                "input": call.input,
+            })));
+            vec![json!({ "role": "assistant", "content": blocks })]
+        }
+        WireMessage::ToolResults(results) => vec![json!({
+            "role": "user",
+            "content": results.iter().map(|result| json!({
+                "type": "tool_result",
+                "tool_use_id": result.id,
+                "content": result.content,
+            })).collect::<Vec<_>>(),
+        })],
+    }
+}
+
+fn responses_wire_messages(message: &WireMessage) -> Vec<Value> {
+    match message {
+        WireMessage::User { text, images } => {
+            let mut parts = vec![json!({ "type": "input_text", "text": text })];
+            for image in images {
+                parts.push(json!({
+                    "type": "input_image",
+                    "image_url": format!("data:{};base64,{}", image.media_type, image.data_base64),
+                    "detail": "auto"
+                }));
+            }
+            vec![json!({ "role": "user", "content": parts })]
+        }
+        WireMessage::Assistant { text, tool_calls } => {
+            let mut items = Vec::new();
+            if let Some(text) = text {
+                items.push(json!({
+                    "role": "assistant",
+                    "content": [{ "type": "output_text", "text": text }],
+                }));
+            }
+            items.extend(tool_calls.iter().map(|call| json!({
+                "type": "function_call",
+                "call_id": call.id,
+                "name": wire_tool_name(&call.name),
+                "arguments": call.input.to_string(),
+            })));
+            items
+        }
+        WireMessage::ToolResults(results) => results.iter().map(|result| json!({
+            "type": "function_call_output",
+            "call_id": result.id,
+            "output": result.content,
+        })).collect(),
     }
 }
 
@@ -1375,6 +1849,7 @@ mod tests {
             max_context_size: None,
             custom_headers: BTreeMap::new(),
             streaming_enabled: None,
+            native_tools: None,
         }
     }
 
@@ -1742,6 +2217,243 @@ mod tests {
             let body = client.openai_like_body("system", "user", &[], true, false);
             assert!(body.get("response_format").is_none());
         }
+    }
+
+    fn native_test_tools() -> Vec<ToolDefinition> {
+        vec![
+            ToolDefinition {
+                name: "wiki.search".to_string(),
+                description: "search".to_string(),
+                parameters: json!({"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}),
+            },
+            ToolDefinition {
+                name: "wiki.read_page".to_string(),
+                description: "read".to_string(),
+                parameters: json!({"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}),
+            },
+        ]
+    }
+
+    fn native_test_messages() -> Vec<WireMessage> {
+        vec![
+            WireMessage::User { text: "问题".to_string(), images: Vec::new() },
+            WireMessage::Assistant {
+                text: Some("先查".to_string()),
+                tool_calls: vec![NativeToolCall {
+                    id: "call_1".to_string(),
+                    name: "wiki.search".to_string(),
+                    input: json!({"query": "证据"}),
+                }],
+            },
+            WireMessage::ToolResults(vec![ToolResult { id: "call_1".to_string(), content: "命中".to_string() }]),
+        ]
+    }
+
+    /// OpenAI chat completions：tools 结构、tool_calls 解析与 tool 消息回填。
+    #[tokio::test]
+    async fn openai_native_turn_sends_tools_and_parses_tool_calls() {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}/v1", server.server_addr());
+        let worker = std::thread::spawn(move || {
+            let mut request = server.recv_timeout(Duration::from_secs(10)).unwrap().unwrap();
+            let body: Value = serde_json::from_reader(request.as_reader()).unwrap();
+            assert_eq!(body["tools"][0]["type"], "function");
+            // 线上协议里点号被合法化为下划线，避免网关拒绝 function name。
+            assert_eq!(body["tools"][0]["function"]["name"], "wiki_search");
+            assert_eq!(body["tool_choice"], "auto");
+            let messages = body["messages"].as_array().unwrap();
+            assert_eq!(messages[0]["role"], "system");
+            assert_eq!(messages[2]["role"], "assistant");
+            assert_eq!(messages[2]["tool_calls"][0]["id"], "call_1");
+            assert_eq!(messages[2]["tool_calls"][0]["function"]["name"], "wiki_search");
+            assert_eq!(messages[3]["role"], "tool");
+            assert_eq!(messages[3]["tool_call_id"], "call_1");
+            request.respond(tiny_http::Response::from_string(json!({
+                "choices": [{"message": {"role": "assistant", "content": null, "tool_calls": [
+                    {"id": "call_2", "type": "function", "function": {"name": "wiki_read_page", "arguments": "{\"path\":\"wiki/a.md\"}"}}
+                ]}, "finish_reason": "tool_calls"}],
+                "usage": {"completion_tokens": 7}
+            }).to_string()).with_header(tiny_http::Header::from_bytes("Content-Type", "application/json").unwrap())).unwrap();
+        });
+        let mut cfg = config("custom");
+        cfg.custom_endpoint = endpoint;
+        let turn = LlmClient::new(cfg).unwrap()
+            .generate_turn_with_tools("system", &native_test_messages(), &native_test_tools(), 1024)
+            .await.unwrap();
+        worker.join().unwrap();
+        assert_eq!(turn.tool_calls[0].name, "wiki.read_page");
+        assert_eq!(turn.tool_calls[0].input["path"], "wiki/a.md");
+        assert_eq!(turn.output_tokens, Some(7));
+        assert!(turn.text.is_none());
+    }
+
+    /// Anthropic messages：tools 用 input_schema，返回 tool_use 块。
+    #[tokio::test]
+    async fn anthropic_native_turn_uses_input_schema_and_tool_use_blocks() {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}/v1", server.server_addr());
+        let worker = std::thread::spawn(move || {
+            let mut request = server.recv_timeout(Duration::from_secs(10)).unwrap().unwrap();
+            let body: Value = serde_json::from_reader(request.as_reader()).unwrap();
+            assert_eq!(body["tools"][0]["name"], "wiki_search");
+            assert!(body["tools"][0].get("input_schema").is_some());
+            let messages = body["messages"].as_array().unwrap();
+            assert_eq!(messages[1]["content"][0]["type"], "text");
+            assert_eq!(messages[1]["content"][1]["type"], "tool_use");
+            assert_eq!(messages[1]["content"][1]["name"], "wiki_search");
+            assert_eq!(messages[2]["content"][0]["type"], "tool_result");
+            request.respond(tiny_http::Response::from_string(json!({
+                "content": [
+                    {"type": "text", "text": "查到了"},
+                    {"type": "tool_use", "id": "toolu_1", "name": "wiki_search", "input": {"query": "再查"}}
+                ],
+                "stop_reason": "tool_use",
+                "usage": {"output_tokens": 9}
+            }).to_string()).with_header(tiny_http::Header::from_bytes("Content-Type", "application/json").unwrap())).unwrap();
+        });
+        // 使用 custom + anthropic_messages 指向本地服务，避免打到真实 API。
+        let mut cfg = config("custom");
+        cfg.custom_endpoint = endpoint;
+        cfg.api_mode = Some("anthropic_messages".to_string());
+        let turn = LlmClient::new(cfg).unwrap()
+            .generate_turn_with_tools("system", &native_test_messages(), &native_test_tools(), 1024)
+            .await.unwrap();
+        worker.join().unwrap();
+        assert_eq!(turn.text.as_deref(), Some("查到了"));
+        assert_eq!(turn.tool_calls[0].id, "toolu_1");
+        assert_eq!(turn.tool_calls[0].input["query"], "再查");
+    }
+
+    /// OpenAI responses：function 工具与 function_call / function_call_output。
+    #[tokio::test]
+    async fn responses_native_turn_uses_function_call_items() {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}/v1", server.server_addr());
+        let worker = std::thread::spawn(move || {
+            let mut request = server.recv_timeout(Duration::from_secs(10)).unwrap().unwrap();
+            assert_eq!(request.url(), "/v1/responses");
+            let body: Value = serde_json::from_reader(request.as_reader()).unwrap();
+            assert_eq!(body["tools"][0]["type"], "function");
+            assert_eq!(body["tools"][0]["name"], "wiki_search");
+            let input = body["input"].as_array().unwrap();
+            assert!(input.iter().any(|item| item["type"] == "function_call"));
+            assert!(input.iter().any(|item| item["type"] == "function_call_output"));
+            assert!(input.iter().any(|item| item["type"] == "function_call" && item["name"] == "wiki_search"));
+            request.respond(tiny_http::Response::from_string(json!({
+                "status": "completed",
+                "output": [
+                    {"type": "message", "content": [{"type": "output_text", "text": "完成"}]},
+                    {"type": "function_call", "call_id": "fc_1", "name": "wiki_search", "arguments": "{\"query\":\"x\"}"}
+                ],
+                "usage": {"output_tokens": 4}
+            }).to_string()).with_header(tiny_http::Header::from_bytes("Content-Type", "application/json").unwrap())).unwrap();
+        });
+        let mut cfg = config("custom");
+        cfg.custom_endpoint = endpoint;
+        cfg.api_mode = Some("openai_responses".to_string());
+        let turn = LlmClient::new(cfg).unwrap()
+            .generate_turn_with_tools("system", &native_test_messages(), &native_test_tools(), 1024)
+            .await.unwrap();
+        worker.join().unwrap();
+        assert_eq!(turn.text.as_deref(), Some("完成"));
+        assert_eq!(turn.tool_calls[0].id, "fc_1");
+    }
+
+    /// 网关拒绝 tools 时必须返回可降级错误，而不是普通失败。
+    #[tokio::test]
+    async fn native_tools_rejection_is_marked_for_fallback() {
+        for (status, body) in [
+            (400u16, json!({"error": {"message": "tools are not supported by this model"}})),
+            (422, json!({"error": "unknown field: tools"})),
+        ] {
+            let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+            let endpoint = format!("http://{}/v1", server.server_addr());
+            let worker = std::thread::spawn(move || {
+                let request = server.recv_timeout(Duration::from_secs(10)).unwrap().unwrap();
+                request.respond(tiny_http::Response::from_string(body.to_string())
+                    .with_status_code(status)
+                    .with_header(tiny_http::Header::from_bytes("Content-Type", "application/json").unwrap())).unwrap();
+            });
+            let mut cfg = config("custom");
+            cfg.custom_endpoint = endpoint;
+            let error = LlmClient::new(cfg).unwrap()
+                .generate_turn_with_tools("system", &native_test_messages(), &native_test_tools(), 1024)
+                .await.unwrap_err();
+            worker.join().unwrap();
+            assert!(is_tools_unsupported_error(&error), "{error}");
+        }
+    }
+
+    /// 不相关的 400 不能被误判成「不支持 tools」，否则真实错误会被静默重试。
+    #[tokio::test]
+    async fn unrelated_bad_request_is_not_treated_as_tools_rejection() {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}/v1", server.server_addr());
+        let worker = std::thread::spawn(move || {
+            let request = server.recv_timeout(Duration::from_secs(10)).unwrap().unwrap();
+            request.respond(tiny_http::Response::from_string(json!({"error": "invalid api key"}).to_string())
+                .with_status_code(400)
+                .with_header(tiny_http::Header::from_bytes("Content-Type", "application/json").unwrap())).unwrap();
+        });
+        let mut cfg = config("custom");
+        cfg.custom_endpoint = endpoint;
+        let error = LlmClient::new(cfg).unwrap()
+            .generate_turn_with_tools("system", &native_test_messages(), &native_test_tools(), 1024)
+            .await.unwrap_err();
+        worker.join().unwrap();
+        assert!(!is_tools_unsupported_error(&error));
+        assert!(error.contains("invalid api key"));
+    }
+
+    /// one-api / new-api 这类网关在 function name 或 schema 不合法时返回
+    /// 400002 + "tools is invalid ... malformed"；这属于 tools 结构问题，
+    /// 必须降级到文本协议，而不是把 400 直接抛给用户。
+    #[test]
+    fn tools_rejection_with_invalid_schema_falls_back_to_text_protocol() {
+        let body = json!({
+            "error": {
+                "message": "The request parameter tools is invalid: function name or schema definition is malformed. Please check the tools definition.",
+                "type": "invalid_request_error",
+                "param": "",
+                "code": "400002"
+            }
+        })
+        .to_string();
+        let message = classify_tools_rejection(reqwest::StatusCode::BAD_REQUEST, &body);
+        assert!(message.starts_with(TOOLS_REJECTED_PREFIX), "{message}");
+        assert!(is_tools_unsupported_error(&message));
+    }
+
+    /// 仅含 "invalid" 但与 tools 无关的 400 仍然不能被降级。
+    #[test]
+    fn invalid_without_tools_mention_is_not_downgraded() {
+        let message = classify_tools_rejection(
+            reqwest::StatusCode::BAD_REQUEST,
+            r#"{"error":{"message":"invalid api key","code":"400"}}"#,
+        );
+        assert!(!is_tools_unsupported_error(&message), "{message}");
+    }
+
+    #[test]
+    fn wire_tool_name_sanitizes_to_openai_charset() {
+        assert_eq!(wire_tool_name("wiki.search"), "wiki_search");
+        assert_eq!(wire_tool_name("source.read_file"), "source_read_file");
+        assert_eq!(wire_tool_name("workspace.write-file"), "workspace_write-file");
+        assert_eq!(wire_tool_name("a b/c:d"), "a_b_c_d");
+        assert_eq!(wire_tool_name(""), "tool");
+        let long = "x".repeat(100);
+        assert_eq!(wire_tool_name(&long).len(), 64);
+        assert!(wire_tool_name("工具名字").chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-'));
+    }
+
+    #[test]
+    fn internal_tool_name_maps_wire_names_back() {
+        let tools = native_test_tools();
+        assert_eq!(internal_tool_name("wiki_search", &tools), "wiki.search");
+        assert_eq!(internal_tool_name("wiki_read_page", &tools), "wiki.read_page");
+        // 上游直接返回原名或未声明的名字时原样透传。
+        assert_eq!(internal_tool_name("wiki.search", &tools), "wiki.search");
+        assert_eq!(internal_tool_name("unknown_tool", &tools), "unknown_tool");
     }
 
     /// 即使截断结果碰巧是合法 JSON，也不能把供应商标记为 length 的响应交给写入链路。

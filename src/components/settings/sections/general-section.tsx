@@ -61,6 +61,22 @@ export function GeneralSection({ draft, setDraft }: Props) {
         </div>
       </label>
 
+      <label className="flex items-start gap-2">
+        <input
+          type="checkbox"
+          role="switch"
+          checked={draft.detailedIngestLogs}
+          onChange={(event) => setDraft("detailedIngestLogs", event.target.checked)}
+          className="mt-0.5 h-4 w-4"
+        />
+        <div className="space-y-1">
+          <span className="text-sm">{t("settings.sections.general.detailedIngestLogs")}</span>
+          <p className="text-xs text-muted-foreground">
+            {t("settings.sections.general.detailedIngestLogsHint")}
+          </p>
+        </div>
+      </label>
+
       <div className="space-y-2">
         <Label>{t("settings.sections.general.closeBehavior", { defaultValue: "When closing the window" })}</Label>
         <div className="grid gap-2">

@@ -6,14 +6,13 @@ import { Plus, Trash2, MessageSquare, X, Maximize2, FolderOpen, FileText, ListTr
 import { Button } from "@/components/ui/button"
 import { ChatMessage, StreamingMessage, useSourceFiles, type ChatReferencePreview } from "./chat-message"
 import { ChatInput, type ChatSendOptions } from "./chat-input"
-import { useChatStore, chatMessagesToLLM, type MessageImage, type MessageReference } from "@/stores/chat-store"
+import { useChatStore, chatMessagesToLLM, type MessageImage, type MessageReference, type ReviewAction } from "@/stores/chat-store"
 import { useWikiStore } from "@/stores/wiki-store"
 import { resolveTaskLlmConfig } from "@/lib/llm-task-routing"
 import { isReasoningOnlyResponseError, streamChat } from "@/lib/llm-client"
 import { supportsImageInput } from "@/lib/llm-providers"
 import { deleteFile, openPathInProject, readFile } from "@/commands/fs"
 import { getFileName, isAbsolutePath, normalizePath } from "@/lib/path-utils"
-import { hasConfiguredAnyTxt } from "@/lib/anytxt-search"
 import type { ChatAgentEvent, ChatAgentFileChange, ChatAgentStep, ChatUserInputRequest } from "@/lib/chat-agent-types"
 import type { ChatMessage as LlmChatMessage, ContentBlock } from "@/lib/llm-client"
 import { FilePreview } from "@/components/editor/file-preview"
@@ -26,7 +25,8 @@ import { summarizeAgentFileChange } from "@/lib/agent-file-activity"
 import { ReferenceKnowledgeGraph } from "@/components/chat/reference-knowledge-graph"
 import { ReviewConversationStarters } from "@/components/review/review-conversation-starters"
 import { ReviewConversationHeader } from "@/components/review/review-conversation-header"
-import { reviewChatMessage, reviewContextFiles } from "@/lib/review-chat"
+import { reviewChatMessage, reviewCodePages, reviewContextFiles, reviewForConversation, reviewWireContext } from "@/lib/review-chat"
+import { resolveConversationCodeBindings, resolvePageCodeBindings, type ConversationCodeBinding } from "@/lib/conversation-code-bindings"
 import { useReviewStore } from "@/stores/review-store"
 import { ChatRunRegistry } from "@/lib/chat-runs"
 
@@ -90,7 +90,7 @@ interface AvailableAgentSkill {
   source: string
 }
 
-type ContextDetailCategory = "wiki" | "graph" | "web" | "anytxt" | "workspace" | "external"
+type ContextDetailCategory = "wiki" | "graph" | "web" | "code" | "workspace" | "external"
 
 interface ContextDetailItem extends MessageReference {
   content: string
@@ -101,8 +101,8 @@ interface ContextDetailItem extends MessageReference {
 function contextDetailCategory(reference: MessageReference): ContextDetailCategory {
   const source = reference.source?.trim().toLowerCase()
   if (source === "graph") return "graph"
-  if (source === "anytxt") return "anytxt"
   if (source === "web") return "web"
+  if (source === "code") return "code"
   if (reference.kind === "workspace") return "workspace"
   if (reference.kind === "wiki") return "wiki"
   return "external"
@@ -283,17 +283,18 @@ function backendReferenceToMessageReference(ref: BackendAgentReference): Message
   const isWiki = ref.kind === "wiki" || ref.path.startsWith("wiki/")
   const isWeb = ref.kind === "web" || /^https?:\/\//i.test(ref.path)
   const isWorkspace = ref.kind === "workspace" || ref.path.startsWith("agent-workspace/")
+  const isCode = ref.kind === "code"
   const source =
-    isWorkspace ? "Workspace"
-      : ref.kind === "anytxt" ? "AnyTXT"
-      : ref.kind === "web" ? "Web"
-        : ref.kind === "source" ? "Source"
-          : ref.kind === "graph" ? "Graph"
-            : undefined
+    isCode ? "Code"
+      : isWorkspace ? "Workspace"
+        : ref.kind === "web" ? "Web"
+          : ref.kind === "source" ? "Source"
+            : ref.kind === "graph" ? "Graph"
+              : undefined
   return {
     title: ref.title,
     path: ref.path,
-    kind: isWiki ? "wiki" : isWorkspace ? "workspace" : "external",
+    kind: isCode ? "code" : isWiki ? "wiki" : isWorkspace ? "workspace" : "external",
     source,
     url: isWeb ? ref.path : undefined,
     snippet: ref.snippet,
@@ -369,7 +370,7 @@ function normalizeBackendToolName(tool: string) {
   if (normalized === "source_search") return "project_file_read" as const
   if (normalized === "graph_search") return "graph_search" as const
   if (normalized === "web_search") return "web_search" as const
-  if (normalized === "anytxt_search") return "anytxt_search" as const
+  if (normalized === "code_search" || normalized === "code_read") return "code_search" as const
   if (normalized === "shell_exec") return "shell_exec" as const
   return "unknown_tool" as const
 }
@@ -396,7 +397,7 @@ function backendToolToAgentEvent(event: BackendAgentToolEvent): ChatAgentEvent {
   const tool = normalizeBackendToolName(event.tool)
   const stage =
     tool === "web_search" ? "searching_web"
-      : tool === "anytxt_search" ? "searching_anytxt"
+        : tool === "code_search" ? "searching_code"
         : tool === "graph_search" ? "searching_graph"
           : tool === "project_file_read" ? "reading_context"
             : tool === "wiki_search" ? "searching_wiki"
@@ -468,14 +469,14 @@ export function ChatPanel({ compact = false }: { compact?: boolean }) {
   const removeLastAssistantMessage = useChatStore((s) => s.removeLastAssistantMessage)
   const maxHistoryMessages = useChatStore((s) => s.maxHistoryMessages)
   const useWebSearch = useChatStore((s) => s.useWebSearch)
-  const useAnyTxtSearch = useChatStore((s) => s.useAnyTxtSearch)
+  const useCodeSearch = useChatStore((s) => s.useCodeSearch)
   const agentMode = useChatStore((s) => s.agentMode)
   const retrievalMode = useChatStore((s) => s.retrievalMode)
   const selectedSkills = useChatStore((s) => s.selectedSkills)
   const selectedContextFiles = useChatStore((s) => s.selectedContextFiles)
   const disabledSkills = useChatStore((s) => s.disabledSkills)
   const setUseWebSearch = useChatStore((s) => s.setUseWebSearch)
-  const setUseAnyTxtSearch = useChatStore((s) => s.setUseAnyTxtSearch)
+  const setUseCodeSearch = useChatStore((s) => s.setUseCodeSearch)
   const setAgentMode = useChatStore((s) => s.setAgentMode)
   const setRetrievalMode = useChatStore((s) => s.setRetrievalMode)
   const setSelectedSkills = useChatStore((s) => s.setSelectedSkills)
@@ -499,7 +500,6 @@ export function ChatPanel({ compact = false }: { compact?: boolean }) {
     [baseLlmConfig, providerConfigs, taskModelRouting, projectLlmOverride, customLlmPresets],
   )
   const searchApiConfig = useWikiStore((s) => s.searchApiConfig)
-  const anyTxtAvailable = hasConfiguredAnyTxt(searchApiConfig.anyTxt)
   const imageInputAvailable = supportsImageInput(llmConfig)
   const availableContextFiles = useMemo(() => {
     if (!project) return []
@@ -603,6 +603,7 @@ export function ChatPanel({ compact = false }: { compact?: boolean }) {
     lastMessage?.id ?? "",
     lastMessage?.content.length ?? 0,
     activeStreaming ? streamingContent.length : 0,
+    activeAgentEvents.length,
   ].join(":")
 
   // Auto-scroll to bottom when messages change or streaming content updates
@@ -730,10 +731,11 @@ export function ChatPanel({ compact = false }: { compact?: boolean }) {
       text: string,
       images: MessageImage[] = [],
       options?: InternalChatSendOptions,
+      reviewActions?: ReviewAction[],
     ) => {
       const sendOptions = options ?? {
         useWebSearch: useChatStore.getState().useWebSearch,
-        useAnyTxtSearch: useChatStore.getState().useAnyTxtSearch,
+        useCodeSearch: useChatStore.getState().useCodeSearch,
         agentMode: useChatStore.getState().agentMode,
         retrievalMode: useChatStore.getState().retrievalMode,
         skills: useChatStore.getState().selectedSkills,
@@ -759,21 +761,52 @@ export function ChatPanel({ compact = false }: { compact?: boolean }) {
       // 每轮补充审阅目标与最新条目引用，不依赖可能已截断的聊天历史。
       const reviewSnapshot = useChatStore.getState().conversations.find((conversation) => conversation.id === convId)?.reviewContext
       const currentReview = useReviewStore.getState().items.find((item) => item.id === reviewSnapshot?.id)
-      const review = reviewSnapshot ? currentReview ?? reviewSnapshot : undefined
-      const requestText = reviewChatMessage(text, review)
+      const review = reviewSnapshot
+        ? reviewForConversation(currentReview ?? reviewSnapshot, conversationMessages(convId))
+        : undefined
+      const verifySource = reviewActions?.includes("verify")
+      const requestText = reviewChatMessage(text, review, reviewActions)
+      const wireReview = review ? reviewWireContext(review, reviewActions) : undefined
       const requestContextFiles = [...new Set([
         ...(review && project ? reviewContextFiles(project.path, review) : []),
         ...sendOptions.contextFiles,
       ])]
+      // 审阅选项只使用关联页面的绑定，不改变或扩大用户的全局开关。
+      let codeBindings: ConversationCodeBinding[] = []
+      if (project?.path) {
+        try {
+          if (verifySource) {
+            if (review) codeBindings = await resolvePageCodeBindings(project.path, reviewCodePages(project.path, review))
+          } else if (sendOptions.useCodeSearch) {
+            codeBindings = await resolveConversationCodeBindings(project.path)
+          } else if (review) {
+            codeBindings = await resolvePageCodeBindings(project.path, review.affectedPages ?? [])
+          }
+        } catch (error) {
+          console.error("[chat] failed to resolve code bindings:", error)
+          codeBindings = []
+        }
+      }
+      const codeEnabled = codeBindings.length > 0
+      // 只有开关打开时才提示未绑定；审阅会话的自动授权失败不打扰用户。
+      const codeUnboundNotice = !verifySource && sendOptions.useCodeSearch && !codeEnabled
 
       const run = runRegistry.start(convId)
       if (!run) return
+
+      // 开了开关却没有绑定源码时给出可见提示；同一会话只提示一次，避免每轮刷屏。
+      if (codeUnboundNotice && !sendOptions.suppressUserMessage) {
+        const notice = t("chat.useCodeSearchUnbound")
+        if (!conversationMessages(convId).some((message) => message.role === "system" && message.content === notice)) {
+          addMessageToConversation(convId, "system", notice)
+        }
+      }
 
       if (!sendOptions.suppressUserMessage) {
         const messageContextFiles = project
           ? requestContextFiles.map((path) => projectAbsolutePath(project.path, path))
           : []
-        addMessageToConversation(convId, "user", text, images, messageContextFiles)
+        addMessageToConversation(convId, "user", text, images, messageContextFiles, reviewActions)
       }
       let finalized = false
       const controller = run.controller
@@ -787,6 +820,11 @@ export function ChatPanel({ compact = false }: { compact?: boolean }) {
       }
 
       try {
+        if (verifySource && !codeEnabled && reviewActions?.every((action) => action === "verify")) {
+          finalized = true
+          finalizeStreamForConversation(convId, t("review.starters.verificationUnavailable"), undefined)
+          return
+        }
         const useBackendAgent =
           llmConfig.provider !== "claude-code" &&
           llmConfig.provider !== "codex-cli"
@@ -1041,7 +1079,7 @@ export function ChatPanel({ compact = false }: { compact?: boolean }) {
               llmConfig,
               request: {
                 message: text,
-                reviewContext: review,
+                reviewContext: wireReview,
                 sessionId: convId,
                 runId: backendRunId,
                 mode: sendOptions.agentMode,
@@ -1050,8 +1088,9 @@ export function ChatPanel({ compact = false }: { compact?: boolean }) {
                 tools: {
                   wiki: true,
                   web: sendOptions.useWebSearch,
-                  anytxt: sendOptions.useAnyTxtSearch,
+                  code: codeEnabled,
                 },
+                codeBindings,
                 topK: sendOptions.agentMode === "deep" ? 16 : 10,
                 includeContent: sendOptions.agentMode === "deep",
                 history: activeConvMessages,
@@ -1123,7 +1162,7 @@ export function ChatPanel({ compact = false }: { compact?: boolean }) {
           llmConfig,
           request: {
             message: text,
-            reviewContext: review,
+            reviewContext: wireReview,
             sessionId: convId,
             runId: backendRunId,
             persistSession: false,
@@ -1133,8 +1172,9 @@ export function ChatPanel({ compact = false }: { compact?: boolean }) {
             tools: {
               wiki: true,
               web: sendOptions.useWebSearch,
-              anytxt: sendOptions.useAnyTxtSearch,
+              code: codeEnabled,
             },
+            codeBindings,
             topK: sendOptions.agentMode === "deep" ? 16 : 10,
             includeContent: sendOptions.agentMode === "deep",
             skills: requestSkills,
@@ -1343,7 +1383,7 @@ export function ChatPanel({ compact = false }: { compact?: boolean }) {
     }
     // Re-send with the original text AND images so a regenerated turn
     // keeps the same vision context.
-    handleSend(lastUserMsg.content, lastUserMsg.images ?? [])
+    handleSend(lastUserMsg.content, lastUserMsg.images ?? [], undefined, lastUserMsg.reviewActions)
   }, [activeStreaming, removeLastAssistantMessage, handleSend])
 
   const handleApproveShellCommand = useCallback(async (command: string, assistantMessageId: string) => {
@@ -1387,7 +1427,7 @@ export function ChatPanel({ compact = false }: { compact?: boolean }) {
     try {
       await handleSend(resumeMessage, priorUser.images ?? [], {
         useWebSearch: useChatStore.getState().useWebSearch,
-        useAnyTxtSearch: useChatStore.getState().useAnyTxtSearch,
+        useCodeSearch: useChatStore.getState().useCodeSearch,
         agentMode: useChatStore.getState().agentMode,
         retrievalMode: useChatStore.getState().retrievalMode,
         skills: useChatStore.getState().selectedSkills,
@@ -1397,7 +1437,7 @@ export function ChatPanel({ compact = false }: { compact?: boolean }) {
         shellCommand: command.trim(),
         suppressUserMessage: true,
         historyOverride: resumeHistory,
-      })
+      }, priorUser.reviewActions)
     } finally {
       setApprovingShellMessageId(null)
     }
@@ -1419,7 +1459,7 @@ export function ChatPanel({ compact = false }: { compact?: boolean }) {
     ].join("\n")
     handleSend(resumeMessage, [], {
       useWebSearch: useChatStore.getState().useWebSearch,
-      useAnyTxtSearch: useChatStore.getState().useAnyTxtSearch,
+      useCodeSearch: useChatStore.getState().useCodeSearch,
       agentMode: useChatStore.getState().agentMode,
       retrievalMode: useChatStore.getState().retrievalMode,
       skills: useChatStore.getState().selectedSkills,
@@ -1473,7 +1513,7 @@ export function ChatPanel({ compact = false }: { compact?: boolean }) {
                       review={reviewContext}
                       config={llmConfig}
                       disabled={activeStreaming}
-                      onSelect={(message) => { void handleSend(message) }}
+                      onSelect={(message, actions) => { void handleSend(message, [], undefined, actions) }}
                     />
                   )}
                   {activeMessages.map((msg, idx) => {
@@ -1497,7 +1537,7 @@ export function ChatPanel({ compact = false }: { compact?: boolean }) {
                       />
                     )
                   })}
-                  {activeStreaming && <StreamingMessage content={streamingContent} agentEvents={activeAgentEvents} />}
+                  {activeStreaming && <StreamingMessage key={activeStream?.runId ?? activeConversationId} startedAt={activeStream?.startedAt} content={streamingContent} agentEvents={activeAgentEvents} />}
                   <div ref={bottomRef} />
                 </div>
               </div>
@@ -1510,7 +1550,6 @@ export function ChatPanel({ compact = false }: { compact?: boolean }) {
           onStop={handleStop}
           isStreaming={activeStreaming}
           useWebSearch={useWebSearch}
-          useAnyTxtSearch={useAnyTxtSearch}
           agentMode={agentMode}
           retrievalMode={retrievalMode}
           availableSkills={availableSkills}
@@ -1518,12 +1557,12 @@ export function ChatPanel({ compact = false }: { compact?: boolean }) {
           availableContextFiles={availableContextFiles}
           selectedContextFiles={selectedContextFiles}
           onUseWebSearchChange={setUseWebSearch}
-          onUseAnyTxtSearchChange={setUseAnyTxtSearch}
+          useCodeSearch={useCodeSearch}
+          onUseCodeSearchChange={setUseCodeSearch}
           onAgentModeChange={setAgentMode}
           onRetrievalModeChange={setRetrievalMode}
           onSelectedSkillsChange={setSelectedSkills}
           onSelectedContextFilesChange={setSelectedContextFiles}
-          anyTxtAvailable={anyTxtAvailable}
           imageInputAvailable={imageInputAvailable}
           placeholder={t("chat.typeAMessage")}
         />
@@ -1890,11 +1929,11 @@ function ContextDetailsPanel({
       wiki: t("chat.contextCategoryWiki"),
       graph: t("chat.contextCategoryGraph"),
       web: t("chat.contextCategoryWeb"),
-      anytxt: t("chat.contextCategoryAnyTxt"),
+      code: t("chat.contextCategoryCode"),
       workspace: t("chat.contextCategoryWorkspace"),
       external: t("chat.contextCategoryExternal"),
     }
-    const order: ContextDetailCategory[] = ["wiki", "graph", "web", "anytxt", "workspace", "external"]
+    const order: ContextDetailCategory[] = ["wiki", "graph", "web", "code", "workspace", "external"]
     return order.flatMap((category) => {
       const group = result.get(category)
       return group ? [[category, labels[category], group] as const] : []

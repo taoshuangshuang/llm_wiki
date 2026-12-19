@@ -100,3 +100,13 @@ describe("computeStructuralLint", () => {
     expect(findings.some((finding) => finding.page === "archive/foo.md")).toBe(true)
   })
 })
+
+it("仅自引和断链仍完全孤立，单向引用的两端均不孤立", () => {
+  const findings = computeStructuralLint([
+    { ...page(0, 3), outlinks: ["page-0", "missing", "#本页"] },
+    { ...page(1, 3), outlinks: ["page-2"] },
+    { ...page(2, 3), outlinks: [] },
+  ])
+  expect(findings.filter(item => item.isolated).map(item => item.page)).toEqual(["entities/page-0.md"])
+  expect(findings.filter(item => item.type === "broken-link")).toHaveLength(1)
+})

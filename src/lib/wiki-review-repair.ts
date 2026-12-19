@@ -11,7 +11,7 @@ import { parseSources } from "./sources-merge"
 import { embedPage } from "./embedding"
 import { extractPageTitle } from "./frontmatter"
 import { inspectStructure } from "./review-checks/format"
-import { normalizeStructure, repairRequest, REPAIR_RULES, VERIFY_RULES } from "./review-checks/repair"
+import { normalizeStructure, repairRequest } from "./review-checks/repair"
 
 interface Attempt {
   id: string
@@ -92,7 +92,7 @@ export async function repairWikiReviewIssues(
     const normalized = Object.entries(pages).map(([path, text]) => ({ path, content: normalizeStructure(text) }))
     const deterministic = stage === "format" && normalized.every((page) => !inspectStructure(page.path, page.content, schema).length)
     const plan = deterministic ? { reason: "规范化列表格式，保留正文", changes: normalized }
-      : await repairRequest(config, REPAIR_RULES, { stage, issues: fresh, pages, beforePages: pages, source: "", schema }, signal) as { reason: string; changes: { path: string; content: string }[] }
+      : await repairRequest(config, "generate", { stage, issues: fresh, pages, beforePages: pages, source: "", schema }, signal) as { reason: string; changes: { path: string; content: string }[] }
     if (!plan.reason || !Array.isArray(plan.changes) || !plan.changes.length) throw new Error("没有有效自动处理方案")
     for (const change of plan.changes) {
       if (!(change.path in pages) || typeof change.content !== "string" || !change.content.trim() || attempt.pages[change.path]) throw new Error("方案包含无效或重复路径")
@@ -107,7 +107,7 @@ export async function repairWikiReviewIssues(
     if (!Object.keys(attempt.pages).length) throw new Error("方案没有实际修改")
     attempt.reason = plan.reason
     await withProjectLock(projectPath, saveAttempt)
-    const verification = await repairRequest(config, VERIFY_RULES, { stage, issues: fresh, pages: attempt.pages, source: "", beforePages: pages }, signal) as { passed?: boolean; reason?: string }
+    const verification = await repairRequest(config, "verify", { stage, issues: fresh, pages: attempt.pages, source: "", beforePages: pages }, signal) as { passed?: boolean; reason?: string }
     if (verification.passed !== true || typeof verification.reason !== "string" || !verification.reason.trim()) throw new Error(verification.reason || "关键事实保留复核未通过")
     attempt.reason = verification.reason
     await withProjectLock(projectPath, async () => {

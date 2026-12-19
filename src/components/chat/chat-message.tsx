@@ -9,7 +9,7 @@ import "katex/dist/katex.min.css"
 import {
   Bot, User, FileText, BookmarkPlus, ChevronDown, ChevronRight, RefreshCw, Copy, Check,
   Users, Lightbulb, BookOpen, HelpCircle, GitMerge, BarChart3, Layout, Globe,
-  TrendingUp, Target, Sparkles, Image as ImageIcon, FileSearch, Terminal,
+  TrendingUp, Target, Sparkles, Image as ImageIcon, Terminal, Code2,
   ListTree,
 } from "lucide-react"
 import { openUrl } from "@tauri-apps/plugin-opener"
@@ -104,6 +104,8 @@ function ChatMessageImpl({
   const isSystem = message.role === "system"
   const isAssistant = message.role === "assistant"
   const [hovered, setHovered] = useState(false)
+  const { thinking, answer } = useMemo(() => separateThinking(message.content), [message.content])
+  const hasActivity = Boolean(thinking || message.agentSteps?.some((step) => step.type !== "final") || message.agentFileChanges?.length)
 
   return (
     <div
@@ -150,11 +152,10 @@ function ChatMessageImpl({
             ))}
           </div>
         )}
-        {isAssistant && (
-          (message.agentSteps?.some((step) => step.type !== "final") ?? false)
-          || (message.agentFileChanges?.length ?? 0) > 0
-        ) && (
+        {isAssistant && (hasActivity || message.elapsedMs !== undefined) && (
           <AgentTurnActivity
+            elapsedMs={message.elapsedMs}
+            thinking={thinking}
             steps={message.agentSteps ?? []}
             changes={message.agentFileChanges ?? []}
             canApproveShellCommand={Boolean(isLastAssistant && onApproveShellCommand)}
@@ -172,7 +173,7 @@ function ChatMessageImpl({
             {isUser ? (
               <p dir="auto" className="whitespace-pre-wrap break-words">{message.content}</p>
             ) : (
-              <MarkdownContent content={message.content} />
+              <MarkdownContent content={answer} />
             )}
           </div>
         )}
@@ -211,51 +212,61 @@ function ChatMessageImpl({
   )
 }
 
+function formatElapsed(ms: number, language: string) {
+  const seconds = Math.max(0, Math.floor(ms / 1000))
+  const format = (value: number, unit: string) =>
+    new Intl.NumberFormat(language, { style: "unit", unit, unitDisplay: "narrow" }).format(value)
+  return [
+    seconds >= 3600 && format(Math.floor(seconds / 3600), "hour"),
+    seconds >= 60 && format(Math.floor(seconds / 60) % 60, "minute"),
+    format(seconds % 60, "second"),
+  ].filter(Boolean).join(" ")
+}
+
+/** 只更新计时文字，切换会话后仍从本轮实际开始时间计时。 */
+function LiveElapsed({ startedAt }: { startedAt: number }) {
+  const { i18n } = useTranslation()
+  const [now, setNow] = useState(Date.now)
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), 1000)
+    return () => clearInterval(timer)
+  }, [])
+  return <span role="timer" className="tabular-nums">{formatElapsed(now - startedAt, i18n.language)}</span>
+}
+
+/** 运行时展开，完成时由消息组件重新渲染为收起的用时摘要。 */
+function ActivityDetails({ title, running = false, children }: {
+  title: React.ReactNode
+  running?: boolean
+  children: React.ReactNode
+}) {
+  return (
+    <details open={running} className="group/activity min-w-0 text-xs text-muted-foreground">
+      <summary className="flex w-fit max-w-full cursor-pointer list-none items-center gap-1.5 py-1 transition-colors hover:text-foreground [&::-webkit-details-marker]:hidden">
+        {title}
+        <ChevronRight aria-hidden className="h-3.5 w-3.5 shrink-0 transition-transform group-open/activity:rotate-90" />
+      </summary>
+      <div className="my-1 min-w-0 space-y-2 border-l border-border/60 pl-3">{children}</div>
+    </details>
+  )
+}
+
 function AgentTurnActivity({
+  elapsedMs,
+  thinking,
   steps,
   changes,
   canApproveShellCommand,
   onApproveShellCommand,
 }: {
+  elapsedMs?: number
+  thinking: string | null
   steps: ChatAgentStep[]
   changes: NonNullable<DisplayMessage["agentFileChanges"]>
   canApproveShellCommand?: boolean
   onApproveShellCommand?: (command: string) => void
 }) {
-  const { t } = useTranslation()
-  return (
-    <section className="rounded-md border border-border/50 bg-background/50" aria-label={t("chat.agentChanges.taskTitle")}>
-      <div className="flex items-center justify-between border-b border-border/50 px-2.5 py-1.5">
-        <span className="text-xs font-medium">{t("chat.agentChanges.taskTitle")}</span>
-        {changes.length > 0 && (
-          <span className="text-[10px] text-muted-foreground">
-            {t("chat.agentChanges.fileCount", { count: new Set(changes.map((change) => change.path)).size })}
-          </span>
-        )}
-      </div>
-      <SavedAgentActivity
-        steps={steps}
-        canApproveShellCommand={canApproveShellCommand}
-        onApproveShellCommand={onApproveShellCommand}
-        embedded
-      />
-      {changes.length > 0 && <AgentFileActivity changes={changes} embedded />}
-    </section>
-  )
-}
-
-function SavedAgentActivity({
-  steps,
-  canApproveShellCommand,
-  onApproveShellCommand,
-  embedded = false,
-}: {
-  steps: ChatAgentStep[]
-  canApproveShellCommand?: boolean
-  onApproveShellCommand?: (command: string) => void
-  embedded?: boolean
-}) {
-  const { t } = useTranslation()
+  const { t, i18n } = useTranslation()
   const events = useMemo<ChatAgentEvent[]>(() => steps
     .filter((step) => step.type !== "final")
     .map((step) => ({
@@ -274,10 +285,20 @@ function SavedAgentActivity({
       timestamp: step.timestamp,
     })), [steps])
   const shellCommand = useMemo(() => extractShellApprovalCommand(steps), [steps])
-  if (events.length === 0 && !shellCommand) return null
+  const fileCount = new Set(changes.map((change) => change.path)).size
+  const label = elapsedMs === undefined ? t("chat.agentChanges.taskTitle")
+    : t("chat.agentChanges.elapsed", { duration: formatElapsed(elapsedMs, i18n.language) })
+  if (!events.length && !thinking && !fileCount) {
+    return <span className="py-1 text-xs text-muted-foreground">{label}</span>
+  }
   return (
-    <div className={embedded ? "space-y-1 border-b border-border/40 px-2 py-1.5" : "space-y-1 rounded-md border border-border/50 bg-background/50 px-2 py-1"}>
-      {events.length > 0 && <AgentActivity events={events} compact />}
+    <>
+      <ActivityDetails title={<>{label}{fileCount > 0 && <span>· {t("chat.agentChanges.fileCount", { count: fileCount })}</span>}</>}>
+        {thinking && <div className="max-h-64 overflow-y-auto whitespace-pre-wrap break-words leading-relaxed">{thinking}</div>}
+        {events.length > 0 && <AgentActivity events={events} />}
+        {changes.length > 0 && <AgentFileActivity changes={changes} embedded />}
+      </ActivityDetails>
+      {/* 待审批命令需要用户直接操作，保持在折叠区外。 */}
       {shellCommand && canApproveShellCommand && (
         <button
           type="button"
@@ -292,7 +313,7 @@ function SavedAgentActivity({
           </code>
         </button>
       )}
-    </div>
+    </>
   )
 }
 
@@ -599,14 +620,15 @@ const REF_TYPE_CONFIG: Record<string, { icon: typeof FileText; color: string }> 
   overview: { icon: Layout, color: "text-yellow-500" },
   clip: { icon: Globe, color: "text-blue-400" },
   external: { icon: Globe, color: "text-sky-500" },
-  anytxt: { icon: FileSearch, color: "text-emerald-500" },
+  code: { icon: Code2, color: "text-emerald-500" },
   workspace: { icon: FileText, color: "text-cyan-500" },
 }
 
 function getRefType(path: string, page?: CitedPage): string {
   if (page?.kind === "workspace") return "workspace"
+  if (page?.kind === "code") return "code"
   if (page?.kind === "external") {
-    return page.source?.toLowerCase() === "anytxt" ? "anytxt" : "external"
+    return "external"
   }
   if (path.includes("raw/sources/")) return "clip"
   return inferWikiTypeFromPath(path) ?? "source"
@@ -629,12 +651,8 @@ function displayExternalPath(page: CitedPage): string {
   return raw
 }
 
-function isAnyTxtReference(page: CitedPage): boolean {
-  return page.kind === "external" && page.source?.toLowerCase() === "anytxt"
-}
-
 function referenceSourceLabel(page: CitedPage): string {
-  if (isAnyTxtReference(page)) return "AnyTXT"
+  if (page.kind === "code") return page.source || "Code"
   if (page.kind === "workspace") return "Workspace"
   if (page.kind === "external") return page.source || "Web"
   return "Wiki"
@@ -642,11 +660,9 @@ function referenceSourceLabel(page: CitedPage): string {
 
 function referenceLocator(page: CitedPage): string {
   if (page.kind === "external") return displayExternalPath(page)
+  // 源码引用保存为 "仓库绝对路径::仓库内相对路径"，展示时省略本机仓库前缀。
+  if (page.kind === "code") return page.path.split("::").slice(1).join("::") || page.path
   return page.path
-}
-
-function referenceSnippet(page: CitedPage): string {
-  return page.kind === "external" ? page.snippet?.trim() ?? "" : ""
 }
 
 function projectAbsolutePath(projectPath: string, path: string): string {
@@ -740,7 +756,7 @@ function CitedReferencesPanel({
         // Try the path verbatim first, then the same fallback set
         // the click-handler uses below — keeps "is the file on
         // disk" check consistent across the panel.
-        if (page.kind === "external" || page.kind === "workspace") {
+        if (page.kind === "external" || page.kind === "workspace" || page.kind === "code") {
           return [page.path, { count: 0, firstUrl: null }] as const
         }
         const id = getFileName(page.path.replace(/^wiki\//, "").replace(/\.md$/, ""))
@@ -883,10 +899,37 @@ function CitedReferencesPanel({
       }
       return
     }
+    if (page.kind === "code") {
+      // 源码引用只有已检索到的片段，不再从磁盘重读整文件；行号在标题中给出。
+      const [repository, relative] = [page.path.split("::")[0], page.path.split("::").slice(1).join("::")]
+      const previewContent = [
+        `# ${page.title}`,
+        "",
+        `**Repository:** ${repository}`,
+        `**Path:** ${relative || page.path}`,
+        "",
+        "## Source",
+        "",
+        "```",
+        page.snippet?.trim() || "(No source fragment returned.)",
+        "```",
+      ].join("\n")
+      if (onOpenReferencePreview) {
+        onOpenReferencePreview({
+          title: page.title,
+          path: relative || page.path,
+          source: page.source ?? "Code",
+          content: previewContent,
+          snippet: page.snippet ?? "",
+        })
+      } else {
+        openFileInPreview(`code-preview://${encodeURIComponent(page.path)}`, previewContent)
+      }
+      return
+    }
     if (page.kind === "external") {
       const target = page.url || page.path
       const displayPath = displayExternalPath(page)
-      const previewPath = `${isAnyTxtReference(page) ? "anytxt" : "external"}-preview://${encodeURIComponent(target || page.title)}`
       const previewContent = [
         `# ${page.title}`,
         "",
@@ -904,17 +947,6 @@ function CitedReferencesPanel({
           source: referenceSourceLabel(page),
           external: true,
           content: previewContent,
-          snippet: page.snippet ?? "",
-        })
-        return
-      }
-      if (isAnyTxtReference(page)) {
-        openFileInPreview(previewPath, previewContent)
-        useWikiStore.getState().setExternalPreview({
-          title: page.title,
-          path: previewPath,
-          source: referenceSourceLabel(page),
-          url: displayPath,
           snippet: page.snippet ?? "",
         })
         return
@@ -1099,7 +1131,9 @@ function CitedReferencesPanel({
             <div
               key={page.path}
               className="flex w-full items-center gap-1.5 rounded text-left"
-              title={page.kind === "external" ? `${referenceSourceLabel(page)}: ${referenceLocator(page)}` : page.path}
+              title={page.kind === "external" || page.kind === "code"
+                ? `${referenceSourceLabel(page)}: ${referenceLocator(page)}`
+                : page.path}
             >
               <span className="text-[10px] text-muted-foreground/60 w-4 shrink-0 text-right">[{i + 1}]</span>
               {/*
@@ -1134,18 +1168,13 @@ function CitedReferencesPanel({
                 <Icon className={`h-3 w-3 shrink-0 ${config.color}`} />
                 <span className="min-w-0 flex-1 text-foreground/80">
                   <span className="block truncate">{page.title}</span>
-                  {page.kind === "external" && (
+                  {(page.kind === "external" || page.kind === "code") && (
                     <span className="mt-0.5 block truncate text-[10px] text-muted-foreground/75">
                       {referenceLocator(page)}
                     </span>
                   )}
-                  {isAnyTxtReference(page) && referenceSnippet(page) && (
-                    <span className="mt-0.5 line-clamp-2 whitespace-normal text-[10px] leading-4 text-muted-foreground">
-                      {referenceSnippet(page)}
-                    </span>
-                  )}
                 </span>
-                {page.kind === "external" && (
+                {(page.kind === "external" || page.kind === "code") && (
                   <span className="shrink-0 rounded border border-border/60 bg-background/80 px-1 py-0 text-[10px] text-muted-foreground">
                     {referenceSourceLabel(page)}
                   </span>
@@ -1246,34 +1275,45 @@ function extractCitedPages(text: string): CitedPage[] {
 interface StreamingMessageProps {
   content: string
   agentEvents?: ChatAgentEvent[]
+  startedAt?: number
 }
 
-export function StreamingMessage({ content, agentEvents = [] }: StreamingMessageProps) {
+export function StreamingMessage({ content, agentEvents = [], startedAt }: StreamingMessageProps) {
+  const { t } = useTranslation()
   const { thinking, answer } = useMemo(() => separateThinking(content), [content])
-  const isThinking = thinking !== null && answer.length === 0
-
+  // 模型调用的开始/结束包含 token 统计，实时区只展示可读的工具进度。
+  const recent = agentEvents.filter((event) => event.stage !== "writing").slice(-3)
+  const title = (
+    <>
+      <span className="animate-pulse">{t(answer ? "chat.agent.writing" : "chat.agentChanges.working")}</span>
+      {startedAt !== undefined && <>· <LiveElapsed startedAt={startedAt} /></>}
+    </>
+  )
   return (
-    <div className="flex gap-2 flex-row">
+    <div className="flex flex-row gap-2">
       <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-muted text-muted-foreground">
         <Bot className="h-4 w-4" />
       </div>
-      <div className="max-w-[80%] rounded-lg px-3 py-2 text-[13px] leading-relaxed bg-muted text-foreground">
-        <AgentActivity events={agentEvents} />
-        {isThinking ? (
-          <StreamingThinkingBlock content={thinking} />
+      <div className="flex min-w-0 max-w-[80%] flex-col gap-1.5">
+        {recent.length || thinking ? (
+          <ActivityDetails running title={title}>
+            {recent.length > 0 && <AgentActivity events={recent} running />}
+            {thinking && <div className="line-clamp-3 whitespace-pre-wrap break-words leading-relaxed">{thinking.slice(-240)}</div>}
+          </ActivityDetails>
         ) : (
-          <>
-            {thinking && <ThinkingBlock content={thinking} />}
+          <div className="flex items-center gap-1.5 py-1 text-xs text-muted-foreground">{title}</div>
+        )}
+        {answer && (
+          <div className="rounded-lg bg-muted px-3 py-2 text-[13px] leading-relaxed text-foreground">
             <MarkdownContent content={answer} />
-            <span className="animate-pulse">▊</span>
-          </>
+          </div>
         )}
       </div>
     </div>
   )
 }
 
-function AgentActivity({ events, compact = false }: { events: ChatAgentEvent[]; compact?: boolean }) {
+function AgentActivity({ events, running = false }: { events: ChatAgentEvent[]; running?: boolean }) {
   const { t } = useTranslation()
   const visible = events.filter((event, index, arr) => {
     const prev = arr[index - 1]
@@ -1286,9 +1326,17 @@ function AgentActivity({ events, compact = false }: { events: ChatAgentEvent[]; 
   if (visible.length === 0) return null
 
   return (
-    <div className={`${compact ? "" : "mb-2 border-b border-border/40 pb-2"} flex flex-col gap-1.5`}>
+    <div className="flex flex-col gap-1.5 py-0.5">
       {visible.map((event, index) => {
-        const active = index === visible.length - 1
+        const active = running && index === visible.length - 1
+        const stage = t(`chat.agent.${event.stage}`)
+        const detail = running ? event.message?.split("\n", 1)[0].trim() : undefined
+        const count = detail?.match(/^(\d+) (?:result|source snippet)\(s\)/)
+        const file = detail?.match(/^(?:read|wrote) ((?:wiki|raw|agent-workspace)\/.+)$/)
+        let progress = detail?.split(";", 1)[0]
+        if (count) progress = t("chat.agent.resultCount", { count: Number(count[1]) })
+        else if (file) progress = getFileName(file[1])
+        else if (detail && /^(?:[\[{]|read source in |\d+ skill\(s\))/.test(detail)) progress = undefined
         const Icon = agentStageIcon(event.stage)
         return (
           <div
@@ -1307,13 +1355,13 @@ function AgentActivity({ events, compact = false }: { events: ChatAgentEvent[]; 
               <Icon className={`h-3.5 w-3.5 ${active ? "animate-pulse" : ""}`} />
             </span>
             <span className="truncate">
-              {event.message || t(`chat.agent.${event.stage}`)}
+              {running ? (progress && progress !== stage ? `${stage} · ${progress}` : stage) : event.message || stage}
               {event.query ? <span className="text-muted-foreground"> · {event.query}</span> : null}
-              {typeof event.count === "number" ? (
+              {!count && typeof event.count === "number" ? (
                 <span className="text-muted-foreground"> · {t("chat.agent.resultCount", { count: event.count })}</span>
               ) : null}
             </span>
-            {event.timestamp && (
+            {!running && event.timestamp && (
               <time className="ml-auto shrink-0 text-[10px] tabular-nums text-muted-foreground/70">
                 {new Date(event.timestamp).toLocaleTimeString([], {
                   hour: "2-digit",
@@ -1343,8 +1391,8 @@ function agentStageIcon(stage: ChatAgentEventStage) {
       return GitMerge
     case "searching_web":
       return Globe
-    case "searching_anytxt":
-      return FileSearch
+    case "searching_code":
+      return Code2
     case "reading_context":
       return Layout
     case "writing":
@@ -1355,9 +1403,7 @@ function agentStageIcon(stage: ChatAgentEventStage) {
   }
 }
 
-function MarkdownContent({ content }: { content: string }) {
-  // Strip hidden comments
-  const cleaned = content.replace(/<!--.*?-->/gs, "").trimEnd()
+function MarkdownContent({ content: answer }: { content: string }) {
 
   // Project path for resolving wiki-relative image src in chat
   // replies (LLM may surface images that came in via retrieved
@@ -1365,8 +1411,6 @@ function MarkdownContent({ content }: { content: string }) {
   // page). Same convention the file-preview uses.
   const projectPath = useWikiStore((s) => s.project?.path ?? null)
 
-  // Separate thinking blocks from main content
-  const { thinking, answer } = useMemo(() => separateThinking(cleaned), [cleaned])
   const processed = useMemo(() => processContent(answer), [answer])
   const renderLanguage = useMemo(() => detectLanguage(answer), [answer])
   const direction = getTextDirection(renderLanguage)
@@ -1374,7 +1418,6 @@ function MarkdownContent({ content }: { content: string }) {
 
   return (
     <div>
-      {thinking && <ThinkingBlock content={thinking} />}
       <div
         className="chat-markdown prose max-w-none dark:prose-invert prose-code:before:content-none prose-code:after:content-none"
         dir={direction}
@@ -1454,7 +1497,8 @@ function MarkdownContent({ content }: { content: string }) {
  * Separate <think>...</think> blocks from the main answer.
  * Handles multiple think blocks and partial (unclosed) thinking during streaming.
  */
-function separateThinking(text: string): { thinking: string | null; answer: string } {
+function separateThinking(content: string): { thinking: string | null; answer: string } {
+  const text = content.replace(/<!--.*?-->/gs, "").trimEnd()
   // Match complete <think>...</think> and <thinking>...</thinking> blocks
   const thinkRegex = /<think(?:ing)?>([\s\S]*?)<\/think(?:ing)?>/gi
   const thinkParts: string[] = []
@@ -1475,63 +1519,6 @@ function separateThinking(text: string): { thinking: string | null; answer: stri
 
   const thinking = thinkParts.length > 0 ? thinkParts.join("\n\n") : null
   return { thinking, answer }
-}
-
-/** Streaming thinking: shows latest ~5 lines rolling upward with animation */
-function StreamingThinkingBlock({ content }: { content: string }) {
-  const { t } = useTranslation()
-  const lines = content.split("\n").filter((l) => l.trim())
-  const visibleLines = lines.slice(-5)
-
-  return (
-    <div className="rounded-md border border-dashed border-amber-500/30 bg-amber-50/50 dark:bg-amber-950/20 px-2.5 py-2">
-      <div className="flex items-center gap-1.5 mb-1.5">
-        <span className="text-sm animate-pulse">💭</span>
-        <span className="text-xs font-medium text-amber-700 dark:text-amber-400">{t("chat.thinking")}</span>
-        <span className="text-[10px] text-amber-600/50 dark:text-amber-500/40">{t("chat.lineCount", { count: lines.length })}</span>
-      </div>
-      <div className="h-[5lh] overflow-hidden text-xs text-amber-800/70 dark:text-amber-300/60 font-mono leading-relaxed">
-        {visibleLines.map((line, i) => (
-          <div
-            key={lines.length - 5 + i}
-            className="truncate"
-            style={{ opacity: 0.4 + (i / visibleLines.length) * 0.6 }}
-          >
-            {line}
-          </div>
-        ))}
-        <span className="animate-pulse text-amber-500">▊</span>
-      </div>
-    </div>
-  )
-}
-
-/** Completed thinking: collapsed by default, click to expand */
-function ThinkingBlock({ content }: { content: string }) {
-  const { t } = useTranslation()
-  const [expanded, setExpanded] = useState(false)
-  const lines = content.split("\n").filter((l) => l.trim())
-
-  return (
-    <div className="mb-2 rounded-md border border-dashed border-amber-500/30 bg-amber-50/50 dark:bg-amber-950/20">
-      <button
-        type="button"
-        onClick={() => setExpanded(!expanded)}
-        className="flex w-full items-center gap-1.5 px-2.5 py-1.5 text-xs text-amber-700 dark:text-amber-400 hover:bg-amber-100/50 dark:hover:bg-amber-900/20 transition-colors"
-      >
-        <span className="text-sm">💭</span>
-        <span className="font-medium">{t("chat.thoughtLineCount", { count: lines.length })}</span>
-        <span className="text-amber-600/60 dark:text-amber-500/60">
-          {expanded ? "▼" : "▶"}
-        </span>
-      </button>
-      {expanded && (
-        <div className="border-t border-amber-500/20 px-2.5 py-2 text-xs text-amber-800/80 dark:text-amber-300/70 whitespace-pre-wrap max-h-64 overflow-y-auto font-mono leading-relaxed">
-          {content}
-        </div>
-      )}
-    </div>
-  )
 }
 
 /**

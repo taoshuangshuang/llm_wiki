@@ -104,6 +104,7 @@ export function initialDraft(
     apiMcpEnabled: apiConfig.mcpEnabled,
     apiToken: apiConfig.token,
     autostart: generalConfig.autostart,
+    detailedIngestLogs: generalConfig.detailedIngestLogs,
     closeBehavior: generalConfig.closeBehavior,
     uiLanguage,
     theme: theme ?? "system",

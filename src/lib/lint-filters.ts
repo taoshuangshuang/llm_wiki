@@ -23,7 +23,7 @@ export function filterLintItems(
   const ids = node ? descendantIds(node) : new Set([filters.moduleId])
   const query = filters.query.trim().toLocaleLowerCase()
   return items.filter((item) => {
-    if (filters.type && item.type !== filters.type) return false
+    if (filters.type === "isolated" ? !item.isolated : filters.type && item.type !== filters.type) return false
     const pages = [...new Set([item.page, ...(item.affectedPages ?? []), ...(item.reviewItem?.affectedPages ?? [])])]
     if (filters.moduleId && !pages.some((page) =>
       (modules.get(lintPageKey(page)) ?? [UNCLASSIFIED_ID]).some((id) => ids.has(id)))) return false

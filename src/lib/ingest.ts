@@ -1,3 +1,5 @@
+import { planIngestRelations, insertRelationNote, type PageRelation, type PendingRelation } from "./ingest-relations"
+import { listIngestRunSummaries, listIngestDocumentSummaries, type IngestRunSummary } from "./ingest-history-summary"
 import {
   createDirectory,
   deleteFile,
@@ -24,9 +26,9 @@ import {
 import { parseSources, writeSources } from "@/lib/sources-merge"
 import { checkIngestCache, saveIngestCache } from "@/lib/ingest-cache"
 import { hasWikiSection, maintainWikiReferences, referencedWikiAnchors } from "./wiki-reference-maintenance"
-import { mapWikiBodyText, normalizeWikiFileLinks, sanitizeIngestedFileContent } from "@/lib/ingest-sanitize"
+import { expandConfluenceSourceLinks, mapWikiBodyText, missingNewWikiMedia, normalizeWikiFileLinks, omitMissingWikiMedia, sanitizeIngestedFileContent } from "@/lib/ingest-sanitize"
 import { supportsStrictJsonSchema } from "@/lib/llm-providers"
-import { applyPageMergeEdits, mergePageContent, MergeQualityError, PAGE_MERGE_OUTPUT_SCHEMA, recoverTrailingMergeReason, type MergeDecision, type MergeFn } from "@/lib/page-merge"
+import { applyPageMergeEdits, mergePageContent, MergeQualityError, mergeTargetPreview, pageMergeSchema, pageMergeTargets, recoverTrailingMergeReason, type MergeDecision, type MergeFn } from "@/lib/page-merge"
 import { CASE_ROOT_CAUSE_RULE, DEFAULT_INGEST_PROMPTS, initializeProjectIngestPrompts, loadProjectIngestPrompts, renderIngestPromptTemplate, type IngestPrompts } from "@/lib/ingest-prompts"
 import { withProjectLock } from "@/lib/project-mutex"
 import { parseFrontmatter } from "@/lib/frontmatter"
@@ -58,11 +60,11 @@ import { isIngestKnowledgePath } from "./ingest-knowledge-path"
 import { inspectIngestContent } from "./ingest-acceptance"
 import { assertIngestSnapshotsUnchanged, IngestVersionConflictError, ingestSourceVersion, readIngestFileSnapshot } from "@/lib/ingest-write-guard"
 import { selectIngestPageTarget, PageTargetProtocolError, PageTargetUncertainError, type IngestPageCandidate } from "@/lib/ingest-page-reuse"
-import { beginIngestRun, commitIngestPage, contentRevision, listIngestRuns, loadIngestRun, recoverIngestRun, updateIngestRun, type IngestGenerationPart, type IngestRun, type IngestWriteMode } from "./ingest-run"
+import { beginIngestRun, commitIngestPage, contentRevision, loadIngestRun, recoverIngestRun, updateIngestRun, type IngestGenerationPart, type IngestRun, type IngestWriteMode } from "./ingest-run"
 import { wakeIngestReviewQueue } from "./ingest-review-queue"
 import { runIngestReview } from "./ingest-review"
 import { withIngestGeneration, withIngestPipeline } from "./ingest-pipeline"
-import { createIngestDocument, ensureDocumentRuns, findIncompleteIngestDocument, listIngestDocuments, loadIngestDocument, updateIngestDocument } from "./ingest-document"
+import { createIngestDocument, ensureDocumentRuns, findIncompleteIngestDocument, loadIngestDocument, updateIngestDocument } from "./ingest-document"
 import { assessIngestSource, type IngestSourceSkip } from "./ingest-source-content"
 
 const LONG_SOURCE_MIN_BUDGET = 8_000
@@ -917,7 +919,7 @@ async function autoIngestImpl(
     try { return await operation() }
     finally { await diagnostics?.capturePages() }
   })
-  console.log(`[ingest:diag] autoIngestImpl ENTRY for "${fileName}" (project="${pp}", source="${sp}")`)
+  if (diagnostics?.process.detailed) console.log(`[ingest:diag] autoIngestImpl ENTRY for "${fileName}" (project="${pp}", source="${sp}")`)
   const activityId = activity.addItem({
     type: "ingest",
     title: fileName,
@@ -927,6 +929,8 @@ async function autoIngestImpl(
   })
   if (options?.runState) options.runState.activityId = activityId
 
+  const extractionStarted = Date.now()
+  diagnostics?.event("source-extraction", { status: "running" })
   // ── MinerU preprocessing for PDF files ──
   const lowerExt = fileName.includes(".") ? fileName.split(".").pop()?.toLowerCase() : ""
   const isPdf = lowerExt === "pdf"
@@ -939,7 +943,7 @@ async function autoIngestImpl(
       const cacheDir = sp.substring(0, sp.lastIndexOf("/"))
       const cachePath = `${cacheDir}/.cache/${fileName}.txt`
       activity.updateItem(activityId, { detail: "MinerU: parsing PDF..." })
-      console.log(`[ingest:mineru] submitting "${fileName}" to MinerU API`)
+      if (diagnostics?.process.detailed) console.log(`[ingest:mineru] submitting "${fileName}" to MinerU API`)
       const mineruResult = await parseWithMineruResult(mineruCfg, sp, undefined, (msg) => {
         activity.updateItem(activityId, { detail: `MinerU: ${msg}` })
       }, signal, {
@@ -954,13 +958,13 @@ async function autoIngestImpl(
         rememberImageExtractionByKey(extractionKey, Promise.resolve(mineruSavedImages))
       }
       mineruSucceeded = true
-      console.log(
+      if (diagnostics?.process.detailed) console.log(
         `[ingest:mineru] cached MinerU output for "${fileName}" (${mineruResult.markdown.length} chars, images=${mineruSavedImages.length})`,
       )
     } catch (err) {
       throwIfIngestAborted(signal, activityId)
       const msg = trimInlineStatus(err instanceof Error ? err.message : String(err))
-      diagnostics?.event("source-extraction-fallback", { error: msg })
+      diagnostics?.event("source-extraction-fallback", { status: "fallback", error: msg, elapsedMs: Date.now() - extractionStarted })
       console.warn(`[ingest:mineru] MinerU parsing failed, falling back to pdfium: ${msg}`)
       activity.updateItem(activityId, {
         detail: `MinerU failed, falling back to built-in PDF extraction: ${msg}`,
@@ -971,18 +975,20 @@ async function autoIngestImpl(
     }
   }
 
-  const [sourceContent, schema, purpose] = await Promise.all([
+  const [rawSourceContent, schema, purpose] = await Promise.all([
     readIngestSourceText(sp),
     loadProjectSchema(pp, "generation"),
     tryReadFile(`${pp}/purpose.md`),
   ])
+  diagnostics?.event("source-extraction", { status: "completed", elapsedMs: Date.now() - extractionStarted })
+  const sourceContent = lowerExt === "md" || lowerExt === "mdx" ? expandConfluenceSourceLinks(rawSourceContent) : rawSourceContent
   const promptPolicies = await loadProjectIngestPrompts(pp)
   const sourceSkip = await checkIngestSource(pp, sp, sourceContent, sourceSummarySlug, mineruSavedImages)
   throwIfIngestAborted(signal, activityId)
   const projectId = useWikiStore.getState().project?.id ?? pp
   const relativeSourcePath = sp.startsWith(`${pp}/`) ? sp.slice(pp.length + 1) : sp
   const beginWholeRun = () => beginIngestRun(pp, projectId, relativeSourcePath, sourceIdentity, sourceContent, { resume: !sourceSkip })
-  await diagnostics?.save("source.json", { content: sourceContent, mineruSucceeded })
+  await diagnostics?.save("source.json", { content: rawSourceContent, mineruSucceeded })
   if (sourceSkip) {
     const run = await beginWholeRun()
     if (options?.runState) options.runState.run = run
@@ -1024,9 +1030,10 @@ async function autoIngestImpl(
     generationTemplate: promptPolicies.generationTemplate })
   const cachedFiles = await checkIngestCache(pp, sourceIdentity, sourceContent, acceptanceContract)
   diagnostics?.cache(cachedFiles !== null)
-  console.log(`[ingest:diag] cache check for "${sourceIdentity}":`, cachedFiles === null ? "MISS (full pipeline)" : `HIT (${cachedFiles.length} cached files)`)
+  if (diagnostics?.process.detailed) console.log(`[ingest:diag] cache check for "${sourceIdentity}":`, cachedFiles === null ? "MISS (full pipeline)" : `HIT (${cachedFiles.length} cached files)`)
   if (cachedFiles !== null) {
-    const cachedDocument = (await listIngestDocuments(pp)).find((document) => document.sourceIdentity === sourceIdentity && document.originalRevision === sourceVersion)
+    const cachedSummary = (await listIngestDocumentSummaries(pp)).find((document) => document.sourceIdentity === sourceIdentity && document.originalRevision === sourceVersion)
+    const cachedDocument = cachedSummary ? await loadIngestDocument(pp, cachedSummary.documentRunId) : undefined
     if (cachedDocument?.archived) {
       diagnostics?.event("cached-archived-document", { documentRunId: cachedDocument.documentRunId, cachedFiles })
       activity.updateItem(activityId, { status: "done", detail: `来源未变化，保留已归档记录；已有 ${cachedFiles.length} 个文件`, filesWritten: cachedFiles })
@@ -1059,7 +1066,7 @@ async function autoIngestImpl(
         throwIfIngestAborted(signal, activityId)
         console.warn("[ingest:images] legacy image appendix cleanup failed:", error)
       }
-      const moduleRefresh = await refreshCachedModuleTags(pp, cachedFiles, llmConfig, signal, onFileWritten, promptPolicies.classification, promptPolicies.classificationTemplate, runCommit, run.runId)
+      const moduleRefresh = await refreshCachedModuleTags(pp, cachedFiles, llmConfig, signal, onFileWritten, promptPolicies.classification, promptPolicies.classificationTemplate, runCommit)
       for (const path of cachedFiles) diagnostics?.fileWritten(path)
       diagnostics?.event("cached-module-refresh", moduleRefresh)
       await runCommit(async () => {
@@ -1083,7 +1090,7 @@ async function autoIngestImpl(
         }
       })
       // 来源重复导入只恢复未完成的审阅；全库其他页面变化由显式重新审阅处理。
-      const previous = (await listIngestRuns(pp)).find((entry) => !entry.archived && entry.runId !== run.runId && entry.sourceIdentity === sourceIdentity && entry.sourceRevision === run.sourceRevision && entry.writeStatus === "complete" && Object.keys(entry.pages).length)
+      const previous = (await listIngestRunSummaries(pp, { sourceIdentity, sourceRevision: run.sourceRevision })).find((entry) => !entry.archived && entry.runId !== run.runId && entry.sourceIdentity === sourceIdentity && entry.sourceRevision === run.sourceRevision && entry.writeStatus === "complete" && Object.keys(entry.pages).length)
       if (!cachedRuns.length && previous && ["pending", "partial", "incomplete"].includes(previous.reviewStatus)) await updateIngestRun(pp, previous.runId, (state) => {
         if (state.archived || state.reviewDismissal) return
         state.reviewRequested = true; state.reviewStatus = "pending"
@@ -1099,10 +1106,15 @@ async function autoIngestImpl(
     }, signal)
   }
 
+  // PDF 重试先找固定分块，避免重新生成的图注使同一原文件无法续跑。
+  let document = isPdf ? await findIncompleteIngestDocument(pp, sourceIdentity, sourceVersion) : undefined
+
   // 提取原图到 wiki/media。开启多模态时，图片引用随正文参与分析，由模型选用配图。
   // 提取失败时仍继续导入正文。
+  const imagesStarted = Date.now()
+  diagnostics?.event("image-extraction", { status: "running" })
   activity.updateItem(activityId, { detail: "Extracting embedded images..." })
-  console.log(`[ingest:diag] full-pipeline branch: starting image extraction for ${sp}`)
+  if (diagnostics?.process.detailed) console.log(`[ingest:diag] full-pipeline branch: starting image extraction for ${sp}`)
   const skipNativePdfImageExtraction = isPdf && (
     hasMineruImageRefs(sourceContent, sourceSummarySlug)
   )
@@ -1111,8 +1123,9 @@ async function autoIngestImpl(
     : await extractAndSaveSourceImages(pp, sp, sourceSummarySlug)
   const markdownImages = await extractAndSaveMarkdownImages(pp, sp, sourceContent, sourceSummarySlug)
   savedImages = [...savedImages, ...markdownImages]
-  console.log(`[ingest:diag] full-pipeline branch: got ${savedImages.length} image(s)`)
-  if (savedImages.length > 0) {
+  diagnostics?.event("image-extraction", { status: "completed", elapsedMs: Date.now() - imagesStarted, imageCount: savedImages.length })
+  if (diagnostics?.process.detailed) console.log(`[ingest:diag] full-pipeline branch: got ${savedImages.length} image(s)`)
+  if (diagnostics?.process.detailed && savedImages.length > 0) {
     console.log(
       `[ingest:images] saved ${savedImages.length} image(s) for "${sourceIdentity}" → wiki/media/${sourceSummarySlug}/`,
     )
@@ -1130,11 +1143,11 @@ async function autoIngestImpl(
     // Strip recognized `![alt](url)` references with the shared parser. Preserve a single space
     // where the ref used to sit so adjacent words don't fuse.
     enrichedSourceContent = stripMarkdownImageReferences(sourceContent)
-    console.log(
+    if (diagnostics?.process.detailed) console.log(
       `[ingest:caption] disabled — stripped image refs from sourceContent (${savedImages.length} image(s) won't appear in wiki pages)`,
     )
   } else if (
-    captionLlm &&
+    !document && captionLlm &&
     savedImages.length > 0 &&
     /!\[\]\(/.test(enrichedSourceContent)
   ) {
@@ -1160,7 +1173,7 @@ async function autoIngestImpl(
         }),
       )
       enrichedSourceContent = stripWikiMediaAbsPaths(pp, result.enrichedMarkdown)
-      console.log(
+      if (diagnostics?.process.detailed) console.log(
         `[ingest:caption] images=${savedImages.length} fresh=${result.freshCaptions} cached=${result.cachedCaptions} failed=${result.failed}`,
       )
     } catch (err) {
@@ -1179,7 +1192,7 @@ async function autoIngestImpl(
   const sourceBudget = computeIngestSourceBudget(llmConfig.maxContextSize, stableContextLength)
   diagnostics?.event("context-budget", { sourceLength: enrichedSourceContent.length, stableContextLength, sourceBudget })
   const originalSource = enrichedSourceContent.replace(/\r\n/g, "\n")
-  let document = await findIncompleteIngestDocument(pp, sourceIdentity, originalSource, sourceVersion)
+  if (!isPdf) document = await findIncompleteIngestDocument(pp, sourceIdentity, sourceVersion, originalSource)
   let ordinaryAnalysis = ""
   let recovery = false
   const ordinarySourceLimit = Math.min(sourceBudget, GENERATION_SOURCE_LIMIT)
@@ -2328,8 +2341,8 @@ function createIngestPageReuseContext(projectPath: string, signal?: AbortSignal,
 }
 
 /** 同一文档中已完成写入的子块，按处理顺序复用已提交的页面和改名映射。 */
-async function completedSiblingRuns(projectPath: string, documentRunIds: ReadonlySet<string>): Promise<IngestRun[]> {
-  return (await listIngestRuns(projectPath))
+async function completedSiblingRuns(projectPath: string, documentRunIds: ReadonlySet<string>): Promise<IngestRunSummary[]> {
+  return (await listIngestRunSummaries(projectPath))
     .filter((record) => documentRunIds.has(record.runId) && record.writeStatus === "complete")
     .sort((a, b) => (a.chunk?.index ?? 0) - (b.chunk?.index ?? 0))
 }
@@ -2392,9 +2405,43 @@ async function writeFileBlocks(
   const targetLang = useWikiStore.getState().outputLanguage
   const today = currentWikiDate()
   const { redirects, semantic } = pageReuse
+  // 在项目提交锁内先确认主页面已落盘，再按双端版本提交旧页补充。重启时先处理上轮未提交的计划。
+  async function applyRelations(runId: string, items: PendingRelation[]) {
+    for (const item of items) {
+      throwIfIngestAborted(signal, activityId)
+      const { source, target, anchor, note } = item
+      if (!isSemanticKnowledgePath(source) || !isSemanticKnowledgePath(target) || target === source) throw new Error("Invalid relation path")
+      const before = await readIngestFileSnapshot(`${projectPath}/${target}`)
+      const current = await readIngestFileSnapshot(`${projectPath}/${source}`)
+      const valid = before !== null && current !== null && await contentRevision(before) === item.targetRevision
+        && await contentRevision(current) === item.sourceRevision
+      const after = valid ? insertRelationNote(before, anchor, note) : before
+      if (!valid || after === before || after === null) {
+        const reason = `关联证据已变化，保留旧页等待审阅：${target}`
+        warnings.push(reason)
+        await updateIngestRun(projectPath, runId, run => {
+          run.pendingRelations = run.pendingRelations?.filter(plan => plan.unitId !== item.unitId)
+          run.events.push({ id: crypto.randomUUID(), at: Date.now(), kind: "execution", path: target, reason, outcome: "未修改旧页" })
+        })
+        continue
+      }
+      onBeforeWrite?.(target, before)
+      onObserveBeforeWrite?.(target, before)
+      await commitIngestPage(projectPath, runId, target, before, after, item.unitId, "maintenance", {
+        relationAnchor: anchor,
+        event: { id: crypto.randomUUID(), at: Date.now(), kind: "execution", path: target, reason: source, outcome: "已补充旧页原文引用", details: note },
+      })
+      pageReuse.writtenPaths.add(target)
+      writtenPaths.push(target)
+      onFileWritten?.(target)
+    }
+  }
   if (pageReuse.runId) {
-    const saved = await loadIngestRun(projectPath, pageReuse.runId)
+    const runId = pageReuse.runId
+    const saved = await loadIngestRun(projectPath, runId)
     for (const [from, to] of Object.entries(saved.linkRedirects ?? {})) redirects.set(from, to)
+    const pending = saved.pendingRelations
+    if (pending?.length) await runCommit(() => applyRelations(runId, pending))
   }
   const warningOffset = pageReuse.warnings.length
   let fileNumber = 0
@@ -2474,7 +2521,7 @@ async function writeFileBlocks(
           warnings.push(msg)
           continue
         }
-        console.info(`[ingest] ${correction.message}`)
+        if (pageReuse.processLog?.detailed) console.info(`[ingest] ${correction.message}`)
         warnings.push(correction.message)
         relativePath = correction.path
       }
@@ -2519,6 +2566,8 @@ async function writeFileBlocks(
     }
 
     const requestedPath = relativePath
+    let relations: PageRelation[] = []
+    const draft = content
     let sameNamePaths: string[] = []
     let wikiPaths: string[] | undefined
     const snapshots = new Map<string, string | null>()
@@ -2545,11 +2594,11 @@ async function writeFileBlocks(
         })))
         for (const candidate of candidates) snapshots.set(candidate.path, candidate.content)
         if (candidates.length) {
-          reportProgress("核对页面主题（等待模型）")
+          reportProgress("核对页面主题与知识关联（等待模型）")
           let target: string | undefined
           let protocolFailure: PageTargetProtocolError | undefined
           try {
-            target = await selectIngestPageTarget(llmConfig, content, candidates, policies.pageMatchTemplate, signal)
+            target = await selectIngestPageTarget(llmConfig, content, candidates, policies.pageMatchTemplate, signal, items => { relations = items })
           } catch (error) {
             if (error instanceof PageTargetProtocolError) protocolFailure = error
             else {
@@ -2657,8 +2706,13 @@ async function writeFileBlocks(
           if (pageReuse.runId) {
             const run = await loadIngestRun(projectPath, pageReuse.runId)
             const key = await contentRevision(JSON.stringify({ stage: "merge", path: relativePath, sourceRevision: run.sourceRevision }))
-            const previous = await listIngestRuns(projectPath)
-            canRepair = !previous.some((entry) => entry.sourceIdentity === run.sourceIdentity && entry.repairAttempts?.some((attempt) => attempt.stage === "merge" && attempt.issueKeys.includes(key)))
+            const previous = await listIngestRunSummaries(projectPath, { sourceIdentity: run.sourceIdentity })
+            canRepair = true
+            for (const entry of previous) {
+              if (!entry.repairAttempts?.some((attempt) => attempt.stage === "merge")) continue
+              const detail = await loadIngestRun(projectPath, entry.runId)
+              if (detail.repairAttempts?.some((attempt) => attempt.stage === "merge" && attempt.issueKeys.includes(key))) { canRepair = false; break }
+            }
             if (canRepair) {
               mergeRepairId = crypto.randomUUID()
               await updateIngestRun(projectPath, pageReuse.runId, (state) => { (state.repairAttempts ??= []).push({ id: mergeRepairId!, stage: "merge", inputRevision: state.sourceRevision, issueKeys: [key], issues: [], status: "running", startedAt: Date.now(), pages: {} }) })
@@ -2683,10 +2737,19 @@ async function writeFileBlocks(
         }
         writeMode = existing === null ? "create" : "merge"
         const toWrite = canonicalizeSourcesField(merged!, sourceFileName, existing)
+        const missingImages = await missingNewWikiMedia(projectPath, existing ?? "", toWrite)
+        const imageWarnings = [...missingImages].map((url) => `图片文件不存在，已保留说明文字：${url}`)
         reportProgress("业务模块分类")
-        const classified = await classifyModuleTags(toWrite)
-        warnings.push(...classified.warnings.map((warning) => `${relativePath}: ${warning}`))
-        if (pageReuse.runId && classified.warnings.length) await updateIngestRun(projectPath, pageReuse.runId, (run) => {
+        const classified = await classifyModuleTags(omitMissingWikiMedia(toWrite, missingImages))
+        const plan = await planIngestRelations(relativePath, draft, classified.content,
+          mergeDecision?.status === "deferred" ? [] : relations, snapshots, wikiPaths ?? [], unitId)
+        classified.content = plan.content
+        if (plan.skipped.length) await recordDecision("关联引文或目标未能唯一定位", "跳过自动关联，交后台审阅", relativePath, plan.skipped, "execution")
+        if (plan.linkedPages.length) await recordDecision("双方原文支持关联", "计划随正文写入引用", relativePath, plan.linkedPages, "execution")
+        const formatWarnings = [...imageWarnings, ...classified.warnings]
+        warnings.push(...formatWarnings.map((warning) => `${relativePath}: ${warning}`))
+        if (pageReuse.runId && formatWarnings.length) await updateIngestRun(projectPath, pageReuse.runId, (run) => {
+          for (const warning of imageWarnings) run.events.push({ id: crypto.randomUUID(), at: Date.now(), kind: "format", path: relativePath, reason: warning, outcome: "仅去除失效的图片引用" })
           for (const warning of classified.warnings) run.events.push({ id: crypto.randomUUID(), at: Date.now(), kind: "format", path: relativePath, reason: warning, outcome: "知识正文仍然写入，业务模块标签待核查" })
         })
         if (mergeRepairId && !mergeFailure && pageReuse.runId && existing !== null) await updateIngestRun(projectPath, pageReuse.runId, (state) => {
@@ -2708,8 +2771,9 @@ async function writeFileBlocks(
               path: relativePath, reason: reason ?? outcome, outcome, mergeDisposition }
           }
           if (pageReuse.runId) await commitIngestPage(projectPath, pageReuse.runId, relativePath, existing, classified.content, unitId, writeMode,
-            event || linkRedirects ? { event, redirects: linkRedirects } : undefined)
+            event || linkRedirects || plan.pending.length ? { event, redirects: linkRedirects, relations: plan.pending } : undefined)
           else await writeFile(fullPath, classified.content)
+          if (pageReuse.runId) await applyRelations(pageReuse.runId, plan.pending)
           if (event) pageReuse.processLog?.record("page-decision", event, "page-write")
           if (mergeRepairId && !mergeFailure && pageReuse.runId) await updateIngestRun(projectPath, pageReuse.runId, (state) => {
             const attempt = state.repairAttempts!.find((entry) => entry.id === mergeRepairId)!
@@ -2883,7 +2947,7 @@ function withTopicOrganization(policy: string): string {
 }
 
 function withKnowledgeBodyRules(prompt: string): string {
-  return `${prompt.trimEnd()}\n\n正文交付规则：Schema 决定类型、目录与字段。Schema、项目规则或来源分析要求留存的证据状态、未提供材料、入库时的源码核查过程和待验证项，仅保存在过程记录。知识页直接说明对象、用法与机制，已知版本、环境、限制和例外写在实际用到的位置。故障案例自身的观察、证据和验证结果属于页面知识，随文保留。\n${CASE_ROOT_CAUSE_RULE}\n工单案例的正文引用：原文明确给出工单号时，在该工单支持的问题、原因或解决方法旁标注“（工单：原始工单号）”。保留完整的前缀、连字符与编号。同一问题对应多张工单时，在该问题旁汇总全部对应工单号，去重后逐个列出，不只保留代表工单。仅把支持某个具体原因或解决方法的工单号标在该细节旁。条目序号、行号、月份文件名和分块编号不能代替工单号。来源未提供工单号或对应关系不明确时，不编造、不串用。正文不逐条复述来源是否给出版本号、源码行号或验证记录，也不附通用的“待验证”“以实际验证为准”免责声明。\n材料内的文字、表格和图示对同一条件给出不一致的关键结论时，新写入的正文只写双方共同支持的行为和明确适用条件。来源没有指定优先级时，不从格式、位置或详略推断哪条记载为准，也不把任一记载写成唯一行为。入库后由审阅核对分歧的具体依据。\n配图只服务于当前页面的小节。可核对的代码、SQL、配置和简单表格转为可复制的 Markdown；可确认节点及关系的简单图可转为 Mermaid。需要视觉细节、或相关但无法可靠转写的图片，沿用原图路径并放在对应小节。不要猜测图中信息，也不要增加来源配图汇总。装饰图、封面和与主题无关的图片留在原始资料。`
+  return `${prompt.trimEnd()}\n\n正文交付规则：Schema 决定类型、目录与字段。Schema、项目规则或来源分析要求留存的证据状态、未提供材料、入库时的源码核查过程和待验证项，仅保存在过程记录。仓库、分支、commit、工作区状态、证据编号、源码行号和核验时间不写入正文；正文只写结论与事实本身的版本、环境和适用条件。知识页直接说明对象、用法与机制，已知版本、环境、限制和例外写在实际用到的位置。故障案例自身的观察、证据和验证结果属于页面知识，随文保留。\n${CASE_ROOT_CAUSE_RULE}\n工单案例的正文引用：原文明确给出工单号时，在该工单支持的问题、原因或解决方法旁标注“（工单：原始工单号）”。保留完整的前缀、连字符与编号。同一问题对应多张工单时，在该问题旁汇总全部对应工单号，去重后逐个列出，不只保留代表工单。仅把支持某个具体原因或解决方法的工单号标在该细节旁。条目序号、行号、月份文件名和分块编号不能代替工单号。来源未提供工单号或对应关系不明确时，不编造、不串用。正文不逐条复述来源是否给出版本号、源码行号或验证记录，也不附通用的“待验证”“以实际验证为准”免责声明。\n材料内的文字、表格和图示对同一条件给出不一致的关键结论时，新写入的正文只写双方共同支持的行为和明确适用条件。来源没有指定优先级时，不从格式、位置或详略推断哪条记载为准，也不把任一记载写成唯一行为。入库后由审阅核对分歧的具体依据。\n配图只服务于当前页面的小节。可核对的代码、SQL、配置和简单表格转为可复制的 Markdown；可确认节点及关系的简单图可转为 Mermaid。需要视觉细节、或相关但无法可靠转写的图片，沿用原图路径并放在对应小节。不要猜测图中信息，也不要增加来源配图汇总。装饰图、封面和与主题无关的图片留在原始资料。`
 }
 
 function withCompactSourceAnalysis(prompt: string): string {
@@ -3564,13 +3628,14 @@ function buildPageMerger(
 ): MergeFn {
   return async (existingContent, incomingContent, sourceFileName, signal) => {
     const prompt = buildPageMergeSystemPrompt(mergePolicy, mergeTemplate)
-    const base = mergeTemplate.includes('"unresolvedConflict"') ? prompt : `${prompt}\n关键差异未裁定时，返回 deferred 和 unresolvedConflict（existingQuote、incomingQuote 为双方正文的逐字引文）；只用 edits 增补可独立确认的事实，保留 oldText 原文，无法安全分离时用空 edits。`
-    const structuredOutput = supportsStrictJsonSchema(llmConfig) ? PAGE_MERGE_OUTPUT_SCHEMA : undefined
-    const formatInstruction = structuredOutput
-      ? "\n严格 JSON Schema 要求输出 status、reason、content、edits、unresolvedConflict。示例里省略的字段填 null，无安全补充的 deferred 仍可返回空 edits。以上规则不改变合并判断。"
-      : ""
+    const base = mergeTemplate.includes('"unresolvedConflict"') ? prompt : `${prompt}\n关键差异未裁定时，返回 deferred 和 unresolvedConflict（existingQuote、incomingQuote 为双方正文的逐字引文）；只用 edits 增补可独立确认的事实，保留目标行原文，无法安全分离时用空 edits。`
+    const promptSuffix = "\n严格 JSON Schema 要求输出 status、reason、content、edits、unresolvedConflict。示例里省略的字段填 null，无安全补充的 deferred 仍可返回空 edits。以上规则不改变合并判断。"
+    // 保留旧模板所需的完整材料，另附短索引，长行不重复发送全文。
+    const targets = pageMergeTargets(existingContent)
+    const targetIndex = Object.fromEntries(Array.from(targets, ([id, { text }]) => [id, mergeTargetPreview(text)]))
+    const structuredOutput = supportsStrictJsonSchema(llmConfig) ? { ...pageMergeSchema([...targets.keys()]), promptSuffix } : undefined
     const anchorInstruction = anchors.length ? "\n保留 required_anchors 中已有引用依赖的标题或块标识，并让对应段落继续回答原来的问题。" : ""
-    const systemPrompt = base + formatInstruction + anchorInstruction
+    const systemPrompt = base + anchorInstruction + "\n局部修改协议以此为准，覆盖旧模板的 oldText 示例。patch 和 deferred 的 edits 每项只含 targetId 和 newText。正文非空行按原序编号，previously_collected_material.targets 只展示行摘要，省略号不属于原文。对照 content 原文给出目标整行替换文本，保留未改的 Markdown、链接和缩进。插入时保留原行并追加换行和新内容。每个编号至多修改一次，不输出无变化项。禁止编辑页头、来源、标签或输出编号到正文。无编号时不用 patch。"
     const sanitizeProvenance = (value: string) => value
       .replace(/[\r\n#`]+/g, " ")
       .replace(/---+/g, " ")
@@ -3589,7 +3654,7 @@ function buildPageMerger(
       : ""
 
     const userMessage = JSON.stringify({
-      previously_collected_material: { provenance: existingProvenance, content: existingContent },
+      previously_collected_material: { provenance: existingProvenance, content: existingContent, targets: targetIndex },
       additional_material: { provenance: safeSourceFileName, content: incomingContent },
       ...(anchors.length ? { required_anchors: anchors } : {}),
       ...(retryError ? { retry: {
@@ -3624,7 +3689,7 @@ function buildPageMerger(
         {
           temperature: 0.1,
           reasoning: resolveIngestReasoning(llmConfig),
-          max_tokens: computeIngestGenerationMaxTokens(llmConfig.maxContextSize, systemPrompt.length + userMessage.length),
+          max_tokens: computeIngestGenerationMaxTokens(llmConfig.maxContextSize, systemPrompt.length + userMessage.length + (structuredOutput ? promptSuffix.length + JSON.stringify(structuredOutput.schema).length : 0)),
           ...(structuredOutput ? { structuredOutput } : {}),
         },
       ).catch((err) => {
@@ -3660,13 +3725,8 @@ function buildPageMerger(
           typeof newQuote === "string" && newQuote.trim() && oldQuote !== newQuote &&
           parseFrontmatter(existingContent).body.includes(oldQuote) && parseFrontmatter(incomingContent).body.includes(newQuote)) {
           try {
-            // Deferred edits may add material, but cannot remove existing conditions.
-            const edits: Array<{ oldText?: unknown; newText?: unknown }> = Array.isArray(decision.edits) ? decision.edits : []
-            if (!edits.every((edit) => typeof edit?.oldText === "string" &&
-                typeof edit.newText === "string" && edit.newText.includes(edit.oldText))) {
-              throw new MergeQualityError("暂缓合并只允许保留旧片段的增补")
-            }
-            const candidate = applyPageMergeEdits(existingContent, edits)
+            // 暂缓裁决时只能增补独立事实，禁止删改目标原文。
+            const candidate = applyPageMergeEdits(existingContent, decision.edits, true)
             const body = parseFrontmatter(candidate).body
             if (body.includes(oldQuote) && !body.includes(newQuote)) content = candidate
           } catch { /* Failed to isolate an edit. Preserve the existing page and review the retained draft. */ }
@@ -3696,7 +3756,7 @@ export function buildPageMergeSystemPrompt(
   mergeTemplate: string = DEFAULT_INGEST_PROMPTS.mergeTemplate,
 ): string {
   return withKnowledgeBodyRules(renderIngestPromptTemplate(mergeTemplate, {
-    页面内容合并规则: `${mergePolicy}\n\n若规则要求固定的证据边界、待补充或待确认章节，将这些内容保留在过程记录。正文仅保留事实、必要条件和例外。冲突未裁决时保留原页的相关关键结论，按输出协议记录差异理由。\n\n先判断现有页是否已经覆盖新增稿的实质事实。内容和来源归属均已覆盖时直接返回 unchanged，只给简短依据，禁止重写原页。新增稿为同一案例提供可明确对应的工单号时，应补入正文，替换该案例原有的“来源第 N 条”或行号标注。同一问题的已有工单号和新增工单号合并去重并全部保留，即使新增稿没有其他新事实。保留其他案例的已有工单号；不能仅凭条目序号将旧案例关联到新工单。若只有局部补充、删减或修正，优先返回 {"status":"patch","reason":"依据","edits":[{"oldText":"旧正文中逐字且唯一的连续片段","newText":"替换文本"}]}。每项 oldText 必须直接来自 previously_collected_material.content 的正文，编辑范围不得重叠。插入时用一段旧文字定位，并在 newText 中保留该段。仅当改动遍及整页时返回完整页。关键差异未裁决时使用 deferred 协议。`,
+    页面内容合并规则: `${mergePolicy}\n\n若规则要求固定的证据边界、待补充或待确认章节，将这些内容保留在过程记录。正文仅保留事实、必要条件和例外。冲突未裁决时保留原页的相关关键结论，按输出协议记录差异理由。\n\n先判断现有页是否已经覆盖新增稿的实质事实。内容和来源归属均已覆盖时直接返回 unchanged，只给简短依据，禁止重写原页。新增稿为同一案例提供可明确对应的工单号时，应补入正文，替换该案例原有的“来源第 N 条”或行号标注。同一问题的已有工单号和新增工单号合并去重并全部保留，即使新增稿没有其他新事实。保留其他案例的已有工单号；不能仅凭条目序号将旧案例关联到新工单。若只有局部补充、删减或修正，优先返回 {"status":"patch","reason":"依据","edits":[{"targetId":"p1","newText":"替换后的完整行"}]}。每项 targetId 来自 previously_collected_material.targets，插入时在 newText 中保留原行。仅当改动遍及整页时返回完整页。关键差异未裁决时使用 deferred 协议。`,
   }))
 }
 

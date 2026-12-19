@@ -75,8 +75,8 @@ export const PAGE_MERGE_OUTPUT_SCHEMA = {
         items: {
           type: "object",
           additionalProperties: false,
-          required: ["oldText", "newText"],
-          properties: { oldText: { type: "string" }, newText: { type: "string" } },
+          required: ["targetId", "newText"],
+          properties: { targetId: { type: "string" }, newText: { type: "string" } },
         },
       },
       unresolvedConflict: {
@@ -111,27 +111,82 @@ export function recoverTrailingMergeReason(json: string): MergeDecision | undefi
   }
 }
 
-/** 合并局部事实时只替换原正文中可唯一定位的片段。 */
-export function applyPageMergeEdits(existing: string, edits: unknown): string {
-  const frontmatter = existing.match(/^---[ \t]*\r?\n[\s\S]*?\r?\n---[ \t]*(?:\r?\n|$)/)
-  if (!frontmatter || !Array.isArray(edits) || !edits.length) throw new MergeQualityError("页面合并缺少有效正文修改")
-  const header = frontmatter[0]
-  const body = existing.slice(header.length)
-  const replacements = edits.map((edit) => {
-    if (!edit || typeof edit.oldText !== "string" || !edit.oldText.trim() ||
-        typeof edit.newText !== "string" || edit.oldText === edit.newText) throw new MergeQualityError("页面合并包含无效的正文修改")
-    const start = body.indexOf(edit.oldText)
-    if (start < 0 || body.indexOf(edit.oldText, start + 1) >= 0) throw new MergeQualityError("页面合并的原文片段无法唯一定位")
-    return { start, end: start + edit.oldText.length, text: edit.newText as string }
-  }).sort((a, b) => a.start - b.start)
+const MERGE_HEADER = /^---[ \t]*\r?\n[\s\S]*?\r?\n---[ \t]*(?:\r?\n|$)/
+
+/** 编号绑定本次合并快照的正文行，保留原偏移，不把编号写入 Markdown。 */
+export function pageMergeTargets(existing: string) {
+  const header = existing.match(MERGE_HEADER)?.[0]
+  const targets = new Map<string, { start: number; text: string }>()
+  if (!header) return targets
+  for (const match of existing.slice(header.length).matchAll(/[^\r\n]+/g)) {
+    if (match[0].trim()) targets.set(`p${targets.size + 1}`, { start: header.length + match.index, text: match[0] })
+  }
+  return targets
+}
+
+/** 行摘要用于定位，不能将其当作完整正文回写。 */
+export function mergeTargetPreview(text: string): string {
+  return text.length > 48 ? text.slice(0, 32) + "…" + text.slice(-12) : text
+}
+
+/** 每次请求单独构造枚举。服务端不支持结构化输出时，仍由客户端按相同编号表校验。 */
+export function pageMergeSchema(ids: string[]) {
+  if (!ids.length) return PAGE_MERGE_OUTPUT_SCHEMA
+  const output = structuredClone(PAGE_MERGE_OUTPUT_SCHEMA)
+  Object.assign(output.schema.properties.edits.items.properties.targetId, { enum: ids })
+  return output
+}
+
+/** 所有改动先按同一快照校验，校验全部通过后一次拼接。旧协议只允许精确唯一命中。 */
+export function applyPageMergeEdits(existing: string, edits: unknown, additionsOnly = false): string {
+  const header = existing.match(MERGE_HEADER)?.[0]
+  if (!header || !Array.isArray(edits) || !edits.length) throw new MergeQualityError("页面合并缺少有效正文修改")
+  const targets = pageMergeTargets(existing)
+  const seen = new Set<string>()
+  const replacements: { start: number; end: number; text: string }[] = []
+  for (const [index, edit] of edits.entries()) {
+    const label = `页面合并第 ${index + 1} 项`
+    if (!edit || typeof edit.newText !== "string") throw new MergeQualityError(`${label}缺少替换正文`)
+    let start: number
+    let text: string
+    if ("targetId" in edit) {
+      const target = targets.get(edit.targetId)
+      if (!target || "oldText" in edit) throw new MergeQualityError(`${label}编号无效，请使用本轮正文编号：${String(edit.targetId).slice(0, 48)}`)
+      if (seen.has(edit.targetId)) throw new MergeQualityError(`${label}重复使用编号 ${edit.targetId}，请合并为一项`)
+      seen.add(edit.targetId)
+      start = target.start
+      text = target.text
+      const preview = mergeTargetPreview(text)
+      if (preview !== text && edit.newText.includes(preview) && !text.includes(preview)) {
+        throw new MergeQualityError(`${label}误用了 ${edit.targetId} 的摘要，请根据 content 完整原行修改`)
+      }
+    } else {
+      text = edit.oldText
+      if (typeof text !== "string" || !text.trim()) throw new MergeQualityError(`${label}缺少正文编号`)
+      if (text === edit.newText) continue
+      // 旧模板偶尔连同数组字段一起返回。仅忽略确实属于页头且由程序合并的字段。
+      const field = /^(sources|tags|related):[^\r\n]*$/.exec(text)?.[1]
+      if (field && header.split(/\r?\n/).includes(text) && !existing.slice(header.length).includes(text)
+        && edit.newText.startsWith(field + ":") && !/[\r\n]/.test(edit.newText)) continue
+      start = existing.indexOf(text, header.length)
+      if (start < 0 || existing.indexOf(text, start + 1) >= 0) {
+        throw new MergeQualityError(`${label}原文${start < 0 ? "不在正文中" : "匹配多处"}，请改用正文编号：${text.slice(0, 96)}`)
+      }
+    }
+    if (text === edit.newText) continue
+    if (additionsOnly && !edit.newText.includes(text)) throw new MergeQualityError("暂缓合并只允许保留旧片段的增补")
+    replacements.push({ start, end: start + text.length, text: edit.newText })
+  }
+  if (!replacements.length) throw new MergeQualityError("页面合并没有实际修改，已覆盖时请返回 unchanged")
+  replacements.sort((a, b) => a.start - b.start)
   let offset = 0
-  let result = header
+  let result = ""
   for (const edit of replacements) {
     if (edit.start < offset) throw new MergeQualityError("页面合并的正文修改范围重叠")
-    result += body.slice(offset, edit.start) + edit.text
+    result += existing.slice(offset, edit.start) + edit.text
     offset = edit.end
   }
-  return result + body.slice(offset)
+  return result + existing.slice(offset)
 }
 
 export interface MergeFn {

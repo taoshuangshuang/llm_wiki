@@ -9,6 +9,10 @@
  * caller is responsible for using a temp-dir root to prevent tests from
  * touching each other's state.
  */
+import { toIngestRunSummary, toIngestDocumentSummary } from "./ingest-history-summary"
+import type { IngestRun } from "@/lib/ingest-run"
+import type { IngestDocument } from "@/lib/ingest-document"
+import type { IngestRunSummary, IngestDocumentSummary } from "@/lib/ingest-history-summary"
 import fs from "node:fs/promises"
 import path from "node:path"
 import os from "node:os"
@@ -51,6 +55,29 @@ async function buildTree(dir: string): Promise<FileNode[]> {
  * Import this from a test file that calls `vi.mock("@/commands/fs", ...)`.
  */
 export const realFs = {
+  // 测试适配原生摘要命令；真实应用的流式读取和缓存另由 Rust 测试覆盖。
+  listIngestHistorySummaries: async (projectPath: string, kind: "runs" | "documents", filter?: import("@/lib/ingest-history-summary").IngestHistoryFilter): Promise<unknown[]> => {
+    const root = `${projectPath}/.llm-wiki/ingest-${kind}`
+    const entries = await fs.readdir(root, { withFileTypes: true }).catch(() => [])
+    const records: (IngestRunSummary | IngestDocumentSummary)[] = []
+    for (const entry of entries) {
+      if (!entry.isDirectory() || !/^[a-zA-Z0-9-]+$/.test(entry.name)) continue
+      const file = `${root}/${entry.name}/manifest.json`
+      if (!await realFs.fileExists(file)) continue
+      const raw = await fs.readFile(file, "utf8")
+      if (kind === "documents") {
+        records.push(toIngestDocumentSummary(JSON.parse(raw) as IngestDocument))
+        continue
+      }
+      const record = JSON.parse(raw) as IngestRun
+      if (filter?.sourceIdentity !== undefined && record.sourceIdentity !== filter.sourceIdentity ||
+        filter?.sourceRevision !== undefined && record.sourceRevision !== filter.sourceRevision ||
+        filter?.pagePath !== undefined && !(filter.pagePath in record.pages) && !(filter.pagePath in (record.review?.currentPages ?? {}))) continue
+      records.push(toIngestRunSummary(record, String((await fs.stat(file)).mtimeMs)))
+    }
+    return records.sort((a, b) => b.createdAt - a.createdAt || String("runId" in a ? a.runId : a.documentRunId).localeCompare(String("runId" in b ? b.runId : b.documentRunId)))
+  },
+
   appendIngestLog: async (projectPath: string, sourceIdentity: string, entry: unknown): Promise<void> => {
     const target = `${projectPath}/.llm-wiki/ingest-logs/${createHash("sha256").update(sourceIdentity).digest("hex")}.jsonl`
     await fs.mkdir(path.dirname(target), { recursive: true })

@@ -1,7 +1,8 @@
 /** 固定来源与切分计划；父记录只保存身份和分析断点，页面结果以子块 run 为准。 */
 import { createDirectory, readFile, writeFileAtomic } from "@/commands/fs"
 import { readIngestHistory } from "./ingest-history"
-import { beginIngestRun, contentRevision, listIngestRuns, type IngestRun } from "./ingest-run"
+import { beginIngestRun, contentRevision, type IngestRun } from "./ingest-run"
+import { listIngestRunSummaries, listIngestDocumentSummaries } from "./ingest-history-summary"
 import { normalizePath } from "./path-utils"
 import { withProjectLock } from "./project-mutex"
 
@@ -57,16 +58,17 @@ export async function updateIngestDocument(path: string, id: string, update: (do
   })
 }
 
-/** 只恢复同一固定来源的未完成计划；切分版本变化后旧计划作废，按新规则重排。 */
-export async function findIncompleteIngestDocument(path: string, identity: string, source: string, originalRevision: string): Promise<IngestDocument | undefined> {
-  const revision = await contentRevision(source.replace(/\r\n/g, "\n"))
-  const runs = await listIngestRuns(path)
-  return (await listIngestDocuments(path)).find((document) => !document.archived
+/** 只恢复同一来源和切分版本的未完成计划。PDF 恢复时沿用已保存的分块，不再比较重新生成的图注。 */
+export async function findIncompleteIngestDocument(path: string, identity: string, originalRevision: string, source?: string): Promise<IngestDocument | undefined> {
+  const revision = source === undefined ? undefined : await contentRevision(source.replace(/\r\n/g, "\n"))
+  const runs = await listIngestRunSummaries(path, { sourceIdentity: identity })
+  const summary = (await listIngestDocumentSummaries(path)).find((document) => !document.archived
     && document.splitVersion === CURRENT_SPLIT_VERSION
     && document.sourceIdentity === identity
-    && document.sourceRevision === revision
+    && (revision === undefined || document.sourceRevision === revision)
     && document.originalRevision === originalRevision
     && document.chunks.some((chunk) => !runs.some((run) => run.documentRunId === document.documentRunId && run.chunk?.id === chunk.id && run.writeStatus === "complete")))
+  return summary ? loadIngestDocument(path, summary.documentRunId) : undefined
 }
 
 /** 先保存全部子块身份，再幂等创建运行记录；中断不会改变任务数。 */

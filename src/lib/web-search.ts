@@ -6,7 +6,6 @@ import type {
   SearXngCategory,
   SerpApiEngine,
 } from "@/stores/wiki-store"
-import { normalizeAnyTxtConfig } from "@/lib/anytxt-search"
 
 export interface WebSearchResult {
   title: string
@@ -88,7 +87,6 @@ export function resolveSearchConfig(config: SearchApiConfig): SearchApiConfig {
       searXngCategories: config.searXngCategories ?? providerConfigs.searxng?.searXngCategories ?? ["general"],
       ollamaUrl: providerConfigs.ollama?.ollamaUrl ?? "https://ollama.com",
       providerConfigs,
-      anyTxt: normalizeAnyTxtConfig(config.anyTxt),
     }
   }
 
@@ -101,7 +99,6 @@ export function resolveSearchConfig(config: SearchApiConfig): SearchApiConfig {
     searXngCategories: activeOverride?.searXngCategories ?? config.searXngCategories ?? ["general"],
     ollamaUrl: resolvedOllamaUrl,
     providerConfigs,
-    anyTxt: normalizeAnyTxtConfig(config.anyTxt),
   }
 }
 

@@ -1017,12 +1017,17 @@ describe("页面合并严格结构化输出", () => {
   })
 
   it.each(["chat_completions", "openai_responses", "anthropic_messages"] as const)(
-    "%s 在通道未确认时使用原请求体",
+    "%s 关闭严格 Schema 后使用原请求体",
     (apiMode) => {
-      const provider = getProviderConfig(mkConfig({ ...config, apiMode }))
+      const provider = getProviderConfig(mkConfig({ ...config, apiMode, strictJsonSchema: false }))
       expect(provider.buildBody(messages, overrides)).toEqual(provider.buildBody(messages, { max_tokens: 4096 }))
     },
   )
+
+  it("预设未保存开关时默认发送调用方提供的 Schema", () => {
+    const provider = getProviderConfig(mkConfig(config))
+    expect(provider.buildBody(messages, overrides)).toMatchObject({ response_format: { type: "json_schema" } })
+  })
 
   it("开启能力后，未提交 schema 的调用仍使用原请求体", () => {
     const enabled = getProviderConfig(mkConfig({ ...config, strictJsonSchema: true }))

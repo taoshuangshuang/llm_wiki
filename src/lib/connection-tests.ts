@@ -1,6 +1,8 @@
 import type { EmbeddingConfig, LlmConfig } from "@/stores/wiki-store"
 import { fetchEmbedding, getLastEmbeddingError } from "@/lib/embedding"
 import { streamChat } from "@/lib/llm-client"
+import { supportsStrictJsonSchema } from "@/lib/llm-providers"
+import { isStructuredOutputUnsupported, StructuredOutputUnsupportedError } from "@/lib/llm-json"
 
 export interface ProviderTestResult {
   ok: boolean
@@ -8,6 +10,48 @@ export interface ProviderTestResult {
 }
 
 export const LLM_PROVIDER_TEST_MAX_TOKENS = 512
+
+const SCHEMA_PROBE_VALUE = "LLM_WIKI_SCHEMA_OK"
+const UNCONSTRAINED_PROBE_VALUE = "LLM_WIKI_TEST_OK"
+
+export async function testLlmStrictJsonSchema(cfg: LlmConfig): Promise<"supported" | "unsupported" | "indeterminate" | "not-applicable"> {
+  const config = { ...cfg, strictJsonSchema: true, requestTimeoutMinutes: 1 }
+  if (!supportsStrictJsonSchema(config)) return "not-applicable"
+  let content = ""
+  let failure: Error | undefined
+  let truncated = false
+  await streamChat(config, [{ role: "user", content: `Reply with exactly this plain-text token: ${UNCONSTRAINED_PROBE_VALUE}` }], {
+    onToken: (token) => { content += token },
+    onDone: (completion) => { truncated = completion?.truncated === true },
+    onError: (error) => { failure = error },
+  }, undefined, {
+    max_tokens: LLM_PROVIDER_TEST_MAX_TOKENS,
+    reasoning: { mode: "off" },
+    structuredOutput: {
+      name: "llm_wiki_schema_probe",
+      fallback: false,
+      schema: {
+        type: "object",
+        properties: { schemaProbe: { type: "string", enum: [SCHEMA_PROBE_VALUE] } },
+        required: ["schemaProbe"],
+        additionalProperties: false,
+      },
+    },
+  })
+
+  if (failure) {
+    const status = Number(/^HTTP (\d{3}):/i.exec(failure.message)?.[1])
+    const rejected = failure instanceof StructuredOutputUnsupportedError || isStructuredOutputUnsupported(status, failure.message)
+    return rejected ? "unsupported" : "indeterminate"
+  }
+  if (truncated) return "indeterminate"
+  if (content.trim() === UNCONSTRAINED_PROBE_VALUE) return "unsupported"
+  try {
+    const value = JSON.parse(content)
+    if (value?.schemaProbe === SCHEMA_PROBE_VALUE && Object.keys(value).length === 1) return "supported"
+  } catch { /* 无法判断该响应属于格式不支持还是临时异常。 */ }
+  return "indeterminate"
+}
 
 export async function testEmbeddingConnection(cfg: EmbeddingConfig): Promise<ProviderTestResult> {
   if (!cfg.endpoint.trim()) {

@@ -22,7 +22,7 @@ export function SkillsSection() {
   const { t } = useTranslation()
   const project = useWikiStore((s) => s.project)
   const useWebSearch = useChatStore((s) => s.useWebSearch)
-  const useAnyTxtSearch = useChatStore((s) => s.useAnyTxtSearch)
+  const useCodeSearch = useChatStore((s) => s.useCodeSearch)
   const agentMode = useChatStore((s) => s.agentMode)
   const retrievalMode = useChatStore((s) => s.retrievalMode)
   const selectedSkills = useChatStore((s) => s.selectedSkills)
@@ -56,13 +56,13 @@ export function SkillsSection() {
     if (!project?.path) return
     await saveChatPreferences(project.path, {
       useWebSearch,
-      useAnyTxtSearch,
+      useCodeSearch,
       agentMode,
       retrievalMode,
       selectedSkills: nextSelected,
       disabledSkills: nextDisabled,
     })
-  }, [agentMode, project?.path, retrievalMode, useAnyTxtSearch, useWebSearch])
+  }, [agentMode, project?.path, retrievalMode, useCodeSearch, useWebSearch])
 
   const scan = useCallback(async () => {
     if (!project?.path) {

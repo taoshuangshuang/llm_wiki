@@ -14,6 +14,8 @@ export interface WikiModuleCheckpoint {
   dependencies: { path: string; revision: string }[]
   items: ReviewItem[]
   reason?: string
+  relationScope?: string
+  relationOnly?: boolean
   legacyConflictIds?: string[]
   scopeChecks?: { verdict: Record<string, boolean | string>; evidence: ReviewEvidence[]; reason?: string }[]
   updatedAt: number

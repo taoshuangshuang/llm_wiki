@@ -1,12 +1,13 @@
+import type { IngestRunSummary } from "./ingest-history-summary"
 /** 人工结束剩余审阅：保留真实检查结果，只归档记录并忽略本次独有的待办。 */
-import { updateIngestRun, type IngestRun } from "./ingest-run"
+import { updateIngestRun } from "./ingest-run"
 import { loadReviewItems, saveReviewItems } from "./persist"
 import { withProjectLock } from "./project-mutex"
 import { normalizeReviewItems, useReviewStore, type ReviewItem } from "@/stores/review-store"
 import { useWikiStore } from "@/stores/wiki-store"
 
 /** 完整写入且审阅已停止后才允许人工归档，不能掩盖写入故障或中断正在执行的任务。 */
-export function canIgnoreAndArchiveIngestReview(run: IngestRun): boolean {
+export function canIgnoreAndArchiveIngestReview(run: IngestRunSummary): boolean {
   return !run.archived && run.writeStatus === "complete" && !run.pending &&
     !run.writeError && !run.error &&
     ["complete", "partial", "incomplete", "cancelled", "superseded"].includes(run.reviewStatus)

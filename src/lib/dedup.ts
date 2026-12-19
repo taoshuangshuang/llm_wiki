@@ -28,6 +28,8 @@
  * transforms data.
  */
 
+import { strictJsonObject } from "./llm-json"
+import type { StructuredOutputSchema } from "./llm-providers"
 import { parseFrontmatter } from "./frontmatter"
 import { mapWikiBodyText } from "./ingest-sanitize"
 import { hasWikiSection, wikiReferences } from "./wiki-reference-maintenance"
@@ -104,6 +106,7 @@ export type DedupLlmCall = (
   systemPrompt: string,
   userMessage: string,
   signal?: AbortSignal,
+  structuredOutput?: StructuredOutputSchema,
 ) => Promise<string>
 
 // ──────────────────────────────────────────────────────────────────
@@ -200,6 +203,17 @@ Rules:
 - If no duplicates exist, output {"groups": []}.
 - Pages of different \`type\` (e.g. an entity and a concept) usually should NOT be grouped — only group across types when they're unambiguously the same thing.`
 
+const DETECTOR_SCHEMA = {
+  name: "duplicate_groups",
+  schema: strictJsonObject({
+    groups: { type: "array", items: strictJsonObject({
+      slugs: { type: "array", items: { type: "string" } },
+      reason: { type: "string" },
+      confidence: { type: "string", enum: ["high", "medium", "low"] },
+    }) },
+  }),
+}
+
 /**
  * Run the LLM duplicate-detector. The caller hands in summaries
  * (typically every entity + concept page in the wiki) and a
@@ -219,7 +233,7 @@ export async function detectDuplicateGroups(
   if (summaries.length < 2) return []
 
   const userMessage = buildDetectorUserMessage(summaries)
-  const response = await llmCall(DETECTOR_SYSTEM_PROMPT, userMessage, options.signal)
+  const response = await llmCall(DETECTOR_SYSTEM_PROMPT, userMessage, options.signal, DETECTOR_SCHEMA)
   const parsed = parseDetectorResponse(response)
 
   const validSlugs = new Set(summaries.map((s) => s.slug))

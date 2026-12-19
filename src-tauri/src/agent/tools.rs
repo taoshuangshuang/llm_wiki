@@ -19,7 +19,6 @@ use tokio::task::JoinHandle;
 use tokio::time::{timeout, Duration};
 use walkdir::WalkDir;
 
-use crate::commands::external_search::file_url_for_path;
 use crate::commands::search::{self, SearchEmbeddingConfig};
 
 use super::types::{AgentKnowledgeContext, AgentReference, AgentVersionSummary};
@@ -42,9 +41,6 @@ const MAX_SHELL_COMMAND_CHARS: usize = 4_000;
 const MAX_SHELL_OUTPUT_CHARS: usize = 20_000;
 const MAX_SHELL_GENERATED_FILES: usize = 50;
 const SHELL_OUTPUT_DRAIN_TIMEOUT_SECS: u64 = 1;
-const DEFAULT_ANYTXT_ENDPOINT: &str = "http://127.0.0.1:9920";
-const DEFAULT_ANYTXT_LIMIT: usize = 20;
-const ANYTXT_LAST_MODIFY_END: i64 = 2_147_483_647;
 static WIKI_WRITE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -96,8 +92,50 @@ pub struct ToolContext<'a> {
     pub review_conversation: bool,
     pub embedding_config: Option<SearchEmbeddingConfig>,
     pub web_search_config: Option<WebSearchConfig>,
-    pub anytxt_config: Option<AnyTxtConfig>,
+    /// 用户显式开启源码核验时才提供；空数组表示不允许读取源码。
+    pub code_bindings: Vec<CodeBinding>,
 }
+
+/// 源码核验的授权范围：前端按页面模块标签解析后传入，Rust 仍复核仓库在 code-sources.json 中。
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodeBinding {
+    pub repository: String,
+    #[serde(default)]
+    pub paths: Vec<String>,
+}
+
+impl CodeBinding {
+    /// 解析项目保存的源码绑定，供 `code.search`/`code.read` 限定只读仓库。
+    pub fn for_project(project_path: &str, bindings: &[CodeBinding]) -> Vec<CodeBinding> {
+        bindings
+            .iter()
+            .filter(|binding| !binding.repository.trim().is_empty())
+            .map(|binding| CodeBinding {
+                repository: binding.repository.clone(),
+                paths: binding
+                    .paths
+                    .iter()
+                    .filter(|path| {
+                        !path.is_empty()
+                            && !path.contains(['\\', '\0', ':'])
+                            && Path::new(path)
+                                .components()
+                                .all(|part| matches!(part, Component::Normal(_)))
+                    })
+                    .cloned()
+                    .collect(),
+            })
+            .filter(|binding| {
+                crate::commands::code_evidence::repository_authorized(project_path, &binding.repository)
+            })
+            .collect()
+    }
+}
+
+/// 源码核验只返回有界片段：模型按路径与行号引用，不返回整仓文件。
+pub const CODE_SEARCH_MAX_RESULTS: usize = 12;
+const CODE_READ_MAX_LINES: usize = 240;
 
 impl ToolRegistry for BuiltinToolRegistry {
     fn specs(&self) -> Vec<ToolSpec> {
@@ -278,12 +316,36 @@ impl ToolRegistry for BuiltinToolRegistry {
                     )
                     .map_err(|err| format!("Failed to serialize web.search result: {err}"))
                 }
-                "anytxt.search" => {
-                    let query = tool_query(&input, "anytxt.search")?;
-                    serde_json::to_value(
-                        run_anytxt_search(query, context.anytxt_config, tool_top_k(&input)).await?,
+                "code.search" => {
+                    let query = tool_query(&input, "code.search")?;
+                    let results = run_code_search(
+                        context.project_path,
+                        &context.code_bindings,
+                        query,
+                        tool_top_k(&input).min(CODE_SEARCH_MAX_RESULTS),
                     )
-                    .map_err(|err| format!("Failed to serialize anytxt.search result: {err}"))
+                    .await?;
+                    serde_json::to_value(results)
+                        .map_err(|err| format!("Failed to serialize code.search result: {err}"))
+                }
+                "code.read" => {
+                    let path = input
+                        .get("path")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| "code.read requires path".to_string())?;
+                    let binding = input.get("binding").and_then(Value::as_str);
+                    serde_json::to_value(
+                        run_code_read(
+                            context.project_path,
+                            &context.code_bindings,
+                            binding,
+                            path,
+                            input.get("startLine").and_then(Value::as_u64).map(|v| v as usize),
+                            input.get("endLine").and_then(Value::as_u64).map(|v| v as usize),
+                        )
+                        .await?,
+                    )
+                    .map_err(|err| format!("Failed to serialize code.read result: {err}"))
                 }
                 "shell.exec" => {
                     let command = input
@@ -405,21 +467,6 @@ pub struct WebSearchProviderOverride {
     pub serp_api_engine: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
-pub struct AnyTxtConfig {
-    #[serde(default)]
-    pub enabled: Option<bool>,
-    #[serde(default)]
-    pub endpoint: Option<String>,
-    #[serde(default)]
-    pub filter_dir: Option<String>,
-    #[serde(default)]
-    pub filter_ext: Option<String>,
-    #[serde(default)]
-    pub limit: Option<usize>,
-}
-
 impl WebSearchConfig {
     fn resolved(&self) -> Self {
         let provider = self.provider.trim().to_ascii_lowercase();
@@ -534,23 +581,40 @@ pub fn builtin_tool_specs() -> Vec<ToolSpec> {
             })),
         },
         ToolSpec {
-            name: "graph.search".to_string(),
-            description: "Retrieve graph relationships, neighbors, backlinks, dependencies, and connections between project entities. Use concise entity or concept names rather than a full question."
+            name: "code.search".to_string(),
+            description: "Search source code in the repositories bound to the project modules. Only available when the user enables source verification for this turn. Returns bounded snippets with repository, commit, path and line range; it never writes files."
                 .to_string(),
             effects: vec![ToolEffect::Read],
             parameters: Some(serde_json::json!({
                 "type": "object",
                 "properties": {
                     "query": { "type": "string" },
-                    "topK": { "type": "integer", "minimum": 1, "maximum": 16 }
+                    "topK": { "type": "integer", "minimum": 1, "maximum": 12 }
                 },
                 "required": ["query"]
             })),
         },
         ToolSpec {
-            name: "anytxt.search".to_string(),
-            description: "Search files indexed by an AnyTXT JSON-RPC service.".to_string(),
-            effects: vec![ToolEffect::Network, ToolEffect::Read],
+            name: "code.read".to_string(),
+            description: "Read an exact line range from a source file in a bound repository. Use the repository-relative path and binding returned by code.search. Only available when the user enables source verification; results carry commit and revision so changed code can be detected."
+                .to_string(),
+            effects: vec![ToolEffect::Read],
+            parameters: Some(serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Repository-relative source path, e.g. src/main/java/A.java" },
+                    "binding": { "type": "string", "description": "Repository path returned by code.search; optional when only one repository is bound" },
+                    "startLine": { "type": "integer", "minimum": 1 },
+                    "endLine": { "type": "integer", "minimum": 1 }
+                },
+                "required": ["path"]
+            })),
+        },
+        ToolSpec {
+            name: "graph.search".to_string(),
+            description: "Retrieve graph relationships, neighbors, backlinks, dependencies, and connections between project entities. Use concise entity or concept names rather than a full question."
+                .to_string(),
+            effects: vec![ToolEffect::Read],
             parameters: Some(serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -722,6 +786,113 @@ fn tool_query<'a>(input: &'a Value, tool: &str) -> Result<&'a str, String> {
         .map(str::trim)
         .filter(|query| !query.is_empty())
         .ok_or_else(|| format!("{tool} requires query"))
+}
+
+/// 对话中按关键词检索已授权仓库的源码，供开启「源码核验」时使用。
+/// 只返回片段与位置，不写入任何文件；未提供绑定或绑定失效时返回空结果。
+pub async fn run_code_search(
+    project_path: &str,
+    bindings: &[CodeBinding],
+    query: &str,
+    top_k: usize,
+) -> Result<Vec<AgentReference>, String> {
+    let query = query.trim();
+    if query.is_empty() || bindings.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut references = Vec::new();
+    for binding in CodeBinding::for_project(project_path, bindings) {
+        let options = crate::commands::code_evidence::CodeEvidenceOptions {
+            max_snippets: Some(top_k.clamp(1, CODE_SEARCH_MAX_RESULTS)),
+            max_snippet_lines: Some(CODE_READ_MAX_LINES),
+            ..Default::default()
+        };
+        let result = crate::commands::code_evidence::collect_code_evidence(
+            project_path.to_string(),
+            binding.repository.clone(),
+            vec![query.to_string()],
+            binding.paths.clone(),
+            Some(8_000),
+            Some(options),
+        )
+        .await?;
+        for evidence in result.evidence {
+            references.push(AgentReference {
+                title: format!("{}:{}", evidence.path, evidence.start_line),
+                path: format!("{}::{}", result.repository, evidence.path),
+                kind: "code".to_string(),
+                snippet: Some(evidence.text),
+                score: None,
+                knowledge_context: Some(AgentKnowledgeContext {
+                    evidence: vec![json!({
+                        "repository": result.repository,
+                        "commit": result.commit,
+                        "revision": evidence.revision,
+                        "startLine": evidence.start_line,
+                        "endLine": evidence.end_line,
+                    })],
+                    ..Default::default()
+                }),
+            });
+        }
+    }
+    Ok(references)
+}
+
+/// 按精确路径读取已授权仓库内的源码行区间，用于核对具体实现。
+pub async fn run_code_read(
+    project_path: &str,
+    bindings: &[CodeBinding],
+    binding: Option<&str>,
+    path: &str,
+    start_line: Option<usize>,
+    end_line: Option<usize>,
+) -> Result<Value, String> {
+    let authorized = CodeBinding::for_project(project_path, bindings);
+    let Some(binding) = authorized
+        .iter()
+        .find(|entry| binding.is_none_or(|name| name == entry.repository))
+    else {
+        return Err("code.read 需要已开启源码核验并绑定仓库".to_string());
+    };
+    let start = start_line.unwrap_or(1).max(1);
+    let end = end_line
+        .map(|value| value.max(start))
+        .unwrap_or(start + CODE_READ_MAX_LINES - 1)
+        .min(start + CODE_READ_MAX_LINES - 1);
+    let options = crate::commands::code_evidence::CodeEvidenceOptions {
+        reads: vec![crate::commands::code_evidence::CodeReadRequest {
+            path: path.to_string(),
+            offset: start,
+            limit: end - start + 1,
+        }],
+        ..Default::default()
+    };
+    let result = crate::commands::code_evidence::collect_code_evidence(
+        project_path.to_string(),
+        binding.repository.clone(),
+        Vec::new(),
+        Vec::new(),
+        Some(8_000),
+        Some(options),
+    )
+    .await?;
+    let snippets: Vec<Value> = result
+        .evidence
+        .into_iter()
+        .map(|evidence| {
+            json!({
+                "path": evidence.path,
+                "repository": result.repository,
+                "commit": result.commit,
+                "startLine": evidence.start_line,
+                "endLine": evidence.end_line,
+                "revision": evidence.revision,
+                "text": evidence.text,
+            })
+        })
+        .collect();
+    Ok(json!({ "repository": result.repository, "commit": result.commit, "snippets": snippets, "notes": result.notes }))
 }
 
 fn tool_top_k(input: &Value) -> usize {
@@ -1494,392 +1665,7 @@ fn web_search_result_limit(provider: &str, requested: usize) -> usize {
     requested.clamp(1, provider_max)
 }
 
-pub async fn run_anytxt_search(
-    query: &str,
-    config: Option<AnyTxtConfig>,
-    top_k: usize,
-) -> Result<Vec<AgentReference>, String> {
-    let query = query.trim();
-    if query.is_empty() {
-        return Ok(Vec::new());
-    }
-    let config = config.unwrap_or_default();
-    if config.enabled == Some(false) {
-        return Ok(Vec::new());
-    }
-    let endpoint = config
-        .endpoint
-        .as_deref()
-        .filter(|value| !value.trim().is_empty())
-        .unwrap_or(DEFAULT_ANYTXT_ENDPOINT)
-        .trim()
-        .trim_end_matches('/');
-    let endpoint = normalize_anytxt_endpoint(endpoint);
-    let limit = top_k
-        .clamp(1, 100)
-        .min(config.limit.unwrap_or(DEFAULT_ANYTXT_LIMIT).clamp(1, 100));
-    // AnyTXT has its own query syntax. The caller may already have rewritten
-    // natural language into keyword form, so do not run the source-search
-    // tokenizer here; pass the pattern through unchanged.
-    let pattern = query.to_string();
-    let filter_dir = config.filter_dir.unwrap_or_default();
-    let filter_ext = config
-        .filter_ext
-        .filter(|value| !value.trim().is_empty())
-        .unwrap_or_else(|| "*".to_string());
-    let client = crate::proxy::configure_http_client(reqwest::Client::builder())
-        .timeout(std::time::Duration::from_secs(WEB_SEARCH_TIMEOUT_SECS))
-        .build()
-        .map_err(|err| format!("Failed to build AnyTXT client: {err}"))?;
-    let mut input = json!({
-        "pattern": pattern,
-        "filterExt": filter_ext,
-        "lastModifyBegin": 0,
-        "lastModifyEnd": ANYTXT_LAST_MODIFY_END,
-        "limit": limit.to_string(),
-        "offset": 0,
-        "order": 0
-    });
-    if !filter_dir.trim().is_empty() {
-        input["filterDir"] = Value::String(filter_dir);
-    }
-    let response = client
-        .post(&endpoint)
-        .header("Accept", "application/json")
-        .json(&json!({
-            "id": 1,
-            "jsonrpc": "2.0",
-            "method": "ATRpcServer.Searcher.V1.GetResult",
-            "params": { "input": input }
-        }))
-        .send()
-        .await
-        .map_err(|err| {
-            format!("AnyTXT search failed. Check that ATGUI.exe or the AnyTXT service is running at {endpoint}: {err}")
-        })?;
-    let status = response.status();
-    let text = response
-        .text()
-        .await
-        .map_err(|err| format!("Failed to read AnyTXT response: {err}"))?;
-    if !status.is_success() {
-        return Err(format!("AnyTXT HTTP {status}: {}", trim_text(&text, 300)));
-    }
-    let value: Value = serde_json::from_str(&text)
-        .map_err(|_| format!("AnyTXT returned invalid JSON: {}", trim_text(&text, 300)))?;
-    if let Some(error) = value.get("error") {
-        return Err(format!(
-            "AnyTXT error: {}",
-            trim_text(&error.to_string(), 300)
-        ));
-    }
-    let mut references = Vec::new();
-    for item in extract_anytxt_items(&value).into_iter().take(limit) {
-        let fragment = if !item.fid.trim().is_empty() {
-            get_anytxt_fragment(&client, &endpoint, &item.fid, &pattern)
-                .await
-                .unwrap_or_default()
-        } else {
-            String::new()
-        };
-        references.push(AgentReference {
-            title: item.title,
-            path: file_url_for_path(&item.path),
-            kind: "anytxt".to_string(),
-            snippet: Some(trim_text(
-                if fragment.trim().is_empty() {
-                    &item.snippet
-                } else {
-                    &fragment
-                },
-                1200,
-            ))
-            .filter(|s| !s.trim().is_empty()),
-            score: None,
-            knowledge_context: None,
-        });
-    }
-    Ok(references)
-}
 
-#[derive(Debug, Clone)]
-struct AnyTxtItem {
-    fid: String,
-    title: String,
-    path: String,
-    snippet: String,
-}
-
-fn extract_anytxt_items(value: &Value) -> Vec<AnyTxtItem> {
-    let result = value.get("result").unwrap_or(value);
-    let candidates = first_anytxt_array(
-        result,
-        &[
-            &[][..],
-            &["items"],
-            &["files"],
-            &["results"],
-            &["list"],
-            &["value"],
-            &["data"],
-            &["output"],
-            &["output", "items"],
-            &["output", "files"],
-            &["output", "results"],
-            &["output", "list"],
-            &["output", "value"],
-            &["output", "data"],
-            &["data", "items"],
-            &["data", "files"],
-            &["data", "results"],
-            &["data", "list"],
-            &["data", "value"],
-            &["data", "output"],
-            &["data", "output", "items"],
-            &["data", "output", "files"],
-            &["data", "output", "results"],
-            &["data", "output", "list"],
-            &["data", "output", "value"],
-        ],
-    )
-    .unwrap_or_default();
-    let fields = first_anytxt_fields(
-        result,
-        &[
-            &["field"][..],
-            &["fields"],
-            &["output", "field"],
-            &["output", "fields"],
-            &["data", "field"],
-            &["data", "fields"],
-            &["data", "output", "field"],
-            &["data", "output", "fields"],
-        ],
-    )
-    .unwrap_or_default();
-    candidates
-        .into_iter()
-        .filter_map(|item| {
-            let record = normalize_anytxt_record(item, &fields);
-            let fid = string_field(&record, &["fid", "id", "fileId", "file_id"]);
-            let raw_path = string_field(
-                &record,
-                &[
-                    "path",
-                    "file",
-                    "filePath",
-                    "file_path",
-                    "fullPath",
-                    "full_path",
-                    "filename",
-                    "fileName",
-                    "name",
-                ],
-            );
-            let path = if raw_path.is_empty() && !fid.is_empty() {
-                format!("anytxt://{fid}")
-            } else {
-                raw_path
-            };
-            let title = string_field(&record, &["title", "name", "fileName", "filename"])
-                .trim()
-                .to_string();
-            let title = if title.is_empty() {
-                Path::new(&path)
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .filter(|value| !value.trim().is_empty())
-                    .unwrap_or("AnyTXT result")
-                    .to_string()
-            } else {
-                title
-            };
-            let snippet = string_field(
-                &record,
-                &[
-                    "snippet",
-                    "fragment",
-                    "content",
-                    "contents",
-                    "text",
-                    "summary",
-                    "highlight",
-                    "hitText",
-                    "hit_text",
-                ],
-            );
-            if path.is_empty() && snippet.is_empty() {
-                None
-            } else {
-                Some(AnyTxtItem {
-                    fid,
-                    title,
-                    path,
-                    snippet,
-                })
-            }
-        })
-        .collect()
-}
-
-fn first_anytxt_array(value: &Value, paths: &[&[&str]]) -> Option<Vec<Value>> {
-    for path in paths {
-        let Some(candidate) = value_at_path(value, path) else {
-            continue;
-        };
-        if let Some(items) = candidate.as_array() {
-            return Some(items.clone());
-        }
-    }
-    None
-}
-
-fn first_anytxt_fields(value: &Value, paths: &[&[&str]]) -> Option<Vec<String>> {
-    for path in paths {
-        let Some(candidate) = value_at_path(value, path) else {
-            continue;
-        };
-        let Some(items) = candidate.as_array() else {
-            continue;
-        };
-        let fields = items
-            .iter()
-            .filter_map(Value::as_str)
-            .map(ToOwned::to_owned)
-            .collect::<Vec<_>>();
-        if !fields.is_empty() {
-            return Some(fields);
-        }
-    }
-    None
-}
-
-fn value_at_path<'a>(value: &'a Value, path: &[&str]) -> Option<&'a Value> {
-    let mut current = value;
-    for key in path {
-        current = current.get(*key)?;
-    }
-    Some(current)
-}
-
-fn normalize_anytxt_record(item: Value, fields: &[String]) -> serde_json::Map<String, Value> {
-    match item {
-        Value::Object(object) => object,
-        Value::Array(row) if !fields.is_empty() => fields
-            .iter()
-            .cloned()
-            .zip(row)
-            .collect::<serde_json::Map<String, Value>>(),
-        other => {
-            let mut object = serde_json::Map::new();
-            object.insert("text".to_string(), other);
-            object
-        }
-    }
-}
-
-fn string_field(record: &serde_json::Map<String, Value>, keys: &[&str]) -> String {
-    for key in keys {
-        let Some(value) = record.get(*key) else {
-            continue;
-        };
-        if let Some(text) = value.as_str().filter(|text| !text.trim().is_empty()) {
-            return text.trim().to_string();
-        }
-        if let Some(number) = value.as_i64() {
-            return number.to_string();
-        }
-        if let Some(number) = value.as_u64() {
-            return number.to_string();
-        }
-    }
-    String::new()
-}
-
-async fn get_anytxt_fragment(
-    client: &reqwest::Client,
-    endpoint: &str,
-    fid: &str,
-    pattern: &str,
-) -> Result<String, String> {
-    let response = client
-        .post(endpoint)
-        .header("Accept", "application/json")
-        .json(&json!({
-            "id": 2,
-            "jsonrpc": "2.0",
-            "method": "ATRpcServer.Searcher.V1.GetFragment",
-            "params": { "input": { "fid": fid, "pattern": pattern } }
-        }))
-        .send()
-        .await
-        .map_err(|err| format!("AnyTXT fragment failed: {err}"))?;
-    let status = response.status();
-    let text = response
-        .text()
-        .await
-        .map_err(|err| format!("Failed to read AnyTXT fragment response: {err}"))?;
-    if !status.is_success() {
-        return Err(format!(
-            "AnyTXT fragment HTTP {status}: {}",
-            trim_text(&text, 300)
-        ));
-    }
-    let value: Value = serde_json::from_str(&text).map_err(|_| {
-        format!(
-            "AnyTXT fragment returned invalid JSON: {}",
-            trim_text(&text, 300)
-        )
-    })?;
-    if let Some(error) = value.get("error") {
-        return Err(format!(
-            "AnyTXT fragment error: {}",
-            trim_text(&error.to_string(), 300)
-        ));
-    }
-    Ok(extract_anytxt_fragment_text(
-        value.get("result").unwrap_or(&Value::Null),
-    ))
-}
-
-fn extract_anytxt_fragment_text(value: &Value) -> String {
-    if let Some(text) = value.as_str() {
-        return text.to_string();
-    }
-    if let Some(items) = value.as_array() {
-        return items
-            .iter()
-            .map(extract_anytxt_fragment_text)
-            .filter(|item| !item.trim().is_empty())
-            .collect::<Vec<_>>()
-            .join("\n\n");
-    }
-    let Some(object) = value.as_object() else {
-        return String::new();
-    };
-    for key in ["text", "fragment", "content", "snippet", "html"] {
-        if let Some(text) = object.get(key).and_then(Value::as_str) {
-            return text.to_string();
-        }
-    }
-    for key in ["output", "result", "data", "fragments", "items", "list"] {
-        if let Some(next) = object.get(key) {
-            let text = extract_anytxt_fragment_text(next);
-            if !text.trim().is_empty() {
-                return text;
-            }
-        }
-    }
-    String::new()
-}
-
-fn normalize_anytxt_endpoint(value: &str) -> String {
-    if value.starts_with("http://") || value.starts_with("https://") {
-        value.to_string()
-    } else {
-        format!("http://{value}")
-    }
-}
 
 #[derive(Debug, Clone)]
 struct WebSearchItem {
@@ -2736,7 +2522,6 @@ mod tests {
         assert!(names.contains(&"wiki.read_page".to_string()));
         assert!(names.contains(&"source.search".to_string()));
         assert!(names.contains(&"graph.search".to_string()));
-        assert!(names.contains(&"anytxt.search".to_string()));
         assert!(names.contains(&"wiki.write_page".to_string()));
         assert!(names.contains(&"wiki.patch_page".to_string()));
         assert!(names.contains(&"wiki.delete_page".to_string()));
@@ -2760,7 +2545,7 @@ mod tests {
         let text = format!("# 标题\n{}", "中文正文".repeat(4000));
         fs::write(root.join(path), &text).unwrap();
         let context = ToolContext { project_path: root.to_str().unwrap(), review_conversation: true,
-            embedding_config: None, web_search_config: None, anytxt_config: None };
+            embedding_config: None, web_search_config: None, code_bindings: Vec::new() };
         let result = BuiltinToolRegistry.execute("wiki.read_pages", json!({"pages":[
             {"path":path,"maxChars":12000}, {"path":"../outside.md"},
             {"path":path,"revision":"stale"}, {"path":"wiki/concepts/missing.md"}
@@ -2790,7 +2575,7 @@ mod tests {
         let path = "wiki/concepts/range.md";
         fs::write(root.join(path), &text).unwrap();
         let context = ToolContext { project_path: root.to_str().unwrap(), review_conversation: true,
-            embedding_config: None, web_search_config: None, anytxt_config: None };
+            embedding_config: None, web_search_config: None, code_bindings: Vec::new() };
         let (mut line, mut column, mut revision) = (1, 1, Value::Null);
         let mut actual = String::new();
         loop {
@@ -2823,7 +2608,7 @@ mod tests {
         let text = format!("{prefix}参见 [[旧概念]]\r\n尾部不变\r\n");
         fs::write(root.join(path), &text).unwrap();
         let context = ToolContext { project_path: root.to_str().unwrap(), review_conversation: true,
-            embedding_config: None, web_search_config: None, anytxt_config: None };
+            embedding_config: None, web_search_config: None, code_bindings: Vec::new() };
         let version = super::super::wiki_files::revision(&text);
         let patch = json!({"path":path,"expectedRevision":version,"oldText":"参见 [[旧概念]]","newText":"参见 [[新概念]]"});
         let result = BuiltinToolRegistry.execute("wiki.patch_page", patch.clone(), context.clone()).await.unwrap();
@@ -2942,7 +2727,7 @@ mod tests {
         fs::write(root.join("wiki/concepts/kept.md"), "---\nrelated: [concepts/duplicate, other]\n---\n[[concepts/duplicate|旧说明]] [[other]]").unwrap();
         let result = BuiltinToolRegistry.execute("wiki.delete_page", json!({"path": "wiki/concepts/duplicate.md"}), ToolContext {
             project_path: root.to_str().unwrap(), review_conversation: true,
-            embedding_config: None, web_search_config: None, anytxt_config: None,
+            embedding_config: None, web_search_config: None, code_bindings: Vec::new(),
         }).await;
         assert!(result.is_ok(), "专用工具必须可执行：{result:?}");
         let output = result.unwrap();
@@ -2968,7 +2753,8 @@ mod tests {
             "allowOverwrite": true, "reviewConversation": true
         }), ToolContext {
             project_path: root.to_str().unwrap(), review_conversation: false, embedding_config: None,
-            web_search_config: None, anytxt_config: None,
+            web_search_config: None,
+            code_bindings: Vec::new(),
         }).await.unwrap();
 
         assert_eq!(output["ingestQueued"], true, "必须进入公共入库流程");
@@ -2989,7 +2775,7 @@ mod tests {
         fs::write(root.join(page_path), "# 原页面").unwrap();
         let context = ToolContext {
             project_path: root.to_str().unwrap(), review_conversation: true,
-            embedding_config: None, web_search_config: None, anytxt_config: None,
+            embedding_config: None, web_search_config: None, code_bindings: Vec::new(),
         };
         let registry = BuiltinToolRegistry;
         let error = registry.execute("wiki.write_page", json!({
@@ -3034,7 +2820,7 @@ mod tests {
             review_conversation: false,
             embedding_config: None,
             web_search_config: None,
-            anytxt_config: None,
+            code_bindings: Vec::new(),
         };
         let read = registry
             .execute(
@@ -3066,7 +2852,7 @@ mod tests {
             review_conversation: false,
             embedding_config: None,
             web_search_config: None,
-            anytxt_config: None,
+            code_bindings: Vec::new(),
         };
         let output = registry
             .execute(
@@ -3859,73 +3645,5 @@ mod tests {
         );
     }
 
-    #[test]
-    fn extract_anytxt_items_accepts_common_result_shapes() {
-        let value = json!({
-            "result": {
-                "items": [
-                    { "path": "/docs/a.pdf", "title": "A", "snippet": "coal mine" }
-                ]
-            }
-        });
-        let items = extract_anytxt_items(&value);
-        assert_eq!(items.len(), 1);
-        assert_eq!(items[0].title, "A");
-        assert_eq!(items[0].path, "/docs/a.pdf");
-        assert_eq!(items[0].snippet, "coal mine");
-    }
 
-    #[test]
-    fn extract_anytxt_items_accepts_nested_output_and_field_rows() {
-        let value = json!({
-            "result": {
-                "output": {
-                    "field": ["fid", "full_path", "title", "hitText"],
-                    "items": [
-                        ["42", "/docs/煤矿.pdf", "煤矿资料", "煤矿安全治理片段"]
-                    ]
-                }
-            }
-        });
-        let items = extract_anytxt_items(&value);
-        assert_eq!(items.len(), 1);
-        assert_eq!(items[0].fid, "42");
-        assert_eq!(items[0].path, "/docs/煤矿.pdf");
-        assert_eq!(items[0].title, "煤矿资料");
-        assert_eq!(items[0].snippet, "煤矿安全治理片段");
-    }
-
-    #[test]
-    fn extract_anytxt_items_keeps_fid_only_results_addressable() {
-        let value = json!({
-            "result": {
-                "data": {
-                    "results": [
-                        { "fid": 99, "snippet": "fragment only" }
-                    ]
-                }
-            }
-        });
-        let items = extract_anytxt_items(&value);
-        assert_eq!(items.len(), 1);
-        assert_eq!(items[0].path, "anytxt://99");
-        assert_eq!(items[0].snippet, "fragment only");
-    }
-
-    #[test]
-    fn extract_anytxt_items_accepts_value_shapes() {
-        let value = json!({
-            "result": {
-                "output": {
-                    "value": [
-                        { "path": "/docs/value.txt", "snippet": "from value" }
-                    ]
-                }
-            }
-        });
-        let items = extract_anytxt_items(&value);
-        assert_eq!(items.len(), 1);
-        assert_eq!(items[0].path, "/docs/value.txt");
-        assert_eq!(items[0].snippet, "from value");
-    }
 }

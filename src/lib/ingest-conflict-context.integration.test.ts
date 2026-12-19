@@ -42,6 +42,7 @@ const positive = { ...conflictWithoutEvidence, reason: "已核对因素定义和
   claims: issue.evidence.map((evidence, index) => ({ ...evidence, statement: index ? "因素2只有两个水平" : "因素2单列了第三个版本取值" })),
 } }
 let project: Awaited<ReturnType<typeof createTempProject>>
+const generalConfig = useWikiStore.getState().generalConfig
 
 beforeEach(async () => {
   vi.clearAllMocks()
@@ -51,7 +52,11 @@ beforeEach(async () => {
   useReviewStore.setState({ items: [] })
   vi.mocked(retrieveEvidence).mockResolvedValue({ status: "completed", evidence: [], relations: [], targetResults: [], execution: { configVersion: "test", queries: [], channelStates: [], warnings: [], budgetReached: [], elapsedMs: 0, usage: { candidates: 0, queries: 0, contextChars: 0, readChars: 0 } } })
 })
-afterEach(async () => { vi.restoreAllMocks(); await project.cleanup() })
+afterEach(async () => {
+  useWikiStore.getState().setGeneralConfig(generalConfig)
+  vi.restoreAllMocks()
+  await project.cleanup()
+})
 
 async function prepare() {
   const run = await beginIngestRun(project.path, "context", "raw/sources/a.md", "a.md", body)
@@ -90,6 +95,7 @@ describe("冲突复核的材料与诊断契约", () => {
     expect(input).toMatchObject({ issue: { title: issue.title, description: issue.description }, materials: [expect.objectContaining({ id: "after-0", path: target, text: markdown, snapshot: { side: "after", runId: run.runId } }), expect.objectContaining({ id: "source", text: body })] })
     expect(input.evidence).toMatchObject(issue.evidence.map(({ quote }, index) => ({ ref: `e${index + 1}`, quote, path: target })))
     const inputChars = verification[1].reduce((sum, message) => sum + String(message.content).length, 0)
+      + (verification[4]?.structuredOutput?.promptSuffix?.length ?? 0)
     expect(verification[4]?.max_tokens).toBe(Math.min(65_536, Math.floor((128_000 - inputChars - 1_024) / 4)))
   })
 
@@ -123,6 +129,7 @@ describe("冲突复核的材料与诊断契约", () => {
   })
 
   it("复核无法判断时保留具体原因和原始判定日志，不重新初筛或误标通过", async () => {
+    useWikiStore.getState().setGeneralConfig({ ...generalConfig, detailedIngestLogs: true })
     const run = await prepare()
     const result = {
       publication: null,
@@ -152,6 +159,7 @@ describe("冲突复核的材料与诊断契约", () => {
   })
 
   it.each(["null", '{"sameSubject":true}', JSON.stringify(conflictWithoutEvidence), JSON.stringify({ ...positive, publication: { ...positive.publication, claims: [positive.publication.claims[0], { ...positive.publication.claims[1], quote: "虚构引文" }] } })])("复核协议错误只修正复核响应，已定位的初筛证据不重新生成：%s", async (invalid) => {
+    useWikiStore.getState().setGeneralConfig({ ...generalConfig, detailedIngestLogs: true })
     const run = await prepare()
     let screening = 0
     let verification = 0

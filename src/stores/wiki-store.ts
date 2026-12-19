@@ -107,14 +107,6 @@ export interface SearchProviderOverride {
 
 export type SearchProviderConfigs = Partial<Record<Exclude<SearchProvider, "none">, SearchProviderOverride>>
 
-export interface AnyTxtConfig {
-  enabled?: boolean
-  endpoint?: string
-  filterDir?: string
-  filterExt?: string
-  limit?: number
-}
-
 interface SearchApiConfig {
   provider: SearchProvider
   apiKey: string
@@ -123,7 +115,6 @@ interface SearchApiConfig {
   searXngCategories?: SearXngCategory[]
   ollamaUrl?: string
   providerConfigs?: SearchProviderConfigs
-  anyTxt?: AnyTxtConfig
 }
 
 interface EmbeddingConfig {
@@ -256,6 +247,7 @@ export function createDefaultGraphUiState(): GraphUiState {
 }
 
 export interface GeneralConfig {
+  detailedIngestLogs: boolean
   autostart: boolean
   closeBehavior: CloseBehavior
 }
@@ -589,13 +581,6 @@ export const useWikiStore = create<WikiState>((set) => ({
     searXngUrl: "",
     searXngCategories: ["general"],
     providerConfigs: {},
-    anyTxt: {
-      enabled: false,
-      endpoint: "http://127.0.0.1:9920",
-      filterDir: "",
-      filterExt: "*",
-      limit: 20,
-    },
   },
 
   embeddingConfig: {
@@ -671,6 +656,7 @@ export const useWikiStore = create<WikiState>((set) => ({
   },
 
   generalConfig: {
+    detailedIngestLogs: false,
     autostart: false,
     closeBehavior: "minimize",
   },

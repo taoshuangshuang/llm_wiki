@@ -42,8 +42,9 @@ pub struct AgentToolOptions {
     pub wiki: bool,
     #[serde(default)]
     pub web: bool,
+    /// 用户显式开启源码核验；关闭时后端不暴露任何源码读取工具。
     #[serde(default)]
-    pub anytxt: bool,
+    pub code: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -81,7 +82,7 @@ impl Default for AgentToolOptions {
         Self {
             wiki: true,
             web: false,
-            anytxt: false,
+            code: false,
         }
     }
 }
@@ -100,6 +101,9 @@ pub struct AgentChatRequest {
     pub retrieval_mode: AgentRetrievalMode,
     #[serde(default)]
     pub tools: AgentToolOptions,
+    /// 前端按页面模块标签解析出的源码范围；仅在 tools.code 为真时用于只读核验。
+    #[serde(default)]
+    pub code_bindings: Vec<super::tools::CodeBinding>,
     #[serde(default)]
     pub top_k: Option<usize>,
     #[serde(default)]
@@ -157,6 +161,7 @@ impl Default for AgentChatRequest {
             mode: AgentMode::default(),
             retrieval_mode: AgentRetrievalMode::default(),
             tools: AgentToolOptions::default(),
+            code_bindings: Vec::new(),
             top_k: None,
             include_content: None,
             history: Vec::new(),
@@ -175,10 +180,21 @@ impl Default for AgentChatRequest {
     }
 }
 
+/// 用户提交的逐题处理方式，与模型生成的审阅材料分开传递。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ReviewAction {
+    Confirm,
+    Verify,
+    Investigate,
+}
+
 /// 前端持久化的审阅快照；所有字段都按待核查材料处理。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentReviewContext {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub review_actions: Vec<ReviewAction>,
     pub id: String,
     #[serde(rename = "type")]
     pub review_type: String,
@@ -340,7 +356,6 @@ mod tests {
         assert_eq!(req.skill_mode, AgentSkillMode::Explicit);
         assert!(req.tools.wiki);
         assert!(!req.tools.web);
-        assert!(!req.tools.anytxt);
         assert!(!req.allow_empty_retrieval);
         assert!(req.persist_session);
     }
@@ -372,7 +387,6 @@ mod tests {
             "tools": {
                 "wiki": false,
                 "web": true,
-                "anytxt": true
             }
         }))
         .unwrap();
@@ -381,7 +395,6 @@ mod tests {
         assert_eq!(req.retrieval_mode, AgentRetrievalMode::Smart);
         assert!(!req.tools.wiki);
         assert!(req.tools.web);
-        assert!(req.tools.anytxt);
         assert!(req.images.is_empty());
     }
 

@@ -293,6 +293,8 @@
     },
     "agentChanges": {
       "title": "Modifiche ai file fatte dall'Agente",
+      "elapsed": "Tempo impiegato {{duration}}",
+      "working": "Elaborazione",
       "taskTitle": "Attività dell'Agente",
       "fileCount": "{{count}} file",
       "fileCount_other": "{{count}} file",
@@ -335,7 +337,9 @@
     "clickNewChatToBegin": "Clicca su \"Nuova chat\" per iniziare",
     "typeAMessage": "Scrivi un messaggio...",
     "useWebSearch": "Ricerca web",
-    "useAnyTxtSearch": "Ricerca AnyTXT",
+    "useCodeSearch": "Verifica del codice",
+    "useCodeSearchHint": "Se disattivato l'agente legge solo il wiki; se attivo può leggere il codice dei repository collegati",
+    "useCodeSearchUnbound": "La verifica del codice è attiva, ma il progetto non ha binding di codice utilizzabili. Collega i repository ai moduli in code-sources.json; questo turno usa solo il wiki.",
     "skills": "Skill",
     "enabledSkills": "Skill attive",
     "skillsAutoMode": "Auto",
@@ -363,7 +367,6 @@
       "deep": "Approfondita",
       "localFirst": "Prima il locale"
     },
-    "enableAnyTxtInSettings": "Attiva AnyTXT in Impostazioni → Fonti di informazione esterne",
     "sendMessage": "Invia il messaggio",
     "stopGeneration": "Ferma la generazione",
     "attachImage": "Allega un'immagine",
@@ -385,7 +388,7 @@
     "contextCategoryWiki": "Wiki",
     "contextCategoryGraph": "Grafo della conoscenza",
     "contextCategoryWeb": "Ricerca web",
-    "contextCategoryAnyTxt": "AnyTXT",
+    "contextCategoryCode": "Codice sorgente",
     "contextCategoryExternal": "Fonti esterne",
     "contextCategoryWorkspace": "File generati",
     "contextContentUnavailable": "Il contenuto non è stato registrato o non è più disponibile.",
@@ -415,7 +418,7 @@
       "searching_wiki": "Ricerca nel wiki",
       "searching_graph": "Esplorazione del grafo della conoscenza",
       "searching_web": "Ricerca sul web",
-      "searching_anytxt": "Ricerca in AnyTXT",
+      "searching_code": "Verifica del codice",
       "reading_context": "Lettura del contesto",
       "writing": "Scrittura della risposta",
       "resultCount": "risultati: {{count}}"
@@ -467,7 +470,7 @@
     "selectVisible": "Select current results",
     "noMatchingIssues": "No issues match these filters",
     "preparingSemantic": "Preparazione dei controlli per modulo…",
-    "semanticDescription": "Controlla formato, conflitti, duplicati e lacune per modulo. I problemi correggibili vengono sistemati automaticamente; i vecchi percorsi restano come riferimenti. I casi irrisolti passano alla revisione.",
+    "semanticDescription": "Controlla formato, conflitti, duplicati e lacune per modulo. I problemi correggibili vengono sistemati automaticamente; i vecchi percorsi restano come riferimenti. I casi irrisolti passano alla revisione. Collegamenti e limiti di applicazione vengono solo suggeriti.",
     "checkIncomplete": "Il controllo non è stato completato. Consulta i motivi indicati.",
     "checkNeedsModel": "Il controllo semantico richiede un modello configurato.",
     "title": "Lint del wiki",
@@ -503,6 +506,9 @@
       "orphan": "Pagina orfana",
       "broken-link": "Link non valido",
       "no-outlinks": "Nessun link in uscita",
+      "isolated": "Pagine isolate",
+      "relation": "Collegamenti mancanti",
+      "boundary": "Ambito da chiarire",
       "long-page": "Proposta di suddivisione della pagina",
       "structure": "Formato e struttura",
       "semantic": "Problema semantico"
@@ -543,7 +549,7 @@
     "pendingStatus": "Da revisionare",
     "removedStatus": "Revisione rimossa",
     "resolvedFromConversation": "Risoluzione confermata nella conversazione ({{id}})",
-    "conversationHint": "Le risposte chiare o le scelte confermate aggiornano direttamente le pagine interessate senza ulteriori conferme. Confermi tu la risoluzione.",
+    "conversationHint": "Le scelte confermate aggiornano la pagina. Le verifiche richiedono prove sufficienti. I punti incerti restano invariati. Confermi tu la risoluzione.",
     "conversationEmpty": "Inserisci una domanda, aggiungi fonti o indica come gestire questa revisione.",
     "types": {
       "merge": "Merge issue",
@@ -563,10 +569,14 @@
       "failed": "Impossibile generare le opzioni. Riprova o scrivi la risposta qui sotto.",
       "hint": "Le conclusioni confermate aggiornano direttamente le pagine interessate. I punti incerti saranno verificati prima. Puoi aggiungere commenti qui sotto.",
       "loading": "Verifica della necessità di opzioni per questa revisione…",
-      "message": "Queste sono le mie risposte alla revisione. Applica direttamente le conclusioni chiare o le scelte operative alle pagine Wiki interessate. Verifica i punti incerti prima di considerarli confermati. Chiedi solo le informazioni indispensabili per le modifiche. Conserva i contenuti estranei alle modifiche e le citazioni. Indica le pagine effettivamente aggiornate e lascia la revisione aperta.",
       "submit": "Conferma le scelte e continua",
-      "title": "Conferma le conclusioni di questa revisione",
-      "uncertain": "Non sono ancora sicuro. Verifica prima le prove."
+      "title": "Scegli come gestire ogni domanda",
+      "uncertain": "Verifica soltanto, senza modificare.",
+      "codeAnalysis": "Verifica il codice e correggi la pagina se le prove bastano",
+      "codeAnalysisRetry": "Ricontrolla il codice e correggi la pagina se le prove bastano",
+      "verifyRequest": "Confronta codice e documenti. Se le prove bastano, correggi la Wiki e verifica il risultato. Altrimenti indica le prove mancanti.",
+      "confirmRequest": "Aggiorna la Wiki in base a questa conclusione: ",
+      "verificationUnavailable": "Nessun repository collegato alle pagine interessate. Nessuna verifica o modifica. Controlla i collegamenti e riprova."
     }
   },
   "settings": {
@@ -612,6 +622,8 @@
         "description": "Comportamento all'avvio e gestione della finestra dell'app desktop.",
         "autostart": "Avvia all'accensione del sistema",
         "autostartHint": "Avvia LLM Wiki automaticamente dopo l'accesso a questo computer.",
+        "detailedIngestLogs": "Log dettagliati di importazione",
+        "detailedIngestLogsHint": "Salva nel progetto le richieste e le risposte del modello e le istantanee delle pagine per le nuove importazioni e revisioni.",
         "closeBehavior": "Alla chiusura della finestra",
         "closeBehaviorHint": "Questa impostazione vale quando clicchi il pulsante di chiusura nella barra del titolo. Dal menu nell'area di notifica puoi comunque uscire dall'app.",
         "closeAsk": "Chiedi ogni volta",
@@ -736,6 +748,11 @@
           "hint": "Controlla il ragionamento per la chat. L'elaborazione dei documenti usa l'impostazione separata qui sotto.",
           "ingestTitle": "Ragionamento durante l'ingest",
           "ingestHint": "Di norma va tenuto spento: l'ingest chiede output strutturato e il ragionamento costa tempo senza migliorarlo. Alzalo solo se il modello si rifiuta di funzionare con il ragionamento disattivato."
+        },
+        "schemaTest": {
+          "supported": "Lo schema JSON rigoroso ha superato il test ed è attivo.",
+          "unsupported": "Questo provider non supporta lo schema JSON rigoroso. L'opzione è disattivata.",
+          "indeterminate": "Impossibile verificare il supporto allo schema JSON rigoroso. L'impostazione è stata mantenuta."
         }
       },
       "embedding": {
@@ -822,15 +839,6 @@
         "title": "Fonti di informazione esterne",
         "description": "Configura le fonti di informazione esterne utilizzabili da LLM Wiki.",
         "webProviders": "Provider di ricerca web",
-        "anyTxtTitle": "Ricerca locale AnyTXT",
-        "anyTxtDescription": "Usa l'API JSON-RPC locale di AnyTXT come fonte per la chat retrieval. Tieni ATGUI.exe in esecuzione prima di avviare una ricerca.",
-        "anyTxtEndpoint": "Endpoint AnyTXT",
-        "anyTxtFilterDir": "Cartella di ricerca",
-        "anyTxtFilterDirPlaceholder": "Lascia vuoto per l'ambito predefinito di AnyTXT; su Windows imposta un'unità o una cartella se serve",
-        "anyTxtFilterExt": "Filtro per estensione",
-        "anyTxtLimit": "Numero massimo di risultati locali",
-        "anyTxtHint": "Il testo del pattern viene inviato direttamente ad AnyTXT, quindi vale la sua sintassi di ricerca nativa. L'API di AnyTXT è software locale in beta; rispetta i termini d'uso di AnyTXT.",
-        "anyTxtBroadDirWarning": "Questa cartella sembra molto ampia. La chat retrieval potrebbe inviare all'LLM selezionato frammenti dei file locali corrispondenti, compresi contenuti sensibili.",
         "expand": "Espandi",
         "collapse": "Comprimi",
         "activate": "Attiva",

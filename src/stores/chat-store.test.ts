@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it } from "vitest"
+import { beforeEach, describe, expect, it, vi } from "vitest"
 import { useChatStore } from "./chat-store"
 
 describe("chat-store conversation isolation", () => {
@@ -11,7 +11,7 @@ describe("chat-store conversation isolation", () => {
       streamingContent: "",
       conversationStreams: {},
       useWebSearch: false,
-      useAnyTxtSearch: false,
+      useCodeSearch: false,
       agentMode: "standard",
       retrievalMode: "standard",
       selectedSkills: [],
@@ -26,6 +26,26 @@ describe("chat-store conversation isolation", () => {
     expect(useChatStore.getState().retrievalMode).toBe("smart")
     useChatStore.getState().setRetrievalMode("faithful")
     expect(useChatStore.getState().retrievalMode).toBe("faithful")
+  })
+
+  it("并发会话各自计算并保存用时，不受工具事件滚动和会话切换影响", () => {
+    const now = vi.spyOn(Date, "now").mockReturnValue(1_000)
+    try {
+      const chat = useChatStore.getState()
+      const first = chat.createConversation()
+      chat.setStreaming(true, first)
+      now.mockReturnValue(70_000)
+      const second = chat.createConversation()
+      chat.setStreaming(true, second)
+      chat.setStreamEvents(first, [{ stage: "writing", timestamp: 70_000 }])
+      now.mockReturnValue(80_000)
+      chat.finalizeStreamForConversation(first, "第一条")
+      now.mockReturnValue(82_000)
+      chat.finalizeStreamForConversation(second, "第二条")
+      expect(useChatStore.getState().messages.map((m) => m.elapsedMs)).toEqual([79_000, 12_000])
+    } finally {
+      now.mockRestore()
+    }
   })
 
   it("keeps two conversations generating independently when tokens and completion interleave", () => {

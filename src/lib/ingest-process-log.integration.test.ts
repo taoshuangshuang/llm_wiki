@@ -7,6 +7,7 @@ const dialog = vi.hoisted(() => ({ save: vi.fn() }))
 vi.mock("@tauri-apps/plugin-dialog", () => ({ save: dialog.save }))
 
 import * as fsCommands from "@/commands/fs"
+import { beginIngestRun } from "./ingest-run"
 import { IngestDiagnostics } from "./ingest-diagnostics"
 import { IngestProcessLog, readSourceProcessLog } from "./ingest-process-log"
 import { buildIngestLogExport, exportIngestLog } from "./ingest-log-export"
@@ -20,9 +21,67 @@ afterEach(async () => { vi.restoreAllMocks(); vi.useRealTimers(); await project.
 const entries = (text: string) => text.trim().split("\n").filter(Boolean).map((line) => JSON.parse(line))
 
 describe("来源过程日志与单文件导出", () => {
+  it("默认仅记录执行摘要，且导出不补入运行正文", async () => {
+    const sourcePath = "raw/sources/a.md"
+    const run = await beginIngestRun(project.path, "ingest", sourcePath, "a.md", "详细运行正文")
+    const state = useWikiStore.getState()
+    const diagnostics = new IngestDiagnostics(project.path, sourcePath, { ...state.llmConfig, apiKey: "private-key" })
+    expect(diagnostics.process.detailed).toBe(false)
+
+    await expect(diagnostics.run(undefined, async () => {
+      diagnostics.process.bindRun(run.runId, 2)
+      diagnostics.event("review-step-finish", { step: "coverage", status: "complete", elapsedMs: 12, items: ["详细审阅明细"] })
+      diagnostics.beforeWrite("wiki/a.md", "详细页面快照")
+      await diagnostics.save("source.json", { body: "详细文档正文" })
+      const call = beginLlmObservation(withLlmStage(diagnostics.config, "generation"), [{ role: "user", content: "详细提示词" }])!
+      await call.request("https://example.test/v1", { body: "详细请求体" })
+      call.httpStatus(503)
+      call.transportError?.(new Error("需要重试"), 1)
+      call.rawResponse("详细传输响应")
+      call.token("详细模型输出")
+      call.error(new Error("连接失败 private-key\n详细堆栈"))
+      await call.finish(false)
+      throw new Error("生成失败")
+    })).rejects.toThrow("生成失败")
+
+    expect(await realFs.fileExists(diagnostics.directory)).toBe(false)
+    const exported = await buildIngestLogExport(project.path, sourcePath, run)
+    expect(exported).not.toMatch(/详细|private-key|example\.test|transportTail/)
+    const log = entries(exported)
+    expect(log).toContainEqual(expect.objectContaining({ event: "run-bound", attempt: 2 }))
+    expect(log).toContainEqual(expect.objectContaining({ event: "decision", data: { step: "coverage", status: "complete", elapsedMs: 12 } }))
+    expect(log).toContainEqual(expect.objectContaining({ event: "llm-transport-error", data: expect.objectContaining({ attempt: 1 }) }))
+    expect(log).toContainEqual(expect.objectContaining({
+      event: "llm-finish",
+      data: expect.objectContaining({ status: "failed", elapsedMs: expect.any(Number), error: { message: "连接失败 <REDACTED>" } }),
+    }))
+    expect(log).toContainEqual(expect.objectContaining({
+      event: "execution-finish",
+      data: expect.objectContaining({ status: "failed", elapsedMs: expect.any(Number) }),
+    }))
+  })
+
+  it("切换设置只影响新建的日志记录器", () => {
+    const { generalConfig, setGeneralConfig } = useWikiStore.getState()
+    const createLog = () => new IngestProcessLog(project.path, "raw/sources/a.md", "test", "ingest")
+    const original = createLog()
+    try {
+      setGeneralConfig({ ...generalConfig, detailedIngestLogs: true })
+      expect(original.detailed).toBe(false)
+      const detailed = createLog()
+      expect(detailed.detailed).toBe(true)
+
+      setGeneralConfig({ ...generalConfig, detailedIngestLogs: false })
+      expect(detailed.detailed).toBe(true)
+      expect(createLog().detailed).toBe(false)
+    } finally {
+      setGeneralConfig(generalConfig)
+    }
+  })
+
   it("失败导入保存完整输入、流式输出、错误，审阅重试继续追加且凭据脱敏", async () => {
     const config = { ...useWikiStore.getState().llmConfig, apiKey: "secret-api-key", customHeaders: { Authorization: "secret-header" } }
-    const diagnostics = new IngestDiagnostics(project.path, "raw/sources/a/faq.md", config)
+    const diagnostics = new IngestDiagnostics(project.path, "raw/sources/a/faq.md", config, "auto", true)
     await expect(diagnostics.run(undefined, async () => {
       diagnostics.process.bindRun("business-run", 1)
       const input = { body: "第一行\n第二行", tags: ["事实"] }
@@ -38,7 +97,7 @@ describe("来源过程日志与单文件导出", () => {
       throw new Error("生成失败")
     })).rejects.toThrow("生成失败")
 
-    const review = new IngestProcessLog(project.path, `${project.path}/raw/sources/a/faq.md`, "review-retry", "review")
+    const review = new IngestProcessLog(project.path, `${project.path}/raw/sources/a/faq.md`, "review-retry", "review", true)
     review.bindRun("business-run", 2)
     review.record("review-step-finish", { step: "knowledge", status: "incomplete", reason: "证据不足" })
     await review.flush()
@@ -56,8 +115,8 @@ describe("来源过程日志与单文件导出", () => {
   })
 
   it("并发执行独立标识且冻结输入快照，日志失败不替换业务返回值", async () => {
-    const first = new IngestProcessLog(project.path, "raw/sources/a.md", "one", "ingest")
-    const second = new IngestProcessLog(project.path, "raw/sources/a.md", "two", "review")
+    const first = new IngestProcessLog(project.path, "raw/sources/a.md", "one", "ingest", true)
+    const second = new IngestProcessLog(project.path, "raw/sources/a.md", "two", "review", true)
     const input = { value: "原始输入" }
     first.record("input", input)
     input.value = "后续修改"
@@ -81,7 +140,7 @@ describe("来源过程日志与单文件导出", () => {
 
   it("流式调用尚未结束也定期追加正文，中断后已接收内容可导出", async () => {
     vi.useFakeTimers()
-    const log = new IngestProcessLog(project.path, "raw/sources/stream.md", "stream", "ingest")
+    const log = new IngestProcessLog(project.path, "raw/sources/stream.md", "stream", "ingest", true)
     const call = log.observeCall({ stage: "generation", config: useWikiStore.getState().llmConfig, messages: [{ role: "user", content: "输入" }] })
     call.token("中断前已收到的正文")
     await vi.advanceTimersByTimeAsync(3000)
@@ -109,7 +168,7 @@ describe("来源过程日志与单文件导出", () => {
     dialog.save.mockResolvedValueOnce(null)
     await expect(exportIngestLog(project.path, "raw/sources/a.md")).resolves.toBeUndefined()
     expect(write).not.toHaveBeenCalled()
-    const log = new IngestProcessLog(project.path, "raw/sources/a.md", "export", "ingest")
+    const log = new IngestProcessLog(project.path, "raw/sources/a.md", "export", "ingest", true)
     log.record("input", { text: "正文\n换行" })
     await log.flush()
     const destination = `${project.path}/export.jsonl`

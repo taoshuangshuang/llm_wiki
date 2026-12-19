@@ -35,7 +35,6 @@ struct AgentRuntimeConfig {
     embedding: Option<commands::search::SearchEmbeddingConfig>,
     llm: Option<agent::provider::LlmConfig>,
     web_search: Option<agent::tools::WebSearchConfig>,
-    anytxt: Option<agent::tools::AnyTxtConfig>,
 }
 
 #[tauri::command]
@@ -112,7 +111,6 @@ async fn agent_start_turn(
         runtime_config.embedding,
         runtime_config.llm,
         runtime_config.web_search,
-        runtime_config.anytxt,
     );
     let user_message = request.message.clone();
     let persist_session = request.persist_session;
@@ -198,7 +196,6 @@ async fn agent_start_turn_stream(
         runtime_config.embedding,
         runtime_config.llm,
         runtime_config.web_search,
-        runtime_config.anytxt,
     );
     let app_for_task = app.clone();
     let project_for_task = project.clone();
@@ -427,11 +424,6 @@ fn load_agent_runtime_config(app: &tauri::AppHandle) -> AgentRuntimeConfig {
             .get("searchApiConfig")
             .cloned()
             .and_then(|value| serde_json::from_value(value).ok()),
-        anytxt: parsed
-            .get("searchApiConfig")
-            .and_then(|value| value.get("anyTxt"))
-            .cloned()
-            .and_then(|value| serde_json::from_value(value).ok()),
     }
 }
 
@@ -630,6 +622,7 @@ pub fn run() {
             commands::fs::write_file,
             commands::ingest_log::append_ingest_log,
             commands::ingest_log::read_ingest_log,
+            commands::ingest_history::list_ingest_history_summaries,
             commands::fs::write_file_base64,
             commands::fs::write_file_atomic,
             commands::fs::compare_and_write_file,
@@ -681,7 +674,6 @@ pub fn run() {
             commands::search::embedding_fetch_batch,
             commands::search::get_page_links,
             commands::external_search::web_search,
-            commands::external_search::anytxt_search,
             clip_server_status,
             api_server_status,
             api_server_reload_config,

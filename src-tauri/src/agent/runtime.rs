@@ -18,13 +18,17 @@ use super::context::{
 use super::events::AgentEvent;
 use super::permissions::{AgentCapability, PermissionPolicy};
 use super::provider::{AgentLlmProvider, AgentLlmResponse, LlmClient, LlmConfig};
+use super::provider::{
+    is_tools_unsupported_error, AgentToolTurn, NativeToolCall, ToolDefinition, ToolResult,
+    WireMessage,
+};
 use super::router::route_query;
 use super::skills::{load_project_skills, AgentSkill};
-use super::tools::{self, AnyTxtConfig, ToolRegistry, WebSearchConfig};
+use super::tools::{self, ToolRegistry, WebSearchConfig};
 use super::types::{
     AgentChatRequest, AgentChatResponse, AgentMode, AgentReference, AgentRetrievalMode,
     AgentSkillMode, AgentToolEvent, AgentUsage, AgentUserInputField, AgentUserInputOption,
-    AgentUserInputRequest,
+    AgentUserInputRequest, ReviewAction,
 };
 use super::workspace::{agent_workspace_display, AGENT_WORKSPACE_DIR};
 
@@ -38,8 +42,6 @@ const MAX_CHAT_SEARCH_RESULTS: usize = 16;
 const MAX_IMAGES_PER_TURN: usize = 5;
 const MAX_IMAGE_BASE64_BYTES: usize = 7 * 1024 * 1024;
 const MAX_AGENT_TOOL_ITERATIONS: usize = 30;
-// 每轮请求最多执行二十次检索，模式和技能选择不再另设较低上限或追加次数。
-const MAX_AGENT_RETRIEVAL_STEPS: usize = 20;
 // Agent 写入可能携带完整页面，统一沿用入库链路的 64K 输出预算。
 const AGENT_STRUCTURED_MAX_TOKENS: u32 = 65_536;
 const MAX_SKILL_REFERENCE_BYTES: u64 = 256 * 1024;
@@ -57,7 +59,6 @@ pub struct AgentRuntime {
     embedding_config: Option<SearchEmbeddingConfig>,
     llm_config: Option<LlmConfig>,
     web_search_config: Option<WebSearchConfig>,
-    anytxt_config: Option<AnyTxtConfig>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -111,6 +112,9 @@ struct AgentLoopAction {
     timeout_seconds: Option<u64>,
     #[serde(default)]
     path: Option<String>,
+    /// code.read 的仓库选择；只有一个绑定仓库时可省略。
+    #[serde(default)]
+    binding: Option<String>,
     #[serde(default)]
     pages: Option<Vec<Value>>,
     #[serde(default)]
@@ -159,6 +163,38 @@ struct AgentObservation {
     summary: String,
 }
 
+/// 原生工具轮里逐个调用的结果。保留原始 tool 名与调用 id，便于按顺序回填
+/// tool_result，并把最终回答通过现有事件流送出。
+struct NativeObservation {
+    call_id: String,
+    summary: String,
+}
+
+enum NativeBatchOutcome {
+    Completed(Vec<NativeObservation>),
+    /// shell.exec 等需要用户审批；调用方据此终止本轮并提示批准。
+    ApprovalRequired(NativeToolCall),
+}
+
+const NATIVE_PARALLEL_TOOL_LIMIT: usize = 4;
+
+/// 只读检索工具可以并发；写操作、workspace、shell 与 skill 读取保持串行。
+fn is_read_only_retrieval(tool: &str) -> bool {
+    matches!(
+        tool,
+        "wiki.search"
+            | "wiki.read_page"
+            | "wiki.read_pages"
+            | "wiki.list_pages"
+            | "source.search"
+            | "source.read_file"
+            | "graph.search"
+            | "web.search"
+            | "code.search"
+            | "code.read"
+    )
+}
+
 impl AgentRuntime {
     pub fn new(
         project_id: impl Into<String>,
@@ -166,7 +202,6 @@ impl AgentRuntime {
         embedding_config: Option<SearchEmbeddingConfig>,
         llm_config: Option<LlmConfig>,
         web_search_config: Option<WebSearchConfig>,
-        anytxt_config: Option<AnyTxtConfig>,
     ) -> Self {
         Self {
             project_id: project_id.into(),
@@ -174,7 +209,6 @@ impl AgentRuntime {
             embedding_config,
             llm_config,
             web_search_config,
-            anytxt_config,
         }
     }
 
@@ -262,14 +296,6 @@ impl AgentRuntime {
                 detail: Some("Web search is enabled for this turn. Router decides whether to execute it immediately.".to_string()),
             });
         }
-        if request.tools.anytxt && request.retrieval_mode != AgentRetrievalMode::Faithful {
-            permission_policy.require(AgentCapability::SearchAnyTxt)?;
-            tool_emit_event(&mut tool_events, &mut events, &event_sink, AgentToolEvent {
-                tool: "anytxt.search".to_string(),
-                status: "available".to_string(),
-                detail: Some("AnyTXT search is enabled for this turn. Router decides whether to execute it immediately.".to_string()),
-            });
-        }
 
         let mut retrieval_parts = Vec::new();
         let tool_registry = tools::BuiltinToolRegistry::default();
@@ -278,6 +304,46 @@ impl AgentRuntime {
             .as_ref()
             .is_some_and(|cfg| cfg.is_usable_for_backend_http())
         {
+            let native_supported = self
+                .llm_config
+                .as_ref()
+                .is_some_and(|cfg| cfg.supports_native_tools());
+            if native_supported {
+                match self
+                    .run_native_agent_loop(
+                        &request,
+                        message,
+                        session_id.clone(),
+                        router.clone(),
+                        skills.clone(),
+                        permission_policy.clone(),
+                        tools::BuiltinToolRegistry::default(),
+                        references.clone(),
+                        tool_events.clone(),
+                        events.clone(),
+                        event_sink.clone(),
+                        cancellation.as_ref(),
+                    )
+                    .await
+                {
+                    Ok(response) => return Ok(response),
+                    // 网关拒绝 tools 时完整回退文本协议；其他错误照常上抛，
+                    // 不能把真实的模型/网络故障静默重试成另一种协议。
+                    Err(error) if is_tools_unsupported_error(&error) => {
+                        tool_emit_event(
+                            &mut tool_events,
+                            &mut events,
+                            &event_sink,
+                            AgentToolEvent {
+                                tool: "agent.native_tools".to_string(),
+                                status: "failed".to_string(),
+                                detail: Some("该通道不支持原生工具调用，已改用文本 JSON 协议。".to_string()),
+                            },
+                        );
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
             return self
                 .run_agent_loop(
                     &request,
@@ -354,10 +420,11 @@ impl AgentRuntime {
                 super::router::QueryIntent::NeedsExternalSearch
             ) || planned_has("web.search")
                 || matches!(request.mode, AgentMode::Deep));
-        let should_run_anytxt = request.tools.anytxt
-            && (should_include_sources
-                || planned_has("anytxt.search")
-                || matches!(request.mode, AgentMode::Deep));
+        // 规划器选中的源码检索先执行一次，让模型看到实现片段后再决定读哪一段；
+        // 不能在规划阶段静默丢弃，否则模型只会重复请求同名工具。
+        let code_query = request.tools.code
+            .then(|| planned_queries.get("code.search").map(String::as_str))
+            .flatten();
         let shell_call = if skills.is_empty() {
             None
         } else if let Some(command) = request
@@ -958,6 +1025,92 @@ impl AgentRuntime {
             }
         }
 
+        if let Some(code_query) = code_query {
+            check_cancel(cancellation.as_ref())?;
+            permission_policy.require(AgentCapability::SearchCode)?;
+            tool_emit_event(
+                &mut tool_events,
+                &mut events,
+                &event_sink,
+                AgentToolEvent {
+                    tool: "code.search".to_string(),
+                    status: "started".to_string(),
+                    detail: Some(code_query.to_string()),
+                },
+            );
+            emit_event(
+                &mut events,
+                &event_sink,
+                AgentEvent::tool_start("code.search", Some(code_query.to_string())),
+            );
+            match execute_tool_with_cancellation(
+                tool_registry.execute(
+                    "code.search",
+                    serde_json::json!({
+                        "query": code_query,
+                        "topK": request
+                            .top_k
+                            .unwrap_or(DEFAULT_CHAT_SEARCH_RESULTS)
+                            .clamp(1, tools::CODE_SEARCH_MAX_RESULTS)
+                    }),
+                    self.tool_context(&request),
+                ),
+                cancellation.as_ref(),
+            )
+            .await
+            .and_then(|value| {
+                serde_json::from_value::<Vec<AgentReference>>(value)
+                    .map_err(|err| format!("Invalid code.search result: {err}"))
+            }) {
+                Ok(code_refs) => {
+                    check_cancel(cancellation.as_ref())?;
+                    for reference in &code_refs {
+                        emit_event(
+                            &mut events,
+                            &event_sink,
+                            AgentEvent::ReferenceAdded {
+                                reference: reference.clone(),
+                            },
+                        );
+                    }
+                    let count = code_refs.len();
+                    references.extend(code_refs);
+                    tool_emit_event(
+                        &mut tool_events,
+                        &mut events,
+                        &event_sink,
+                        AgentToolEvent {
+                            tool: "code.search".to_string(),
+                            status: "completed".to_string(),
+                            detail: Some(format!("{count} source snippet(s)")),
+                        },
+                    );
+                    emit_event(
+                        &mut events,
+                        &event_sink,
+                        AgentEvent::tool_end("code.search", Some(format!("{count} source snippet(s)"))),
+                    );
+                }
+                Err(err) => {
+                    tool_emit_event(
+                        &mut tool_events,
+                        &mut events,
+                        &event_sink,
+                        AgentToolEvent {
+                            tool: "code.search".to_string(),
+                            status: "failed".to_string(),
+                            detail: Some(err.clone()),
+                        },
+                    );
+                    emit_event(
+                        &mut events,
+                        &event_sink,
+                        AgentEvent::tool_end("code.search", Some(format!("failed: {err}"))),
+                    );
+                }
+            }
+        }
+
         if should_run_web {
             check_cancel(cancellation.as_ref())?;
             permission_policy.require(AgentCapability::Network)?;
@@ -1048,99 +1201,11 @@ impl AgentRuntime {
             }
         }
 
-        if should_run_anytxt {
-            check_cancel(cancellation.as_ref())?;
-            permission_policy.require(AgentCapability::Network)?;
-            let anytxt_query = planned_queries
-                .get("anytxt.search")
-                .map(String::as_str)
-                .unwrap_or(message);
-            tool_emit_event(
-                &mut tool_events,
-                &mut events,
-                &event_sink,
-                AgentToolEvent {
-                    tool: "anytxt.search".to_string(),
-                    status: "started".to_string(),
-                    detail: Some(anytxt_query.to_string()),
-                },
-            );
-            emit_event(
-                &mut events,
-                &event_sink,
-                AgentEvent::tool_start("anytxt.search", Some(anytxt_query.to_string())),
-            );
-            match execute_tool_with_cancellation(
-                tool_registry.execute(
-                    "anytxt.search",
-                    serde_json::json!({
-                        "query": anytxt_query,
-                        "topK": request
-                            .top_k
-                            .unwrap_or(DEFAULT_CHAT_SEARCH_RESULTS)
-                            .clamp(1, MAX_CHAT_SEARCH_RESULTS)
-                    }),
-                    self.tool_context(&request),
-                ),
-                cancellation.as_ref(),
-            )
-            .await
-            .and_then(|value| {
-                serde_json::from_value::<Vec<AgentReference>>(value)
-                    .map_err(|err| format!("Invalid anytxt.search result: {err}"))
-            }) {
-                Ok(anytxt_refs) => {
-                    check_cancel(cancellation.as_ref())?;
-                    for reference in &anytxt_refs {
-                        emit_event(
-                            &mut events,
-                            &event_sink,
-                            AgentEvent::ReferenceAdded {
-                                reference: reference.clone(),
-                            },
-                        );
-                    }
-                    let count = anytxt_refs.len();
-                    references.extend(anytxt_refs);
-                    tool_emit_event(
-                        &mut tool_events,
-                        &mut events,
-                        &event_sink,
-                        AgentToolEvent {
-                            tool: "anytxt.search".to_string(),
-                            status: "completed".to_string(),
-                            detail: Some(format!("{count} result(s)")),
-                        },
-                    );
-                    emit_event(
-                        &mut events,
-                        &event_sink,
-                        AgentEvent::tool_end("anytxt.search", Some(format!("{count} result(s)"))),
-                    );
-                }
-                Err(err) => {
-                    tool_emit_event(
-                        &mut tool_events,
-                        &mut events,
-                        &event_sink,
-                        AgentToolEvent {
-                            tool: "anytxt.search".to_string(),
-                            status: "failed".to_string(),
-                            detail: Some(err.clone()),
-                        },
-                    );
-                    emit_event(
-                        &mut events,
-                        &event_sink,
-                        AgentEvent::tool_end("anytxt.search", Some(format!("failed: {err}"))),
-                    );
-                }
-            }
-        }
+
 
         if retrieval_parts.is_empty() {
-            if !request.tools.wiki && !request.tools.web && !request.tools.anytxt {
-                retrieval_parts.push("No Agent tools were enabled for this request. Enable wiki, web, or AnyTXT tools to let the backend Agent retrieve supporting context.".to_string());
+            if !request.tools.wiki && !request.tools.web && !request.tools.code {
+                retrieval_parts.push("No Agent tools were enabled for this request. Enable wiki, web or source-verification tools to let the backend Agent retrieve supporting context.".to_string());
             } else {
                 retrieval_parts.push(
                     "No Agent tools ran before generation. Available tools were exposed as model hints."
@@ -1278,9 +1343,9 @@ impl AgentRuntime {
             session_id,
             mode: request.mode,
             message: answer,
-            references,
-            tool_events,
-            events,
+            references: std::mem::take(&mut references),
+            tool_events: std::mem::take(&mut tool_events),
+            events: std::mem::take(&mut events),
             user_input_request: None,
             usage: Some(usage),
         })
@@ -1288,6 +1353,581 @@ impl AgentRuntime {
 }
 
 impl AgentRuntime {
+    /// 原生工具调用循环。支持 tools 的供应商走这里；一轮可并行多个只读调用，
+    /// 写操作与审批类工具严格串行。失败为网关拒绝 tools 时返回可降级错误。
+    #[allow(clippy::too_many_arguments)]
+    async fn run_native_agent_loop(
+        &self,
+        request: &AgentChatRequest,
+        message: &str,
+        session_id: String,
+        router: super::router::RouterDecision,
+        skills: Vec<AgentSkill>,
+        permission_policy: PermissionPolicy,
+        tool_registry: tools::BuiltinToolRegistry,
+        mut references: Vec<AgentReference>,
+        mut tool_events: Vec<AgentToolEvent>,
+        mut events: Vec<AgentEvent>,
+        event_sink: Option<AgentEventSink>,
+        cancellation: Option<&AgentCancellationToken>,
+    ) -> Result<AgentChatResponse, String> {
+        let config = self
+            .llm_config
+            .as_ref()
+            .filter(|cfg| cfg.is_usable_for_backend_http())
+            .ok_or_else(|| "Backend Agent LLM is not configured".to_string())?;
+        let client = LlmClient::new(config.clone())?.structured_task_config(AGENT_STRUCTURED_MAX_TOKENS);
+        let project_context = project_context_for_retrieval_mode(
+            load_project_context(&self.project_path),
+            request.retrieval_mode,
+        );
+        let explicit_files =
+            load_explicit_context_files(&self.project_path, &request.context_files).await;
+        if !request.context_files.is_empty() {
+            let detail = format!(
+                "{} of {} selected file(s) attached",
+                explicit_files.len(),
+                request.context_files.len().min(8)
+            );
+            tool_emit_event(
+                &mut tool_events,
+                &mut events,
+                &event_sink,
+                AgentToolEvent {
+                    tool: "context.attach".to_string(),
+                    status: if explicit_files.is_empty() { "failed" } else { "completed" }.to_string(),
+                    detail: Some(detail.clone()),
+                },
+            );
+            emit_event(&mut events, &event_sink, AgentEvent::tool_end("context.attach", Some(detail)));
+        }
+
+        let built_context = build_agent_context(AgentContextInput {
+            query: message,
+            project: &project_context,
+            router: &router,
+            history: &request.history,
+            skills: &skills,
+            skill_mode: request.skill_mode,
+            references: &references,
+            retrieval_summary: "",
+            explicit_files: &explicit_files,
+            review_context: request.review_context.as_ref(),
+        });
+        let tool_definitions = native_tool_definitions(request, &skills);
+        if tool_definitions.is_empty() {
+            // 无可用工具时，原生路径没有意义；交给文本兜底保持历史行为。
+            return Err("native-tools-unsupported: no tools enabled for this turn".to_string());
+        }
+        let mut messages = vec![WireMessage::User {
+            text: format!(
+                "{}\n\n本轮用户请求：{}\n工具可用性以当前请求为准。只有在需要证据或执行已授权操作时才调用工具；信息足够时直接回答。\n",
+                built_context.user,
+                trim_chars(message, 2_000),
+            ),
+            images: request.images.clone(),
+        }];
+        let mut max_iterations = agent_loop_iteration_budget(request.mode);
+        // 检索上限按模式分级；一次迭代可并行多次检索，故检索预算高于初始轮次。
+        let retrieval_budget = agent_retrieval_budget(request.mode);
+        let mut retrieval_steps = 0usize;
+        let mut progress = RetrievalProgress::default();
+        let mut prompted_for_code = false;
+        let mut last_prompt_chars = 0usize;
+
+        for iteration in 0..agent_iteration_ceiling(request.mode) {
+            check_cancel(cancellation)?;
+            max_iterations = progress.begin_step(iteration + 1, max_iterations, request.mode);
+            // 最后一轮不再执行工具，用已有观察收尾。文本协议已有同样处理；
+            // 原生路径此前会在最后一轮仍执行工具后再直接退出，模型没机会作答。
+            let must_finalize = iteration + 1 == max_iterations;
+            let shapes = messages.iter().map(|message| match message {
+                WireMessage::User { text, .. } => text.chars().count(),
+                WireMessage::Assistant { .. } => 64,
+                WireMessage::ToolResults(results) => results.iter().map(|result| result.content.chars().count()).sum(),
+            }).sum::<usize>();
+            last_prompt_chars = built_context.system.chars().count() + shapes;
+            // 系统提示每轮重发且不进入消息历史，可安全追加本轮预算，避免模型
+            // 在不知道剩余额度时撞墙。写入不消耗检索额度，额度耗尽后仍应完成修改。
+            let mut iteration_system = built_context.system.clone();
+            if must_finalize {
+                iteration_system.push_str(
+                    "\n本轮只作总结，不提供工具，直接给出最终回答。说明已完成的修改、仍未完成的部分和证据缺口；不要声称执行了未观察到的操作。\n",
+                );
+            } else {
+                iteration_system.push_str(&format!(
+                    "\n本轮预算：本轮之后还剩 {} 轮可执行工具，剩余检索 {} 次（写操作不计数）。预算紧张时优先完成已授权的写入和必要验证，再用已有证据作答。\n",
+                    max_iterations.saturating_sub(iteration + 2),
+                    retrieval_budget.saturating_sub(retrieval_steps),
+                ));
+                iteration_system.push_str(progress.notice());
+                if prompted_for_code && skipped_source_check(request, &tool_events) {
+                    iteration_system.push_str(SOURCE_CHECK_REMINDER);
+                }
+            }
+            emit_event(&mut events, &event_sink, AgentEvent::tool_start("llm.generate",
+                Some(format!("模型处理，第 {} 步", iteration + 1))));
+            tool_emit_event(&mut tool_events, &mut events, &event_sink, AgentToolEvent {
+                tool: "llm.generate".to_string(),
+                status: "started".to_string(),
+                detail: Some(format!("{}:{}", client.provider_name(), client.model_name())),
+            });
+            // 末轮不发送工具定义。模型若仍返回旧调用，执行层继续拒绝。
+            let available_tools = if must_finalize { &[][..] } else { tool_definitions.as_slice() };
+            let turn = match client
+                .generate_turn_with_tools(&iteration_system, &messages, available_tools, AGENT_STRUCTURED_MAX_TOKENS)
+                .await
+            {
+                Ok(turn) => {
+                    tool_emit_event(&mut tool_events, &mut events, &event_sink, AgentToolEvent {
+                        tool: "llm.generate".to_string(), status: "completed".to_string(), detail: None,
+                    });
+                    emit_event(&mut events, &event_sink, AgentEvent::tool_end("llm.generate",
+                        Some(format!("模型处理完成，输出 token：{}", turn.output_tokens.map(|count| count.to_string()).unwrap_or_else(|| "未知".into())))));
+                    turn
+                }
+                Err(err) => {
+                    tool_emit_event(&mut tool_events, &mut events, &event_sink, AgentToolEvent {
+                        tool: "llm.generate".to_string(), status: "failed".to_string(), detail: Some(err.clone()),
+                    });
+                    if !is_tools_unsupported_error(&err) {
+                        emit_event(&mut events, &event_sink, AgentEvent::Error { message: err.clone() });
+                    }
+                    return Err(err);
+                }
+            };
+
+            if turn.tool_calls.is_empty() {
+                let skipped = skipped_source_check(request, &tool_events);
+                if skipped && !must_finalize && !prompted_for_code {
+                    prompted_for_code = true;
+                    continue;
+                }
+                let answer = if skipped {
+                    SOURCE_CHECK_SKIPPED.to_string()
+                } else {
+                    turn.text.filter(|text| !text.trim().is_empty())
+                        .unwrap_or_else(|| "模型未返回可执行的动作或回答。".to_string())
+                };
+                if event_sink.is_some() {
+                    emit_event(&mut events, &event_sink, AgentEvent::MessageDelta { text: answer.clone() });
+                }
+                emit_event(&mut events, &event_sink, AgentEvent::Done { session_id: session_id.clone() });
+                return Ok(AgentChatResponse {
+                    ok: true,
+                    project_id: self.project_id.clone(),
+                    session_id,
+                    mode: request.mode,
+                    message: answer.clone(),
+                    references: std::mem::take(&mut references),
+                    tool_events: std::mem::take(&mut tool_events),
+                    events: std::mem::take(&mut events),
+                    user_input_request: None,
+                    usage: Some(AgentUsage {
+                        prompt_chars: last_prompt_chars,
+                        completion_chars: answer.len(),
+                        reference_count: references.len(),
+                        tool_event_count: tool_events.len(),
+                    }),
+                });
+            }
+
+            // 最后一轮仍收到工具调用：不执行，改用已有观察直接收尾，避免
+            // 修改完成后因未作答而报「已达到工具调用上限」。
+            if must_finalize {
+                let answer = turn.text.filter(|text| !text.trim().is_empty()).unwrap_or_else(|| {
+                    format!(
+                        "本轮模型调用已达上限（{max_iterations} 轮），未再执行新的工具调用。已完成的修改和已读取的证据见上方工具记录；需要继续的部分请再发一条消息。"
+                    )
+                });
+                if event_sink.is_some() {
+                    emit_event(&mut events, &event_sink, AgentEvent::MessageDelta { text: answer.clone() });
+                }
+                emit_event(&mut events, &event_sink, AgentEvent::Done { session_id: session_id.clone() });
+                return Ok(AgentChatResponse {
+                    ok: true,
+                    project_id: self.project_id.clone(),
+                    session_id,
+                    mode: request.mode,
+                    message: answer.clone(),
+                    references: std::mem::take(&mut references),
+                    tool_events: std::mem::take(&mut tool_events),
+                    events: std::mem::take(&mut events),
+                    user_input_request: None,
+                    usage: Some(AgentUsage {
+                        prompt_chars: last_prompt_chars,
+                        completion_chars: answer.len(),
+                        reference_count: references.len(),
+                        tool_event_count: tool_events.len(),
+                    }),
+                });
+            }
+
+            // user.ask 必须单独出现：它是终止型动作，不能与检索并行。
+            if let Some(call) = turn.tool_calls.iter().find(|call| is_user_ask_tool(&call.name)) {
+                let action = AgentLoopAction {
+                    action: "tool".to_string(),
+                    tool: Some("user.ask".to_string()),
+                    title: call.input.get("title").and_then(Value::as_str).map(str::to_string),
+                    description: call.input.get("description").and_then(Value::as_str).map(str::to_string),
+                    fields: call.input.get("fields").cloned(),
+                    questions: call.input.get("questions").cloned(),
+                    ..AgentLoopAction::default()
+                };
+                let request_form = match sanitize_user_input_request(&action) {
+                    Ok(request_form) => request_form,
+                    Err(err) => {
+                        messages.push(WireMessage::Assistant { text: turn.text.clone(), tool_calls: turn.tool_calls.clone() });
+                        messages.push(WireMessage::ToolResults(vec![ToolResult {
+                            id: call.id.clone(),
+                            content: format!("rejected: {err}. Return a corrected user.ask schema or answer without asking."),
+                        }]));
+                        continue;
+                    }
+                };
+                emit_event(&mut events, &event_sink, AgentEvent::UserInputRequired { request: request_form.clone() });
+                emit_event(&mut events, &event_sink, AgentEvent::Done { session_id: session_id.clone() });
+                let answer = request_form.description.clone().unwrap_or_else(|| {
+                    "Please provide the requested information to continue.".to_string()
+                });
+                return Ok(AgentChatResponse {
+                    ok: true,
+                    project_id: self.project_id.clone(),
+                    session_id,
+                    mode: request.mode,
+                    message: answer.clone(),
+                    references: std::mem::take(&mut references),
+                    tool_events: std::mem::take(&mut tool_events),
+                    events: std::mem::take(&mut events),
+                    user_input_request: Some(request_form),
+                    usage: Some(AgentUsage {
+                        prompt_chars: last_prompt_chars,
+                        completion_chars: answer.len(),
+                        reference_count: references.len(),
+                        tool_event_count: tool_events.len(),
+                    }),
+                });
+            }
+
+            let outcome = self
+                .execute_native_tool_calls(
+                    request,
+                    &turn,
+                    &permission_policy,
+                    &tool_registry,
+                    &skills,
+                    &mut references,
+                    &mut tool_events,
+                    &mut events,
+                    &event_sink,
+                    &mut progress,
+                    &mut retrieval_steps,
+                    retrieval_budget,
+                    cancellation,
+                )
+                .await?;
+            let observations = match outcome {
+                NativeBatchOutcome::Completed(observations) => observations,
+                // 审批类工具必须暂停本轮，等待用户明确批准后再续接。
+                NativeBatchOutcome::ApprovalRequired(call) => {
+                    let command = call.input.get("command").and_then(Value::as_str).unwrap_or_default();
+                    let answer = format!(
+                        "The Agent needs approval before it can run this command:\n\n`{command}`\n\nApprove the command if you want the Agent to continue with this skill."
+                    );
+                    if event_sink.is_some() {
+                        emit_event(&mut events, &event_sink, AgentEvent::MessageDelta { text: answer.clone() });
+                    }
+                    emit_event(&mut events, &event_sink, AgentEvent::Done { session_id: session_id.clone() });
+                    return Ok(AgentChatResponse {
+                        ok: true,
+                        project_id: self.project_id.clone(),
+                        session_id,
+                        mode: request.mode,
+                        message: answer.clone(),
+                        references: std::mem::take(&mut references),
+                        tool_events: std::mem::take(&mut tool_events),
+                        events: std::mem::take(&mut events),
+                        user_input_request: None,
+                        usage: Some(AgentUsage {
+                            prompt_chars: last_prompt_chars,
+                            completion_chars: answer.len(),
+                            reference_count: references.len(),
+                            tool_event_count: tool_events.len(),
+                        }),
+                    });
+                }
+            };
+            messages.push(WireMessage::Assistant {
+                text: turn.text.clone(),
+                tool_calls: turn.tool_calls.clone(),
+            });
+            messages.push(WireMessage::ToolResults(observations.iter().map(|observation| ToolResult {
+                id: observation.call_id.clone(),
+                content: observation.summary.clone(),
+            }).collect()));
+        }
+
+        let answer = format!(
+            "已达到本轮模型调用上限（{max_iterations} 轮）。已完成的操作和读取结果见上方工具记录；剩余未完成部分需要继续对话。"
+        );
+        if event_sink.is_some() {
+            emit_event(&mut events, &event_sink, AgentEvent::MessageDelta { text: answer.clone() });
+        }
+        emit_event(&mut events, &event_sink, AgentEvent::Done { session_id: session_id.clone() });
+        Ok(AgentChatResponse {
+            ok: true,
+            project_id: self.project_id.clone(),
+            session_id,
+            mode: request.mode,
+            message: answer.clone(),
+            references: std::mem::take(&mut references),
+            tool_events: std::mem::take(&mut tool_events),
+            events: std::mem::take(&mut events),
+            user_input_request: None,
+            usage: Some(AgentUsage {
+                prompt_chars: last_prompt_chars,
+                completion_chars: answer.len(),
+                reference_count: references.len(),
+                tool_event_count: tool_events.len(),
+            }),
+        })
+    }
+
+    /// 执行一轮原生工具调用：只读检索可并行，其余按顺序执行。
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_native_tool_calls(
+        &self,
+        request: &AgentChatRequest,
+        turn: &AgentToolTurn,
+        permission_policy: &PermissionPolicy,
+        tool_registry: &tools::BuiltinToolRegistry,
+        skills: &[AgentSkill],
+        references: &mut Vec<AgentReference>,
+        tool_events: &mut Vec<AgentToolEvent>,
+        events: &mut Vec<AgentEvent>,
+        event_sink: &Option<AgentEventSink>,
+        progress: &mut RetrievalProgress,
+        retrieval_steps: &mut usize,
+        retrieval_budget: usize,
+        cancellation: Option<&AgentCancellationToken>,
+    ) -> Result<NativeBatchOutcome, String> {
+        let mut observations = std::collections::BTreeMap::<String, String>::new();
+        let mut index = 0;
+        while index < turn.tool_calls.len() {
+            check_cancel(cancellation)?;
+            if is_read_only_retrieval(&turn.tool_calls[index].name) {
+                let mut batch = Vec::new();
+                while index < turn.tool_calls.len()
+                    && is_read_only_retrieval(&turn.tool_calls[index].name)
+                    && batch.len() < NATIVE_PARALLEL_TOOL_LIMIT
+                {
+                    batch.push(turn.tool_calls[index].clone());
+                    index += 1;
+                }
+                let results = self
+                    .run_parallel_native_calls(
+                        request, &batch, permission_policy, tool_registry,
+                        progress, retrieval_steps, retrieval_budget, cancellation,
+                    )
+                    .await?;
+                // 按调用顺序回填，保证结果顺序稳定，与并行完成顺序无关。
+                let mut evidence = RetrievalBatch::default();
+                for (call, result) in batch.iter().zip(results) {
+                    let input = normalize_native_tool_input(&call.name, &call.input);
+                    let key = retrieval_signature(&call.name, &input, request.retrieval_mode);
+                    let Some(result) = result else {
+                        let cached = progress.cache.get(&key);
+                        evidence.searched |= cached.is_some() && is_agent_retrieval_tool(&call.name);
+                        let summary = cached_observation(&call.name, cached, tool_events, events, event_sink);
+                        observations.insert(call.id.clone(), summary);
+                        continue;
+                    };
+                    let before = references.len();
+                    let summary = self.record_native_tool_result(
+                        call, result, references, tool_events, events, event_sink,
+                    );
+                    if tool_events.last().is_some_and(|event| event.status == "completed") {
+                        progress.cache.insert(key, summary.clone());
+                        progress.record(&mut evidence, &call.name, &summary, before, references.len());
+                    }
+                    observations.insert(call.id.clone(), summary);
+                }
+                progress.observe(evidence);
+            } else {
+                let call = turn.tool_calls[index].clone();
+                index += 1;
+                let summary = self
+                    .execute_native_writable_tool(
+                        request, &call, permission_policy, tool_registry, skills,
+                        references, tool_events, events, event_sink, cancellation,
+                    )
+                    .await?;
+                if tool_events.last().is_some_and(wiki_changed) {
+                    progress.cache.clear();
+                    progress.mark_gain();
+                }
+                if summary == SHELL_APPROVAL_REQUIRED_OBSERVATION {
+                    return Ok(NativeBatchOutcome::ApprovalRequired(call));
+                }
+                observations.insert(call.id.clone(), summary);
+            }
+        }
+        Ok(NativeBatchOutcome::Completed(
+            turn.tool_calls.iter().filter_map(|call| observations.get(&call.id).map(|summary| NativeObservation {
+                call_id: call.id.clone(),
+                summary: summary.clone(),
+            })).collect(),
+        ))
+    }
+
+    /// 只读检索并发执行；权限、去重与检索预算在并发前按顺序判定，
+    /// 与文本协议的约束保持一致。
+    async fn run_parallel_native_calls(
+        &self,
+        request: &AgentChatRequest,
+        calls: &[NativeToolCall],
+        permission_policy: &PermissionPolicy,
+        tool_registry: &tools::BuiltinToolRegistry,
+        progress: &mut RetrievalProgress,
+        retrieval_steps: &mut usize,
+        retrieval_budget: usize,
+        cancellation: Option<&AgentCancellationToken>,
+    ) -> Result<Vec<Option<Result<Value, String>>>, String> {
+        // None 表示复用同轮或本批前一个调用的结果，按调用顺序回填。
+        let mut slots = vec![None; calls.len()];
+        let mut pending = BTreeSet::new();
+        let mut runnable = Vec::new();
+        for (index, call) in calls.iter().enumerate() {
+            check_cancel(cancellation)?;
+            if let Err(err) = require_tool_permission(&call.name, request, permission_policy) {
+                slots[index] = Some(Err(format!("rejected: {err}")));
+                continue;
+            }
+            let input = normalize_native_tool_input(&call.name, &call.input);
+            let key = retrieval_signature(&call.name, &input, request.retrieval_mode);
+            if progress.cache.contains_key(&key) || !pending.insert(key) {
+                continue;
+            }
+            if progress.repeated_search(&call.name, &input) {
+                slots[index] = Some(Err(REPEATED_SEARCH.into()));
+                continue;
+            }
+            if *retrieval_steps >= retrieval_budget {
+                slots[index] = Some(Err(
+                    "检索预算已用完；请使用已有观察继续已授权修改，或报告证据缺口。不可再检索。".to_string(),
+                ));
+                continue;
+            }
+            *retrieval_steps += 1;
+            runnable.push(index);
+        }
+        let futures = runnable.iter().map(|index| {
+            let call = &calls[*index];
+            tool_registry.execute(
+                &call.name,
+                normalize_native_tool_input(&call.name, &call.input),
+                self.tool_context(request),
+            )
+        });
+        let outcomes = futures::future::join_all(futures).await;
+        for (index, outcome) in runnable.into_iter().zip(outcomes) {
+            slots[index] = Some(outcome);
+        }
+        Ok(slots)
+    }
+
+    fn record_native_tool_result(
+        &self,
+        call: &NativeToolCall,
+        result: Result<Value, String>,
+        references: &mut Vec<AgentReference>,
+        tool_events: &mut Vec<AgentToolEvent>,
+        events: &mut Vec<AgentEvent>,
+        event_sink: &Option<AgentEventSink>,
+    ) -> String {
+        let input_detail = summarize_tool_input(&call.name, &call.input);
+        match result {
+            Ok(value) => match self.record_loop_tool_success(&call.name, value, references, events, event_sink) {
+                Ok(summary) => {
+                    tool_emit_event(tool_events, events, event_sink, AgentToolEvent {
+                        tool: call.name.clone(), status: "completed".to_string(), detail: Some(summary.clone()),
+                    });
+                    emit_event(events, event_sink, AgentEvent::tool_end(&call.name, Some(summary.clone())));
+                    summary
+                }
+                Err(err) => {
+                    tool_emit_event(tool_events, events, event_sink, AgentToolEvent {
+                        tool: call.name.clone(), status: "failed".to_string(), detail: Some(err.clone()),
+                    });
+                    emit_event(events, event_sink, AgentEvent::tool_end(&call.name, Some(format!("failed: {err}"))));
+                    format!("failed: {err}")
+                }
+            },
+            Err(err) => {
+                let detail = if err.starts_with("rejected: ") { err.clone() } else { format!("failed: {err}") };
+                tool_emit_event(tool_events, events, event_sink, AgentToolEvent {
+                    tool: call.name.clone(), status: "failed".to_string(),
+                    detail: Some(input_detail.clone().unwrap_or_else(|| detail.clone())),
+                });
+                emit_event(events, event_sink, AgentEvent::tool_end(&call.name, Some(detail.clone())));
+                detail
+            }
+        }
+    }
+
+    /// 串行执行写操作与审批类工具，复用文本协议既有的安全语义。
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_native_writable_tool(
+        &self,
+        request: &AgentChatRequest,
+        call: &NativeToolCall,
+        permission_policy: &PermissionPolicy,
+        tool_registry: &tools::BuiltinToolRegistry,
+        skills: &[AgentSkill],
+        references: &mut Vec<AgentReference>,
+        tool_events: &mut Vec<AgentToolEvent>,
+        events: &mut Vec<AgentEvent>,
+        event_sink: &Option<AgentEventSink>,
+        cancellation: Option<&AgentCancellationToken>,
+    ) -> Result<String, String> {
+        let action = AgentLoopAction {
+            action: "tool".to_string(),
+            tool: Some(call.name.clone()),
+            query: call.input.get("query").and_then(Value::as_str).map(str::to_string),
+            path: call.input.get("path").and_then(Value::as_str).map(str::to_string),
+            binding: call.input.get("binding").and_then(Value::as_str).map(str::to_string),
+            skill: call.input.get("skill").and_then(Value::as_str).map(str::to_string),
+            command: call.input.get("command").and_then(Value::as_str).map(str::to_string),
+            timeout_seconds: call.input.get("timeoutSeconds").and_then(Value::as_u64),
+            pages: call.input.get("pages").and_then(Value::as_array).cloned(),
+            to_path: call.input.get("toPath").and_then(Value::as_str).map(str::to_string),
+            expected_revision: call.input.get("expectedRevision").and_then(Value::as_str).map(str::to_string),
+            old_text: call.input.get("oldText").and_then(Value::as_str).map(str::to_string),
+            new_text: call.input.get("newText").and_then(Value::as_str).map(str::to_string),
+            prefix: call.input.get("prefix").and_then(Value::as_str).map(str::to_string),
+            offset: call.input.get("offset").and_then(Value::as_u64).map(|v| v as usize),
+            limit: call.input.get("limit").and_then(Value::as_u64).map(|v| v as usize),
+            snapshot: call.input.get("snapshot").and_then(Value::as_str).map(str::to_string),
+            start_line: call.input.get("startLine").and_then(Value::as_u64).map(|v| v as usize),
+            end_line: call.input.get("endLine").and_then(Value::as_u64).map(|v| v as usize),
+            start_column: call.input.get("startColumn").and_then(Value::as_u64).map(|v| v as usize),
+            max_chars: call.input.get("maxChars").and_then(Value::as_u64).map(|v| v as usize),
+            revision: call.input.get("revision").and_then(Value::as_str).map(str::to_string),
+            content: call.input.get("content").and_then(Value::as_str).map(str::to_string),
+            allow_overwrite: call.input.get("allowOverwrite").and_then(Value::as_bool),
+            include_content: call.input.get("includeContent").and_then(Value::as_bool),
+            top_k: call.input.get("topK").and_then(Value::as_u64).map(|v| v as usize),
+            ..AgentLoopAction::default()
+        };
+        let observation = self
+            .execute_agent_loop_tool(
+                request, &action, permission_policy, tool_registry, skills,
+                references, tool_events, events, event_sink, cancellation,
+            )
+            .await?;
+        Ok(observation.summary)
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn run_agent_loop(
         &self,
@@ -1344,13 +1984,13 @@ impl AgentRuntime {
             );
         }
         let mut observations = Vec::<AgentObservation>::new();
-        let mut executed_retrievals = BTreeSet::<String>::new();
         let mut cached_wiki_reads = BTreeMap::<String, AgentObservation>::new();
         let mut retrieval_steps = 0usize;
-        let mut consecutive_no_gain_retrievals = 0usize;
-        let mut retrieval_stopped = false;
+        let mut progress = RetrievalProgress::default();
+        let mut prompted_for_code = false;
         let mut last_prompt_chars = 0usize;
-        let max_iterations = agent_loop_iteration_budget(request.mode);
+        let mut max_iterations = agent_loop_iteration_budget(request.mode);
+        let retrieval_budget = agent_retrieval_budget(request.mode);
 
         if let Some(command) = request
             .shell_command
@@ -1396,11 +2036,7 @@ impl AgentRuntime {
                 ..AgentLoopAction::default()
             };
             let input = self.agent_loop_tool_input(request, "source.search", &source_action)?;
-            executed_retrievals.insert(retrieval_signature(
-                "source.search",
-                &input,
-                request.retrieval_mode,
-            ));
+            let key = retrieval_signature("source.search", &input, request.retrieval_mode);
             retrieval_steps += 1;
             let observation = self
                 .execute_agent_loop_tool(
@@ -1416,11 +2052,15 @@ impl AgentRuntime {
                     cancellation,
                 )
                 .await?;
+            if tool_events.last().is_some_and(|event| event.status == "completed") {
+                progress.cache.insert(key, observation.summary.clone());
+            }
             observations.push(observation);
         }
 
-        for iteration in 0..max_iterations {
+        for iteration in 0..agent_iteration_ceiling(request.mode) {
             check_cancel(cancellation)?;
+            max_iterations = progress.begin_step(iteration + 1, max_iterations, request.mode);
             // 格式错误、权限拒绝和非检索工具同样会消耗轮次；最后一轮必须
             // 用已有证据收尾，不能只依赖检索预算触发结论，也不增加调用上限。
             let must_finalize = iteration + 1 == max_iterations;
@@ -1472,7 +2112,13 @@ impl AgentRuntime {
             });
             user.push_str(&format!("\n本轮用户请求：{}\n剩余检索次数：{}。检索停止时仍可复用已读证据、执行已授权修改或回答；证据不足时明确报告，不猜测未读内容。\n",
                 trim_chars(message, 2_000),
-                if retrieval_stopped { 0 } else { MAX_AGENT_RETRIEVAL_STEPS.saturating_sub(retrieval_steps) }));
+                retrieval_budget.saturating_sub(retrieval_steps)));
+            if !must_finalize {
+                user.push_str(progress.notice());
+                if prompted_for_code && skipped_source_check(request, &tool_events) {
+                    system.push_str(SOURCE_CHECK_REMINDER);
+                }
+            }
             // 工具协议和累计观察追加后再统一限额，保留最新观察与结尾执行规则。
             let context = fit_final_agent_context(BuiltAgentContext { system, user }, self.llm_config.as_ref());
             let (system, user) = (context.system, context.user);
@@ -1564,6 +2210,14 @@ impl AgentRuntime {
                 ));
             }
 
+            if (must_finalize || action.action.eq_ignore_ascii_case("final")) && skipped_source_check(request, &tool_events) {
+                if !must_finalize && !prompted_for_code {
+                    prompted_for_code = true;
+                    continue;
+                }
+                action.action = "final".into();
+                action.answer = Some(SOURCE_CHECK_SKIPPED.into());
+            }
             if must_finalize {
                 let answer = forced_final_answer(&raw, &action, &references);
                 if event_sink.is_some() {
@@ -1590,9 +2244,9 @@ impl AgentRuntime {
                     session_id,
                     mode: request.mode,
                     message: answer.clone(),
-                    references,
-                    tool_events,
-                    events,
+                    references: std::mem::take(&mut references),
+                    tool_events: std::mem::take(&mut tool_events),
+                    events: std::mem::take(&mut events),
                     user_input_request: None,
                     usage: Some(AgentUsage {
                         prompt_chars: last_prompt_chars,
@@ -1649,9 +2303,9 @@ impl AgentRuntime {
                     session_id,
                     mode: request.mode,
                     message: answer,
-                    references,
-                    tool_events,
-                    events,
+                    references: std::mem::take(&mut references),
+                    tool_events: std::mem::take(&mut tool_events),
+                    events: std::mem::take(&mut events),
                     user_input_request: None,
                     usage: Some(usage),
                 });
@@ -1690,9 +2344,9 @@ impl AgentRuntime {
                     session_id,
                     mode: request.mode,
                     message: answer,
-                    references,
-                    tool_events,
-                    events,
+                    references: std::mem::take(&mut references),
+                    tool_events: std::mem::take(&mut tool_events),
+                    events: std::mem::take(&mut events),
                     user_input_request: None,
                     usage: Some(usage),
                 });
@@ -1744,9 +2398,9 @@ impl AgentRuntime {
                     session_id,
                     mode: request.mode,
                     message: answer.clone(),
-                    references,
-                    tool_events,
-                    events,
+                    references: std::mem::take(&mut references),
+                    tool_events: std::mem::take(&mut tool_events),
+                    events: std::mem::take(&mut events),
                     user_input_request: Some(request_form),
                     usage: Some(AgentUsage {
                         prompt_chars: last_prompt_chars,
@@ -1758,13 +2412,14 @@ impl AgentRuntime {
             }
 
             let retrieval_tool = action.tool.as_deref().is_some_and(is_agent_retrieval_tool);
-            let evidence_count_before = smart_evidence_count(&references);
+            let evidence_count_before = references.len();
             let mut wiki_read_key = None;
+            let mut cache_key = None;
             if retrieval_tool {
                 let tool = action.tool.as_deref().unwrap_or_default();
                 if let Ok(input) = self.agent_loop_tool_input(request, tool, &action) {
-                    let signature = retrieval_signature(tool, &input, request.retrieval_mode);
                     if tool == "wiki.read_page" {
+                        let signature = retrieval_signature(tool, &input, request.retrieval_mode);
                         // 当前磁盘版本参与缓存键；其他页面写入不影响此页，外部修改也不会复用旧正文。
                         if let Some(path) = input.get("path").and_then(Value::as_str) {
                             if let Ok(current) = tools::read_wiki_page(&self.project_path, path) {
@@ -1779,30 +2434,35 @@ impl AgentRuntime {
                                     });
                                     emit_event(&mut events, &event_sink, AgentEvent::tool_end(tool,
                                         Some("页面版本及读取范围未变，复用已有正文；长文请按续读位置读取下一段。".into())));
+                                    progress.misses += 1;
                                     observations.push(cached);
                                     continue;
                                 }
                                 wiki_read_key = Some((key, revision));
                             }
                         }
-                    } else if tool != "wiki.read_pages" && !executed_retrievals.insert(signature) {
-                        observations.push(record_loop_tool_rejection(
-                            tool,
-                            "duplicate retrieval skipped; reuse the existing observation and continue remaining authorized work"
-                                .to_string(),
-                            &mut tool_events,
-                            &mut events,
-                            &event_sink,
-                        ));
-                        continue;
+                    } else if tool != "wiki.read_pages" {
+                        let key = retrieval_signature(tool, &input, request.retrieval_mode);
+                        if let Some(cached) = progress.cache.get(&key) {
+                            let summary = cached_observation(tool, Some(cached), &mut tool_events, &mut events, &event_sink);
+                            progress.misses += 1;
+                            observations.push(AgentObservation { tool: tool.into(), summary });
+                            continue;
+                        }
+                        if progress.repeated_search(tool, &input) {
+                            observations.push(record_loop_tool_rejection(tool, REPEATED_SEARCH.into(),
+                                &mut tool_events, &mut events, &event_sink));
+                            continue;
+                        }
+                        cache_key = Some(key);
                     }
                 }
                 let retrieval_cost = if tool == "wiki.read_pages" {
                     action.pages.as_ref().map_or(1, |pages| pages.len().clamp(1, 4))
                 } else { 1 };
-                if retrieval_stopped || retrieval_steps + retrieval_cost > MAX_AGENT_RETRIEVAL_STEPS {
+                if retrieval_steps + retrieval_cost > retrieval_budget {
                     observations.push(record_loop_tool_rejection(tool,
-                        "检索预算已用完或连续检索无新增证据；请使用已有观察继续已授权修改，或报告证据缺口。不可再检索。".into(),
+                        "检索预算已用完，请完成已授权修改或报告证据缺口。".into(),
                         &mut tool_events, &mut events, &event_sink));
                     continue;
                 }
@@ -1849,9 +2509,9 @@ impl AgentRuntime {
                     session_id,
                     mode: request.mode,
                     message: answer,
-                    references,
-                    tool_events,
-                    events,
+                    references: std::mem::take(&mut references),
+                    tool_events: std::mem::take(&mut tool_events),
+                    events: std::mem::take(&mut events),
                     user_input_request: None,
                     usage: Some(AgentUsage {
                         prompt_chars: last_prompt_chars,
@@ -1868,32 +2528,20 @@ impl AgentRuntime {
                 }
             }
             // 页面变更会使旧正文、链接和检索结果失效；后续同参读取必须拿到新版本。
-            if tool_events.last().is_some_and(|event| {
-                event.status == "completed"
-                    && matches!(event.tool.as_str(), "wiki.write_page" | "wiki.patch_page" | "wiki.delete_page" | "wiki.move_page")
-            }) {
-                executed_retrievals.clear();
-                consecutive_no_gain_retrievals = 0;
-                retrieval_stopped = false;
+            if tool_events.last().is_some_and(wiki_changed) {
+                progress.cache.clear();
+                progress.mark_gain();
+            }
+            if retrieval_tool && tool_events.last().is_some_and(|event| event.status == "completed") {
+                if let Some(key) = cache_key {
+                    progress.cache.insert(key, observation.summary.clone());
+                }
+                let mut batch = RetrievalBatch::default();
+                progress.record(&mut batch, &observation.tool, &observation.summary,
+                    evidence_count_before, references.len());
+                progress.observe(batch);
             }
             observations.push(observation);
-            if retrieval_tool && request.retrieval_mode == AgentRetrievalMode::Smart {
-                let evidence_count_after = smart_evidence_count(&references);
-                let latest = observations.last().expect("observation was just appended");
-                if retrieval_added_evidence(
-                    &latest.tool,
-                    &latest.summary,
-                    evidence_count_before,
-                    evidence_count_after,
-                ) {
-                    consecutive_no_gain_retrievals = 0;
-                } else {
-                    consecutive_no_gain_retrievals += 1;
-                    if consecutive_no_gain_retrievals >= 2 {
-                        retrieval_stopped = true;
-                    }
-                }
-            }
         }
 
         let answer = agent_iteration_limit_answer(max_iterations, observations.len(), &references);
@@ -1921,9 +2569,9 @@ impl AgentRuntime {
             session_id,
             mode: request.mode,
             message: answer.clone(),
-            references,
-            tool_events,
-            events,
+            references: std::mem::take(&mut references),
+            tool_events: std::mem::take(&mut tool_events),
+            events: std::mem::take(&mut events),
             user_input_request: None,
             usage: Some(AgentUsage {
                 prompt_chars: last_prompt_chars,
@@ -1962,6 +2610,13 @@ impl AgentRuntime {
                 });
             }
         };
+
+        // 原生和文本协议的写入共用此入口。核验选项本身不代表已确认结论。
+        if matches!(tool, "wiki.write_page" | "wiki.patch_page" | "wiki.move_page" | "wiki.delete_page") {
+            if let Some(reason) = review_write_rejection(request, references) {
+                return Ok(record_loop_tool_rejection(tool, reason.into(), tool_events, events, event_sink));
+            }
+        }
 
         let input = match self.agent_loop_tool_input(request, tool, action) {
             Ok(input) => input,
@@ -2228,7 +2883,7 @@ impl AgentRuntime {
             .unwrap_or(DEFAULT_CHAT_SEARCH_RESULTS)
             .clamp(1, MAX_CHAT_SEARCH_RESULTS);
         match tool {
-            "wiki.search" | "source.search" | "graph.search" | "web.search" | "anytxt.search" => {
+            "wiki.search" | "source.search" | "graph.search" | "web.search" => {
                 let query = action
                     .query
                     .as_deref()
@@ -2244,6 +2899,33 @@ impl AgentRuntime {
             "wiki.list_pages" => Ok(json!({ "prefix": action.prefix, "offset": action.offset, "limit": action.limit, "snapshot": action.snapshot })),
             "source.read_file" => Ok(json!({ "path": action.path, "startLine": action.start_line, "endLine": action.end_line,
                 "startColumn": action.start_column, "maxChars": action.max_chars, "revision": action.revision })),
+            // 源码工具必须在这里显式转换；缺失会被当成未知工具，规划器选中的检索直接失败。
+            "code.search" => {
+                let query = action
+                    .query
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|query| !query.is_empty())
+                    .ok_or_else(|| "code.search requires query".to_string())?;
+                Ok(serde_json::json!({
+                    "query": query,
+                    "topK": top_k.min(tools::CODE_SEARCH_MAX_RESULTS),
+                }))
+            }
+            "code.read" => {
+                let path = action
+                    .path
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|path| !path.is_empty())
+                    .ok_or_else(|| "code.read requires path".to_string())?;
+                Ok(serde_json::json!({
+                    "path": path,
+                    "binding": action.binding,
+                    "startLine": action.start_line,
+                    "endLine": action.end_line,
+                }))
+            }
             "wiki.move_page" => Ok(json!({ "path": action.path, "toPath": action.to_path, "expectedRevision": action.expected_revision })),
             "wiki.read_pages" => Ok(json!({ "pages": action.pages })),
             "wiki.read_page" => Ok(json!({ "path": action.path, "startLine": action.start_line,
@@ -2352,7 +3034,7 @@ impl AgentRuntime {
                     search.retrieval.as_ref().map(retrieval_brief).unwrap_or_default()
                 ))
             }
-            "source.search" | "graph.search" | "web.search" | "anytxt.search" => {
+            "source.search" | "graph.search" | "web.search" => {
                 let (found, retrieval_summary) = parse_scoped_search_result(value)
                     .map_err(|err| format!("Invalid {tool} result: {err}"))?;
                 let count = found.len();
@@ -2363,6 +3045,66 @@ impl AgentRuntime {
                     })
                     .count();
                 Ok(format!("{count} result(s), {added} new; {retrieval_summary}"))
+            }
+            "code.search" => {
+                // 源码检索直接返回带仓库、提交和行号的引用；正文写入观察结果供模型引用。
+                let found: Vec<AgentReference> = serde_json::from_value(value)
+                    .map_err(|err| format!("Invalid code.search result: {err}"))?;
+                let count = found.len();
+                let before = references.len();
+                for reference in found {
+                    push_unique_reference(references, events, event_sink, reference);
+                }
+                let added = references.len() - before;
+                let mut summary = format!("{count} source snippet(s), {added} new; cite repository, path, line range and commit");
+                // 原生协议只回填工具观察，必须给出可用于 code.read 的位置。
+                for reference in &references[before..] {
+                    if let Some((version, start, end)) = code_range(reference) {
+                        summary.push_str(&format!("\n{}:{start}-{end} @ {}\n{}", reference.path,
+                            version["commit"].as_str().unwrap_or(""), trim_chars(reference.snippet.as_deref().unwrap_or(""), 400)));
+                    }
+                }
+                Ok(summary)
+            }
+            "code.read" => {
+                let snippets = value.get("snippets").and_then(Value::as_array).cloned().unwrap_or_default();
+                let repository = value.get("repository").and_then(Value::as_str).unwrap_or("");
+                let commit = value.get("commit").and_then(Value::as_str).unwrap_or("");
+                let mut out = format!("read source in {repository} @ {commit}");
+                for snippet in snippets {
+                    let path = snippet["path"].as_str().unwrap_or("source");
+                    let text = snippet["text"].as_str().unwrap_or("");
+                    if !text.trim().is_empty() {
+                        push_unique_reference(references, events, event_sink, AgentReference {
+                            kind: "code".into(),
+                            path: format!("{repository}::{path}"),
+                            title: format!("{path}:{}", snippet["startLine"]),
+                            snippet: Some(text.to_owned()),
+                            score: None,
+                            knowledge_context: Some(super::types::AgentKnowledgeContext {
+                                evidence: vec![json!({"repository":repository,"commit":commit,
+                                    "revision":snippet["revision"],"startLine":snippet["startLine"],
+                                    "endLine":snippet["endLine"]})],
+                                ..Default::default()
+                            }),
+                        });
+                    }
+                    out.push_str(&format!(
+                        "\n{}:{}-{} (revision={})\n{}",
+                        snippet["path"].as_str().unwrap_or("source"),
+                        snippet["startLine"],
+                        snippet["endLine"],
+                        snippet["revision"].as_str().unwrap_or(""),
+                        snippet["text"].as_str().unwrap_or(""),
+                    ));
+                }
+                if let Some(notes) = value.get("notes").and_then(Value::as_array) {
+                    let notes: Vec<_> = notes.iter().filter_map(Value::as_str).collect();
+                    if !notes.is_empty() {
+                        out.push_str(&format!("\nnotes: {}", notes.join("；")));
+                    }
+                }
+                Ok(out)
             }
             "wiki.read_pages" => {
                 let pages = value.get("pages").and_then(Value::as_array).ok_or("Invalid wiki.read_pages result")?;
@@ -2566,7 +3308,11 @@ impl AgentRuntime {
             review_conversation: request.review_context.is_some(),
             embedding_config: self.embedding_config.clone(),
             web_search_config: self.web_search_config.clone(),
-            anytxt_config: self.anytxt_config.clone(),
+            code_bindings: if request.tools.code {
+                tools::CodeBinding::for_project(&self.project_path, &request.code_bindings)
+            } else {
+                Vec::new()
+            },
         }
     }
 
@@ -2601,8 +3347,9 @@ impl AgentRuntime {
         if tools.web {
             available.push("web.search");
         }
-        if tools.anytxt {
-            available.push("anytxt.search");
+        if tools.code {
+            available.push("code.search");
+            available.push("code.read");
         }
         if skills_enabled {
             available.push("skill.read_file");
@@ -2614,7 +3361,7 @@ impl AgentRuntime {
         let workspace = agent_workspace_display(&self.project_path);
         let write_policy = wiki_write_policy(review_conversation);
         let user = format!(
-            "User request:\n{message}\n\nSkill context:\n{skill_context}\n\nAvailable tools: {}\n\nAgent workspace for generated files: {workspace}\n\nReturn JSON exactly like {{\"toolCalls\":[{{\"tool\":\"wiki.search\",\"query\":\"short query\"}}]}}. Use an empty array when no tool is needed. The skill context and tool list above are already available to the assistant; do not call wiki.search, source.search, graph.search, web.search, anytxt.search, skill.read_file, workspace.write_file, or shell.exec merely to list, explain, or summarize the currently available skills, tools, modes, or agent capabilities. Use wiki.search for factual or topical retrieval. Prefer graph.search for relationships, dependencies, neighborhoods, backlinks, or connections between entities; pass concise entity or concept names instead of the full question. The planner may select both when the answer needs page content and graph structure. Prefer web.search only for current/external information. Prefer anytxt.search only for user files outside the wiki. {write_policy} Use skill.read_file for Markdown/reference files inside an active skill directory. Use workspace.write_file for generated artifacts under agent-workspace; do not inline large heredocs or generated file bodies inside shell.exec. Use shell.exec only when a relevant active skill requires a command-line operation after any large files have been written. shell.exec runs from the Agent workspace; commands that generate files must write them under that workspace and must not write to home, Desktop, Downloads, system temp folders, hidden app metadata folders, or skill installation folders.",
+            "User request:\n{message}\n\nSkill context:\n{skill_context}\n\nAvailable tools: {}\n\nAgent workspace for generated files: {workspace}\n\nReturn JSON exactly like {{\"toolCalls\":[{{\"tool\":\"wiki.search\",\"query\":\"short query\"}}]}}. Use an empty array when no tool is needed. The skill context and tool list above are already available to the assistant; do not call wiki.search, source.search, graph.search, web.search, code.search, code.read, skill.read_file, workspace.write_file, or shell.exec merely to list, explain, or summarize the currently available skills, tools, modes, or agent capabilities. Use wiki.search for factual or topical retrieval. Prefer graph.search for relationships, dependencies, neighborhoods, backlinks, or connections between entities; pass concise entity or concept names instead of the full question. The planner may select both when the answer needs page content and graph structure. Prefer web.search only for current/external information. When the user enables source verification, prefer code.search to find the implementation and code.read to inspect exact line ranges; always cite path, line range and commit, and never claim behavior the code does not show. {write_policy} Use skill.read_file for Markdown/reference files inside an active skill directory. Use workspace.write_file for generated artifacts under agent-workspace; do not inline large heredocs or generated file bodies inside shell.exec. Use shell.exec only when a relevant active skill requires a command-line operation after any large files have been written. shell.exec runs from the Agent workspace; commands that generate files must write them under that workspace and must not write to home, Desktop, Downloads, system temp folders, hidden app metadata folders, or skill installation folders.",
             available.join(", "),
         );
         let client = LlmClient::new(config.clone())?
@@ -2955,7 +3702,7 @@ fn should_plan_tools_with_model(
     if matches!(mode, AgentMode::Fast) {
         return false;
     }
-    let has_available_tool = tools.wiki || tools.web || tools.anytxt || skills_enabled;
+    let has_available_tool = tools.wiki || tools.web || tools.code || skills_enabled;
     !message.trim().is_empty() && has_available_tool
 }
 
@@ -2974,12 +3721,64 @@ fn project_context_for_retrieval_mode(
     project
 }
 
-// 各模式统一使用明确的模型调用上限，技能选择不再额外扩大预算。
+// 各模式分别设置初始模型调用预算，技能选择不再额外扩大预算。
 fn agent_loop_iteration_budget(mode: AgentMode) -> usize {
     match mode {
         AgentMode::Fast => 20,
         AgentMode::Standard | AgentMode::LocalFirst => MAX_AGENT_TOOL_ITERATIONS,
         AgentMode::Deep => 60,
+    }
+}
+
+/// 检索次数上限按模式分级，且始终高于同模式的初始轮次：一次迭代可以并行
+/// 发起多次检索，若两者相等，模型会在还有剩余轮次时先撞上检索墙，无从决策。
+/// 写操作不计入检索次数，因此预算耗尽后仍可完成已授权的修改。
+fn agent_retrieval_budget(mode: AgentMode) -> usize {
+    match mode {
+        AgentMode::Fast => 80,
+        AgentMode::Standard | AgentMode::LocalFirst => 90,
+        AgentMode::Deep => 120,
+    }
+}
+
+/// 原生工具清单：沿用 `builtin_tool_specs`，按本回合开关与技能条件过滤。
+fn native_tool_definitions(
+    request: &AgentChatRequest,
+    skills: &[AgentSkill],
+) -> Vec<ToolDefinition> {
+    tools::builtin_tool_specs()
+        .into_iter()
+        .filter(|spec| {
+            let name = spec.name.as_str();
+            match name {
+                "llm.generate" | "skills.load" => false,
+                "code.search" | "code.read" => request.tools.code,
+                "web.search" => request.tools.web && request.retrieval_mode != AgentRetrievalMode::Faithful,
+                "skill.read_file" | "workspace.write_file" | "workspace.append_file" | "shell.exec" => !skills.is_empty(),
+                _ => request.tools.wiki,
+            }
+        })
+        .filter(|spec| spec.parameters.is_some())
+        .map(|spec| ToolDefinition {
+            name: spec.name,
+            description: spec.description,
+            parameters: spec.parameters.unwrap_or_else(|| json!({ "type": "object", "properties": {} })),
+        })
+        .collect()
+}
+
+/// 原生调用的参数已是结构化 JSON，只做与文本协议一致的范围归一化。
+fn normalize_native_tool_input(tool: &str, input: &Value) -> Value {
+    match tool {
+        "wiki.search" | "source.search" | "graph.search" | "web.search" | "code.search" => {
+            let mut value = input.clone();
+            if let Some(limit) = value.get("topK").and_then(Value::as_u64) {
+                let cap = if tool == "code.search" { tools::CODE_SEARCH_MAX_RESULTS as u64 } else { MAX_CHAT_SEARCH_RESULTS as u64 };
+                value["topK"] = json!(limit.clamp(1, cap));
+            }
+            value
+        }
+        _ => input.clone(),
     }
 }
 
@@ -2993,7 +3792,8 @@ fn is_agent_retrieval_tool(tool: &str) -> bool {
             | "source.search"
             | "graph.search"
             | "web.search"
-            | "anytxt.search"
+            | "code.search"
+            | "code.read"
     )
 }
 
@@ -3002,7 +3802,7 @@ fn canonical_json(value: &Value) -> String {
 }
 
 fn retrieval_signature(tool: &str, input: &Value, mode: AgentRetrievalMode) -> String {
-    if mode == AgentRetrievalMode::Standard {
+    if mode == AgentRetrievalMode::Standard || tool == "code.search" {
         return format!("{tool}:{}", canonical_json(input));
     }
     let mut normalized = input.clone();
@@ -3022,12 +3822,113 @@ fn retrieval_signature(tool: &str, input: &Value, mode: AgentRetrievalMode) -> S
     format!("{tool}:{}", canonical_json(&normalized))
 }
 
-fn smart_evidence_count(references: &[AgentReference]) -> usize {
-    references
-        .iter()
-        .map(|reference| format!("{}:{}", reference.kind, reference.path))
-        .collect::<BTreeSet<_>>()
-        .len()
+/// 只在最近五轮有新进展时追加五轮，已使用的进展不能再次延期。
+fn agent_iteration_ceiling(mode: AgentMode) -> usize {
+    match mode {
+        AgentMode::Fast => 30,
+        AgentMode::Standard | AgentMode::LocalFirst => 60,
+        AgentMode::Deep => 120,
+    }
+}
+
+#[derive(Default)]
+struct RetrievalProgress {
+    step: usize,
+    last_gain: Option<usize>,
+    misses: usize,
+    queries: BTreeSet<(String, String)>,
+    read_results: BTreeSet<String>,
+    cache: BTreeMap<String, String>,
+}
+
+#[derive(Default)]
+struct RetrievalBatch {
+    searched: bool,
+    gained: bool,
+}
+
+impl RetrievalProgress {
+    fn begin_step(&mut self, step: usize, limit: usize, mode: AgentMode) -> usize {
+        self.step = step;
+        if step + 1 >= limit && self.last_gain.is_some_and(|gain| step - gain <= 5) {
+            self.last_gain = None;
+            return (limit + 5).min(agent_iteration_ceiling(mode));
+        }
+        limit
+    }
+
+    fn mark_gain(&mut self) {
+        self.last_gain = Some(self.step);
+        self.misses = 0;
+        self.queries.clear();
+    }
+
+    fn notice(&self) -> &'static str {
+        match self.misses {
+            0..=2 => "",
+            3..=4 => "连续检索没有新增证据，请调整检索策略，改查调用方、不同符号或已知文件的未读区间。证据已足够时直接完成任务。",
+            _ => "请重新评估证据缺口和后续计划。只有明确新线索时才继续检索，不要仅改变结果数量重复搜索。完成已授权操作并验证；无法判断时说明缺口。",
+        }
+    }
+
+    // 保留工具、查询和作用域，仅忽略结果数量。换符号、换工具或换作用域均可继续。
+    fn repeated_search(&mut self, tool: &str, input: &Value) -> bool {
+        if !tool.ends_with(".search") || !input["query"].is_string() {
+            return false;
+        }
+        let mut scope = input.clone();
+        if let Some(fields) = scope.as_object_mut() {
+            fields.remove("topK");
+        }
+        scope["query"] = json!(collapse_whitespace(input["query"].as_str().unwrap_or_default()));
+        !self.queries.insert((tool.to_owned(), canonical_json(&scope))) && self.misses >= 5
+    }
+
+    fn record(&mut self, batch: &mut RetrievalBatch, tool: &str, summary: &str, before: usize, after: usize) {
+        if !is_agent_retrieval_tool(tool) {
+            return;
+        }
+        batch.searched = true;
+        if retrieval_added_evidence(tool, summary, before, after) {
+            // Wiki 正文不一定生成引用。同一版本同一读取结果只计一次。
+            let fresh_read = matches!(tool, "wiki.read_page" | "wiki.read_pages" | "source.read_file")
+                && self.read_results.insert(super::wiki_files::revision(summary));
+            batch.gained |= after > before || fresh_read;
+        }
+    }
+
+    fn observe(&mut self, batch: RetrievalBatch) {
+        if batch.gained {
+            self.mark_gain();
+        } else if batch.searched {
+            self.misses += 1;
+        }
+    }
+}
+
+const REPEATED_SEARCH: &str = "重复搜索，请复用已有结果或更换检索线索。";
+
+fn cached_observation(
+    tool: &str,
+    cached: Option<&String>,
+    tool_events: &mut Vec<AgentToolEvent>,
+    events: &mut Vec<AgentEvent>,
+    event_sink: &Option<AgentEventSink>,
+) -> String {
+    let Some(summary) = cached else {
+        return "同批请求未成功，没有可复用结果。".into();
+    };
+    let detail = "相同请求，复用本轮结果。";
+    tool_emit_event(tool_events, events, event_sink, AgentToolEvent {
+        tool: tool.into(), status: "cached".into(), detail: Some(detail.into()),
+    });
+    emit_event(events, event_sink, AgentEvent::tool_end(tool, Some(detail.into())));
+    format!("{detail}\n{}", trim_chars(summary, 2_000))
+}
+
+fn wiki_changed(event: &AgentToolEvent) -> bool {
+    event.status == "completed"
+        && matches!(event.tool.as_str(), "wiki.write_page" | "wiki.patch_page" | "wiki.delete_page" | "wiki.move_page")
 }
 
 fn retrieval_added_evidence(
@@ -3078,7 +3979,7 @@ fn build_agent_loop_system(
         ""
     };
     let faithful_retrieval = if retrieval_mode == AgentRetrievalMode::Faithful {
-        "\nFaithful-source mode is enabled by explicit user choice. Answer only from raw source excerpts returned by source.search, source.read_file, or explicitly attached source files. Preserve quoted wording exactly and cite the source path beside every quotation or factual claim. Clearly distinguish verbatim quotations from explanation. Generated wiki pages, graph context, web results, AnyTXT results, and unsupported background knowledge are not evidence in this mode. If the available excerpts are insufficient, state that limitation instead of reconstructing or guessing."
+        "\nFaithful-source mode is enabled by explicit user choice. Answer only from raw source excerpts returned by source.search, source.read_file, or explicitly attached source files. Preserve quoted wording exactly and cite the source path beside every quotation or factual claim. Clearly distinguish verbatim quotations from explanation. Generated wiki pages, graph context, web results, and unsupported background knowledge are not evidence in this mode. If the available excerpts are insufficient, state that limitation instead of reconstructing or guessing."
     } else {
         ""
     };
@@ -3207,8 +4108,12 @@ fn build_agent_loop_user(
     if request.tools.web && request.retrieval_mode != AgentRetrievalMode::Faithful {
         out.push_str("- web.search: search external web sources.\n");
     }
-    if request.tools.anytxt && request.retrieval_mode != AgentRetrievalMode::Faithful {
-        out.push_str("- anytxt.search: search files indexed by AnyTXT.\n");
+    if request.tools.code {
+        out.push_str("- code.search: search source code in the repositories bound to this project's modules. Use it to verify how the implementation actually behaves.\n");
+        out.push_str("  code.search JSON: {\"action\":\"tool\",\"tool\":\"code.search\",\"query\":\"AttributeMergeHandler merge\"}\n");
+        out.push_str("- code.read: read an exact line range from a source file in a bound repository. Read the surrounding code before drawing conclusions; cite path, line range and commit.\n");
+        out.push_str("  code.read JSON: {\"action\":\"tool\",\"tool\":\"code.read\",\"path\":\"src/main/java/A.java\",\"startLine\":1,\"endLine\":80}\n");
+        out.push_str("  code.read 使用已核实的仓库内相对路径。不要用 shell.exec、grep 或 cat 代替源码工具。\n");
     }
     out.push_str("- user.ask: pause and show a structured form when the task needs user choices or confirmation. Prefer single-choice, multi-choice, or confirmation fields over asking the user to type a choice; include concise option descriptions and a justified recommendation when useful.\n");
     if !skills.is_empty() {
@@ -3233,7 +4138,7 @@ fn build_agent_loop_user(
         out.push_str("A generated workspace file has already been observed. If it satisfies the core request, return final now with the file path. Do not spend remaining steps on optional validation or extra reference reads unless the user explicitly required them.\n");
     }
     if remaining_after_this <= 2 {
-        out.push_str("Budget is nearly exhausted. Return final now if any useful answer or generated file exists. Use at most one more tool only when it is strictly required to complete or close an already-started file; skip optional checks, optional reads, and style polishing.\n");
+        out.push_str("Budget is nearly exhausted. Return final now if any useful answer or generated file exists. Prioritize authorized changes and required verification before the last answer-only step. Skip optional work.\n");
     }
     out.push_str(
         "\nReturn the next JSON action now. Prefer {\"action\":\"final\",\"answer\":\"...\"} whenever the core request is already satisfied.",
@@ -3243,6 +4148,8 @@ fn build_agent_loop_user(
 
 fn parse_agent_loop_action(raw: &str) -> AgentLoopAction {
     let trimmed = raw.trim();
+    // 模型常在 JSON 前写一句说明。先按完整文本解析，失败后剥离外层文字再试，
+    // 只有两者都失败才报解析错误，避免把可用的动作误判为非法 JSON。
     let mut parse_error = match parse_agent_action_json(trimmed) {
         Ok(action) => return normalize_agent_loop_action(action),
         Err(error) => error,
@@ -3366,7 +4273,8 @@ fn is_agent_loop_tool_name(value: &str) -> bool {
             | "source.search"
             | "graph.search"
             | "web.search"
-            | "anytxt.search"
+            | "code.search"
+            | "code.read"
             | "skill.read_file"
             | "workspace.write_file"
             | "workspace.append_file"
@@ -3628,8 +4536,12 @@ fn summarize_tool_input(tool: &str, input: &Value) -> Option<String> {
         "wiki.read_pages" => input.get("pages").and_then(Value::as_array).map(|pages| {
             pages.iter().filter_map(|page| page["path"].as_str()).collect::<Vec<_>>().join("、")
         }),
-        "wiki.search" | "source.search" | "graph.search" | "web.search" | "anytxt.search" => input
+        "wiki.search" | "source.search" | "graph.search" | "web.search" | "code.search" => input
             .get("query")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        "code.read" => input
+            .get("path")
             .and_then(Value::as_str)
             .map(str::to_string),
         "wiki.read_page" | "wiki.write_page" | "wiki.patch_page" | "wiki.delete_page" | "wiki.move_page" | "source.read_file" | "workspace.write_file" | "workspace.append_file" => {
@@ -3678,16 +4590,41 @@ fn record_loop_tool_rejection(
     }
 }
 
+/// 同一仓库、路径和版本按实际覆盖的行区间去重。仅部分重叠仍有新证据。
+fn code_range(reference: &AgentReference) -> Option<(&Value, u64, u64)> {
+    let evidence = reference.knowledge_context.as_ref()?.evidence.first()?;
+    let start = evidence["startLine"].as_u64()?;
+    let end = evidence["endLine"].as_u64()?;
+    (start > 0 && end >= start).then_some((evidence, start, end))
+}
+
+fn reference_covered(references: &[AgentReference], candidate: &AgentReference) -> bool {
+    let mut matching = references.iter().filter(|r| r.kind == candidate.kind && r.path == candidate.path);
+    if candidate.kind != "code" {
+        return matching.next().is_some();
+    }
+    let Some((version, mut next, end)) = code_range(candidate) else {
+        return matching.any(|r| r.snippet == candidate.snippet);
+    };
+    let mut ranges: Vec<_> = matching.filter_map(code_range)
+        .filter(|(v, _, _)| v["commit"] == version["commit"] && v["revision"] == version["revision"])
+        .map(|(_, start, end)| (start, end)).collect();
+    ranges.sort_unstable();
+    for (start, last) in ranges {
+        if start > next { break; }
+        if last >= end { return true; }
+        next = next.max(last + 1);
+    }
+    false
+}
+
 fn push_unique_reference(
     references: &mut Vec<AgentReference>,
     events: &mut Vec<AgentEvent>,
     event_sink: &Option<AgentEventSink>,
     reference: AgentReference,
 ) -> bool {
-    if references
-        .iter()
-        .any(|existing| existing.kind == reference.kind && existing.path == reference.path)
-    {
+    if reference_covered(references, &reference) {
         return false;
     }
     emit_event(
@@ -3744,6 +4681,33 @@ fn agent_iteration_limit_answer(
     answer
 }
 
+const SOURCE_CHECK_REMINDER: &str = "\n本轮尚未调用源码工具。请先用 code.search 或 code.read 核实当前实现，再答复。";
+const SOURCE_CHECK_SKIPPED: &str = "本轮未调用源码工具，无法核实当前实现，未据此修改 Wiki。";
+
+/// 单独要求核验时，模型直接作答只纠正一次，不将未经核验的猜测作为结果。
+fn skipped_source_check(request: &AgentChatRequest, events: &[AgentToolEvent]) -> bool {
+    request.tools.code && request.review_context.as_ref().is_some_and(|review| {
+        !review.review_actions.is_empty() && review.review_actions.iter().all(|a| *a == ReviewAction::Verify)
+    }) && !events.iter().any(|event| matches!(event.tool.as_str(), "code.search" | "code.read"))
+}
+
+fn review_write_rejection(request: &AgentChatRequest, references: &[AgentReference]) -> Option<&'static str> {
+    let actions = &request.review_context.as_ref()?.review_actions;
+    // 混合提交中明确选择的独立结论仍可修改，逐题范围由审阅规则约束。
+    if actions.is_empty() || actions.contains(&ReviewAction::Confirm) {
+        return None;
+    }
+    if !actions.contains(&ReviewAction::Verify) {
+        return Some("本轮只核查证据，暂不修改页面。");
+    }
+    if !request.tools.code || !references.iter().any(|r| {
+        r.kind == "code" && code_range(r).is_some() && r.snippet.as_deref().is_some_and(|s| !s.trim().is_empty())
+    }) {
+        return Some("本轮尚未取得可定位的源码证据。请先核验当前实现，证据不足时保留页面并说明缺口。");
+    }
+    None
+}
+
 fn require_tool_permission(
     tool: &str,
     request: &AgentChatRequest,
@@ -3752,7 +4716,7 @@ fn require_tool_permission(
     if request.retrieval_mode == AgentRetrievalMode::Faithful
         && matches!(
             tool,
-            "wiki.search" | "wiki.read_page" | "wiki.read_pages" | "wiki.list_pages" | "graph.search" | "web.search" | "anytxt.search"
+            "wiki.search" | "wiki.read_page" | "wiki.read_pages" | "wiki.list_pages" | "graph.search" | "web.search"
         )
     {
         return Err(format!(
@@ -3793,11 +4757,11 @@ fn require_tool_permission(
             }
             permission_policy.require(AgentCapability::Network)
         }
-        "anytxt.search" => {
-            if !request.tools.anytxt {
-                return Err("anytxt.search is disabled for this turn".to_string());
+        "code.search" | "code.read" => {
+            if !request.tools.code {
+                return Err("source verification is disabled for this turn".to_string());
             }
-            permission_policy.require(AgentCapability::Network)
+            permission_policy.require(AgentCapability::SearchCode)
         }
         "skill.read_file" => permission_policy.require(AgentCapability::ReadProject),
         "shell.exec" => permission_policy.require(AgentCapability::Process),
@@ -4029,8 +4993,8 @@ fn planned_tool_queries(plan: &ModelToolPlan, fallback_query: &str) -> BTreeMap<
                 | "source.search"
                 | "graph.search"
                 | "web.search"
-                | "anytxt.search"
-                | "wiki.write_page"
+                | "code.search"
+                    | "wiki.write_page"
         ) {
             continue;
         }
@@ -4052,12 +5016,37 @@ fn parse_model_tool_plan(raw: &str) -> Result<ModelToolPlan, String> {
 }
 
 fn extract_json_object(raw: &str) -> Option<&str> {
+    // 模型常在一次回复里追加第二个 JSON 对象或说明文字。取第一个完整对象，
+    // 而不是从第一个 `{` 到最后一个 `}`，否则会把尾部内容当成非法 JSON。
     let start = raw.find('{')?;
-    let end = raw.rfind('}')?;
-    if end <= start {
-        return None;
+    let bytes = raw.as_bytes();
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    for (index, byte) in bytes.iter().enumerate().skip(start) {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if *byte == b'\\' {
+                escaped = true;
+            } else if *byte == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match *byte {
+            b'"' => in_string = true,
+            b'{' => depth += 1,
+            b'}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(&raw[start..=index]);
+                }
+            }
+            _ => {}
+        }
     }
-    Some(&raw[start..=end])
+    None
 }
 
 fn check_cancel(cancellation: Option<&AgentCancellationToken>) -> Result<(), String> {
@@ -4366,8 +5355,8 @@ mod tests {
             }
             prompts
         });
-        let config = serde_json::from_value(json!({"provider":"custom","model":"test","customEndpoint":endpoint,"streamingEnabled":false})).unwrap();
-        let runtime = AgentRuntime::new("test", project.to_string_lossy(), None, Some(config), None, None);
+        let config = serde_json::from_value(json!({"provider":"custom","model":"test","customEndpoint":endpoint,"streamingEnabled":false,"nativeTools":false})).unwrap();
+        let runtime = AgentRuntime::new("test", project.to_string_lossy(), None, Some(config), None);
         let response = runtime.run_once(AgentChatRequest { message: "列举页面并核对来源，然后将 wiki/concepts/old.md 移至 wiki/data/new.md。".into(), ..Default::default() }).await.unwrap();
         let prompts = worker.join().unwrap();
         let first = prompts[0]["messages"][1]["content"].as_str().unwrap();
@@ -4416,9 +5405,10 @@ mod tests {
             prompts
         });
         let config = serde_json::from_value(serde_json::json!({
-            "provider":"custom", "model":"test", "customEndpoint":endpoint, "streamingEnabled":false
+            "provider":"custom", "model":"test", "customEndpoint":endpoint, "streamingEnabled":false,
+            "nativeTools":false
         })).unwrap();
-        let runtime = AgentRuntime::new("test", project.to_string_lossy(), None, Some(config), None, None);
+        let runtime = AgentRuntime::new("test", project.to_string_lossy(), None, Some(config), None);
         let response = runtime.run_once(AgentChatRequest {
             message: "内容已合并，请读取确认后删除 wiki/concepts/duplicate.md。".into(), ..Default::default()
         }).await.unwrap();
@@ -4469,9 +5459,10 @@ mod tests {
             prompts
         });
         let config = serde_json::from_value(serde_json::json!({
-            "provider":"custom", "model":"test", "customEndpoint":endpoint, "streamingEnabled":false
+            "provider":"custom", "model":"test", "customEndpoint":endpoint, "streamingEnabled":false,
+            "nativeTools":false
         })).unwrap();
-        let runtime = AgentRuntime::new("test", project.to_string_lossy(), None, Some(config), None, None);
+        let runtime = AgentRuntime::new("test", project.to_string_lossy(), None, Some(config), None);
         // 通过真实请求字段携带审阅身份；模型输出只包含写入内容，不能自行选择绕过入库。
         let response = runtime.run_once(AgentChatRequest {
             message: "已确认该表属于 iuap_metadata_extendservice，请补充到页面。".to_string(),
@@ -4554,9 +5545,9 @@ mod tests {
         });
         let config: LlmConfig = serde_json::from_value(serde_json::json!({
             "provider": "custom", "model": "test", "customEndpoint": endpoint,
-            "streamingEnabled": false
+            "streamingEnabled": false, "nativeTools": false
         })).unwrap();
-        let runtime = AgentRuntime::new("test", project.to_string_lossy(), None, Some(config), None, None);
+        let runtime = AgentRuntime::new("test", project.to_string_lossy(), None, Some(config), None);
         let response = runtime.run_once(AgentChatRequest {
             message: "请修改 wiki/faqs/review-fix.md，覆盖旧内容".to_string(),
             ..Default::default()
@@ -4654,11 +5645,11 @@ mod tests {
         let project = temp_project("final-turn");
         let config: LlmConfig = serde_json::from_value(serde_json::json!({
             "provider": "custom", "model": "test", "customEndpoint": endpoint,
-            "streamingEnabled": false
+            "streamingEnabled": false, "nativeTools": false
         }))
         .unwrap();
         let runtime = AgentRuntime::new(
-            "project-1", project.to_string_lossy(), None, Some(config), None, None,
+            "project-1", project.to_string_lossy(), None, Some(config), None,
         );
         let response = runtime
             .run_once(AgentChatRequest {
@@ -4697,7 +5688,6 @@ mod tests {
             None,
             None,
             None,
-            None,
         );
         let response = runtime
             .run_once(AgentChatRequest {
@@ -4707,8 +5697,8 @@ mod tests {
                 tools: AgentToolOptions {
                     wiki: true,
                     web: false,
-                    anytxt: false,
-                },
+                    code: false,
+                    },
                 top_k: Some(3),
                 include_content: Some(false),
                 history: Vec::new(),
@@ -4738,7 +5728,6 @@ mod tests {
             None,
             None,
             None,
-            None,
         );
 
         let error = runtime
@@ -4749,8 +5738,8 @@ mod tests {
                 tools: AgentToolOptions {
                     wiki: true,
                     web: false,
-                    anytxt: false,
-                },
+                    code: false,
+                    },
                 ..Default::default()
             })
             .await
@@ -4785,7 +5774,6 @@ mod tests {
             None,
             None,
             None,
-            None,
         );
         let error = runtime
             .run_once(AgentChatRequest {
@@ -4795,8 +5783,8 @@ mod tests {
                 tools: AgentToolOptions {
                     wiki: true,
                     web: false,
-                    anytxt: false,
-                },
+                    code: false,
+                    },
                 top_k: Some(3),
                 include_content: Some(false),
                 history: Vec::new(),
@@ -4816,7 +5804,6 @@ mod tests {
         let runtime = AgentRuntime::new(
             "project-1",
             project.to_string_lossy(),
-            None,
             None,
             None,
             None,
@@ -4858,6 +5845,7 @@ mod tests {
             max_context_size: Some(8_000),
             custom_headers: Default::default(),
             streaming_enabled: None,
+            native_tools: None,
         };
         let fitted = fit_context_to_model(context, Some(&config));
         assert!(fitted.system.contains("system"));
@@ -4885,6 +5873,7 @@ mod tests {
             max_context_size: Some(8_000),
             custom_headers: Default::default(),
             streaming_enabled: None,
+            native_tools: None,
         };
 
         let fitted = fit_context_to_model(context, Some(&config));
@@ -4903,7 +5892,6 @@ mod tests {
             None,
             None,
             None,
-            None,
         );
         let error = runtime
             .run_once(AgentChatRequest {
@@ -4913,8 +5901,8 @@ mod tests {
                 tools: AgentToolOptions {
                     wiki: false,
                     web: false,
-                    anytxt: false,
-                },
+                    code: false,
+                    },
                 top_k: None,
                 include_content: None,
                 history: Vec::new(),
@@ -4947,7 +5935,6 @@ mod tests {
             None,
             None,
             None,
-            None,
         );
         let error = runtime
             .run_once(AgentChatRequest {
@@ -4957,8 +5944,8 @@ mod tests {
                 tools: AgentToolOptions {
                     wiki: true,
                     web: true,
-                    anytxt: false,
-                },
+                    code: false,
+                    },
                 top_k: Some(3),
                 include_content: Some(false),
                 history: Vec::new(),
@@ -4988,7 +5975,6 @@ mod tests {
             None,
             None,
             None,
-            None,
         );
         let response = runtime
             .run_once(AgentChatRequest {
@@ -4998,8 +5984,8 @@ mod tests {
                 tools: AgentToolOptions {
                     wiki: true,
                     web: true,
-                    anytxt: false,
-                },
+                    code: false,
+                    },
                 top_k: Some(3),
                 include_content: Some(false),
                 history: Vec::new(),
@@ -5030,7 +6016,6 @@ mod tests {
         let runtime = AgentRuntime::new(
             "project-1",
             project.to_string_lossy(),
-            None,
             None,
             None,
             None,
@@ -5075,7 +6060,6 @@ mod tests {
             None,
             None,
             None,
-            None,
         );
         let response = runtime
             .run_once(AgentChatRequest {
@@ -5108,7 +6092,6 @@ mod tests {
             None,
             None,
             None,
-            None,
         );
         let captured_events = Arc::new(std::sync::Mutex::new(Vec::new()));
         let sink_events = Arc::clone(&captured_events);
@@ -5121,8 +6104,8 @@ mod tests {
                     tools: AgentToolOptions {
                         wiki: false,
                         web: false,
-                        anytxt: false,
-                    },
+                        code: false,
+                            },
                     top_k: None,
                     include_content: None,
                     history: Vec::new(),
@@ -5163,7 +6146,6 @@ mod tests {
             None,
             None,
             None,
-            None,
         );
         let response = runtime
             .run_once(AgentChatRequest {
@@ -5201,6 +6183,57 @@ mod tests {
             queries.get("web.search").map(String::as_str),
             Some("llm wiki release")
         );
+    }
+
+    #[test]
+    fn extract_json_object_takes_first_complete_object_only() {
+        // 模型常在答案后追加第二个 JSON 或说明；不能把尾部内容算进同一对象。
+        let raw = "先读实现 {\"action\":\"tool\",\"tool\":\"code.read\",\"path\":\"A.java\"}\n再说一句 {\"x\":1}";
+        assert_eq!(
+            extract_json_object(raw),
+            Some("{\"action\":\"tool\",\"tool\":\"code.read\",\"path\":\"A.java\"}")
+        );
+        // 字符串内的花括号不影响深度计算。
+        let nested = r#"{"action":"final","answer":"结果 {不是 JSON}"}"#;
+        assert_eq!(extract_json_object(nested), Some(nested));
+    }
+
+    #[test]
+    fn planner_returns_planned_code_query_and_loop_accepts_code_tools() {
+        let plan = parse_model_tool_plan(
+            "{\"toolCalls\":[{\"tool\":\"code.search\",\"query\":\"AttributeMergeHandler merge\"}]}",
+        )
+        .unwrap();
+        let queries = planned_tool_queries(&plan, "fallback");
+        assert_eq!(
+            queries.get("code.search").map(String::as_str),
+            Some("AttributeMergeHandler merge")
+        );
+        assert!(is_agent_loop_tool_name("code.search"));
+        assert!(is_agent_loop_tool_name("code.read"));
+    }
+
+    #[test]
+    fn code_read_uses_explicit_binding_and_lines() {
+        let project = tempdir_for_agent_runtime_test();
+        let runtime = AgentRuntime::new("project-1", project.to_string_lossy(), None, None, None);
+        let action = AgentLoopAction {
+            action: "tool".to_string(),
+            tool: Some("code.read".to_string()),
+            path: Some("src/main/java/A.java".to_string()),
+            binding: Some("/repo/api".to_string()),
+            start_line: Some(10),
+            end_line: Some(40),
+            ..AgentLoopAction::default()
+        };
+        let input = runtime
+            .agent_loop_tool_input(&AgentChatRequest::default(), "code.read", &action)
+            .unwrap();
+        assert_eq!(input["path"], "src/main/java/A.java");
+        assert_eq!(input["binding"], "/repo/api");
+        assert_eq!(input["startLine"], 10);
+        assert_eq!(input["endLine"], 40);
+        let _ = std::fs::remove_dir_all(project);
     }
 
     #[test]
@@ -5277,7 +6310,7 @@ mod tests {
         let tools = AgentToolOptions {
             wiki: true,
             web: false,
-            anytxt: false,
+            code: false,
         };
         assert!(should_plan_tools_with_model(
             "你现在有哪些 skill 可以使用？",
@@ -5315,7 +6348,7 @@ mod tests {
             &AgentToolOptions {
                 wiki: false,
                 web: false,
-                anytxt: false,
+                code: false,
             },
             false,
         ));
@@ -5327,6 +6360,523 @@ mod tests {
         assert_eq!(agent_loop_iteration_budget(AgentMode::Standard), 30);
         assert_eq!(agent_loop_iteration_budget(AgentMode::LocalFirst), 30);
         assert_eq!(agent_loop_iteration_budget(AgentMode::Deep), 60);
+    }
+
+    /// 检索预算必须高于同模式的迭代上限：一次迭代可并行多次检索，两者相等
+    /// 会让模型在仍有剩余轮次时先撞上检索预算，无法继续决策。
+    #[test]
+    fn agent_retrieval_budget_exceeds_iteration_budget_per_mode() {
+        for mode in [AgentMode::Fast, AgentMode::Standard, AgentMode::LocalFirst, AgentMode::Deep] {
+            assert!(
+                agent_retrieval_budget(mode) > agent_loop_iteration_budget(mode),
+                "{mode:?}: 检索预算应高于迭代上限",
+            );
+        }
+        assert_eq!(agent_retrieval_budget(AgentMode::Fast), 80);
+        assert_eq!(agent_retrieval_budget(AgentMode::Standard), 90);
+        assert_eq!(agent_retrieval_budget(AgentMode::LocalFirst), 90);
+        assert_eq!(agent_retrieval_budget(AgentMode::Deep), 120);
+    }
+
+    /// 原生工具协议脚本：按序返回带 tool_calls 的 assistant 消息或最终文本。
+    fn scripted_native_model(
+        turns: Vec<Value>,
+    ) -> (LlmConfig, std::thread::JoinHandle<Vec<Value>>) {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}/v1", server.server_addr());
+        let worker = std::thread::spawn(move || {
+            let mut bodies = Vec::new();
+            for turn in turns {
+                let mut request = server
+                    .recv_timeout(std::time::Duration::from_secs(10))
+                    .unwrap()
+                    .expect("应发起原生工具请求");
+                let mut body = String::new();
+                request.as_reader().read_to_string(&mut body).unwrap();
+                bodies.push(serde_json::from_str(&body).unwrap());
+                request
+                    .respond(
+                        tiny_http::Response::from_string(
+                            json!({
+                                "choices": [{ "message": turn, "finish_reason": "tool_calls" }],
+                                "usage": { "completion_tokens": 10 }
+                            })
+                            .to_string(),
+                        )
+                        .with_header(
+                            tiny_http::Header::from_bytes("Content-Type", "application/json").unwrap(),
+                        ),
+                    )
+                    .unwrap();
+            }
+            bodies
+        });
+        let config = serde_json::from_value(json!({"provider":"custom","model":"test",
+            "customEndpoint":endpoint,"streamingEnabled":false,"nativeTools":true})).unwrap();
+        (config, worker)
+    }
+
+    /// 原生循环：一轮两个只读调用并行执行，结果按调用顺序回填并进入下一步请求。
+    #[tokio::test]
+    async fn native_loop_runs_parallel_reads_and_returns_stable_results() {
+        let project = temp_project("native-parallel");
+        let a = "wiki/concepts/a.md";
+        let b = "wiki/concepts/b.md";
+        fs::write(project.join(a), "# 页面甲
+甲的证据
+").unwrap();
+        fs::write(project.join(b), "# 页面乙
+乙的证据
+").unwrap();
+        let (config, worker) = scripted_native_model(vec![
+            json!({
+                "role": "assistant",
+                "content": null,
+                "tool_calls": [
+                    {"id": "call_a", "type": "function", "function": {"name": "wiki.read_page", "arguments": json!({"path": a}).to_string()}},
+                    {"id": "call_b", "type": "function", "function": {"name": "wiki.read_page", "arguments": json!({"path": b}).to_string()}}
+                ]
+            }),
+            json!({"role": "assistant", "content": "两页已核对。"}),
+        ]);
+        let runtime = AgentRuntime::new("test", project.to_string_lossy(), None, Some(config), None);
+        let response = runtime
+            .run_once(AgentChatRequest {
+                message: "核对两页，不修改。".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let bodies = worker.join().unwrap();
+        assert_eq!(bodies.len(), 2);
+        // 线上协议里点号被合法化为下划线（网关只接受 [a-zA-Z0-9_-]）。
+        assert!(bodies[0]["tools"].as_array().unwrap().iter().any(|tool| tool["function"]["name"] == "wiki_read_page"));
+        let second = bodies[1]["messages"].as_array().unwrap();
+        let tool_messages: Vec<_> = second.iter().filter(|message| message["role"] == "tool").collect();
+        assert_eq!(tool_messages.len(), 2);
+        // 结果必须按调用顺序回填，与并行完成顺序无关。
+        assert_eq!(tool_messages[0]["tool_call_id"], "call_a");
+        assert!(tool_messages[0]["content"].as_str().unwrap().contains("甲的证据"));
+        assert_eq!(tool_messages[1]["tool_call_id"], "call_b");
+        assert!(tool_messages[1]["content"].as_str().unwrap().contains("乙的证据"));
+        assert_eq!(response.message, "两页已核对。");
+    }
+
+    /// 原生循环中写操作不得与只读调用并行执行。
+    #[tokio::test]
+    async fn native_loop_executes_writes_serially_in_call_order() {
+        let project = temp_project("native-write");
+        let (config, worker) = scripted_native_model(vec![
+            json!({
+                "role": "assistant",
+                "content": null,
+                "tool_calls": [
+                    {"id": "call_w", "type": "function", "function": {"name": "workspace.write_file", "arguments": json!({"path": "notes/a.txt", "content": "first"}).to_string()}},
+                    {"id": "call_w2", "type": "function", "function": {"name": "workspace.append_file", "arguments": json!({"path": "notes/a.txt", "content": "second"}).to_string()}}
+                ]
+            }),
+            json!({"role": "assistant", "content": "已写入。"}),
+        ]);
+        let runtime = AgentRuntime::new("test", project.to_string_lossy(), None, Some(config), None);
+        let response = runtime
+            .run_once(AgentChatRequest {
+                message: "写一个笔记。".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let _ = worker.join().unwrap();
+        let written = fs::read_to_string(project.join("agent-workspace").join("notes").join("a.txt")).unwrap();
+        assert_eq!(written, "firstsecond");
+        assert_eq!(response.message, "已写入。");
+    }
+
+    /// 原生路径仍遵守检索预算：预算用尽后只回填拒绝结果，不执行工具。
+    #[tokio::test]
+    async fn native_loop_respects_retrieval_budget() {
+        let project = temp_project("native-budget");
+        // 默认 Standard 模式；预算内的调用全部执行，超出部分只回填拒绝结果。
+        let budget = agent_retrieval_budget(AgentMode::Standard);
+        let calls: Vec<Value> = (0..(budget + 2)).map(|index| json!({
+            "id": format!("call_{index}"),
+            "type": "function",
+            "function": { "name": "wiki.search", "arguments": json!({"query": format!("查询{index}")}).to_string() }
+        })).collect();
+        let (config, worker) = scripted_native_model(vec![
+            json!({"role": "assistant", "content": null, "tool_calls": calls}),
+            json!({"role": "assistant", "content": "已停止检索。"}),
+        ]);
+        let runtime = AgentRuntime::new("test", project.to_string_lossy(), None, Some(config), None);
+        let response = runtime
+            .run_once(AgentChatRequest {
+                message: "查很多次。".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let bodies = worker.join().unwrap();
+        let second = bodies[1]["messages"].as_array().unwrap();
+        let tool_messages: Vec<_> = second.iter().filter(|message| message["role"] == "tool").collect();
+        assert_eq!(tool_messages.len(), budget + 2);
+        assert_eq!(
+            tool_messages.iter().filter(|message| message["content"]
+                .as_str().unwrap().contains("检索预算已用完")).count(),
+            2,
+        );
+        assert_eq!(response.message, "已停止检索。");
+    }
+
+    #[tokio::test]
+    async fn review_verification_cannot_write_without_current_code_evidence() {
+        for native in [true, false] {
+            let project = temp_project("review-verify");
+            let path = "wiki/concepts/unverified.md";
+            let args = json!({"path":path, "content":"# 未经核验的结论"});
+            let (config, worker) = if native {
+                scripted_native_model(vec![
+                    json!({"role":"assistant","tool_calls":[{"id":"w","type":"function","function":{
+                        "name":"wiki_write_page","arguments":args.to_string()}}]}),
+                    json!({"role":"assistant","content":"未查源码就答复"}),
+                    json!({"role":"assistant","tool_calls":[{"id":"s","type":"function","function":{
+                        "name":"code_search","arguments":json!({"query":"ROUND"}).to_string()}}]}),
+                    json!({"role":"assistant","content":"缺少源码证据。"}),
+                ])
+            } else {
+                scripted_agent_model(vec![
+                    json!({"action":"tool","tool":"wiki.write_page","path":path,"content":"# 未经核验的结论"}),
+                    json!({"action":"final","answer":"未查源码就答复"}),
+                    json!({"action":"tool","tool":"code.search","query":"ROUND"}),
+                    json!({"action":"final","answer":"缺少源码证据。"}),
+                ])
+            };
+            let runtime = AgentRuntime::new("test", project.to_string_lossy(), None, Some(config), None);
+            let response = runtime.run_once(AgentChatRequest {
+                message: "请核验 ROUND。".into(),
+                tools: AgentToolOptions { wiki: true, web: false, code: true },
+                review_context: Some(serde_json::from_value(json!({"id":"r","type":"contradiction",
+                    "title":"ROUND","description":"核对签名","reviewActions":["verify"]})).unwrap()),
+                ..Default::default()
+            }).await.unwrap();
+            let bodies = worker.join().unwrap();
+            assert!(bodies[0]["messages"][0]["content"].as_str().unwrap().contains("用户尚未确认任何候选结论"));
+            assert!(bodies[1].to_string().contains("尚未取得可定位的源码证据"));
+            assert!(bodies[2].to_string().contains("尚未调用源码工具"));
+            assert_eq!(response.message, "缺少源码证据。");
+            assert!(!project.join(path).exists());
+            fs::remove_dir_all(project).unwrap();
+        }
+    }
+
+    #[test]
+    fn review_actions_distinguish_unconfirmed_and_verified_writes() {
+        let mut request = AgentChatRequest {
+            tools: AgentToolOptions { wiki: true, web: false, code: true },
+            review_context: Some(serde_json::from_value(json!({"id":"r","type":"contradiction",
+                "title":"ROUND","description":"核对签名","reviewActions":["investigate"]})).unwrap()),
+            ..Default::default()
+        };
+        let evidence: Vec<AgentReference> = serde_json::from_value(json!([{
+            "kind":"code","path":"repo::A.java","title":"A.java:3","snippet":"round(x,y)",
+            "knowledgeContext":{"linkCount":0,"evidence":[{"startLine":3,"endLine":4,"commit":"abc"}]}
+        }])).unwrap();
+        assert!(review_write_rejection(&request, &evidence).is_some());
+        request.review_context.as_mut().unwrap().review_actions = vec![ReviewAction::Verify];
+        assert!(review_write_rejection(&request, &evidence).is_none());
+        request.review_context.as_mut().unwrap().review_actions.push(ReviewAction::Confirm);
+        assert!(review_write_rejection(&request, &[]).is_none());
+    }
+
+    #[tokio::test]
+    async fn native_loop_warns_without_blocking_new_queries_or_writes() {
+        for mode in [AgentRetrievalMode::Standard, AgentRetrievalMode::Smart] {
+            let project = temp_project("native-no-gain");
+            let search = |id: &str| json!({"id": id, "type": "function", "function": {
+                "name": "code_search", "arguments": json!({"query": id}).to_string()
+            }});
+            let (config, worker) = scripted_native_model(vec![
+                json!({"role":"assistant","tool_calls":[search("a"), search("b"),
+                    {"id":"dup","type":"function","function":{"name":"code_search","arguments":"{\"query\":\"a\"}"}}]}),
+                json!({"role":"assistant","tool_calls":[search("c")]}),
+                json!({"role":"assistant","tool_calls":[search("d")]}),
+                json!({"role":"assistant","tool_calls":[search("e")]}),
+                json!({"role":"assistant","tool_calls":[search("f")]}),
+                json!({"role":"assistant","tool_calls":[search("g"), {
+                    "id":"write","type":"function","function":{"name":"wiki_write_page",
+                    "arguments":json!({"path":"wiki/concepts/done.md","content":"# Done"}).to_string()}
+                }]}),
+                json!({"role":"assistant","content":"已写入，源码证据不足。"}),
+            ]);
+            let runtime = AgentRuntime::new("test", project.to_string_lossy(), None, Some(config), None);
+            let response = runtime.run_once(AgentChatRequest {
+                message: "检索源码并写入页面。".into(),
+                retrieval_mode: mode,
+                tools: AgentToolOptions { wiki: true, web: false, code: true },
+                review_context: Some(serde_json::from_value(json!({"id":"review","type":"conflict",
+                    "title":"核验","description":"检索源码"})).unwrap()),
+                ..Default::default()
+            }).await.unwrap();
+            let bodies = worker.join().unwrap();
+            let offered = |step: usize, name: &str| bodies[step]["tools"].as_array().unwrap()
+                .iter().any(|tool| tool["function"]["name"] == name);
+            let system = |step: usize| bodies[step]["messages"][0]["content"].as_str().unwrap();
+            assert!(bodies[1]["messages"].as_array().unwrap().iter().any(|m|
+                m["tool_call_id"] == "dup" && m["content"].as_str().unwrap().contains("0 source snippet(s)")));
+            assert!(response.tool_events.iter().any(|e| e.tool == "code.search" && e.status == "cached"));
+            assert!(!system(2).contains("调整检索策略"));
+            assert!(system(3).contains("调整检索策略"));
+            assert!(system(5).contains("重新评估证据缺口"));
+            assert!(offered(5, "code_search") && offered(5, "code_read") && offered(5, "wiki_write_page"));
+            assert_eq!(response.tool_events.iter().filter(|e| e.tool == "code.search" && e.status == "completed").count(), 7);
+            assert!(project.join("wiki/concepts/done.md").exists());
+            assert!(!system(6).contains("重新评估证据缺口"));
+            assert_eq!(response.message, "已写入，源码证据不足。");
+            fs::remove_dir_all(project).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn text_loop_limits_only_repeated_queries_after_replanning() {
+        let project = temp_project("text-no-gain");
+        let (config, worker) = scripted_agent_model(vec![
+            json!({"action":"tool","tool":"code.search","query":"first"}),
+            json!({"action":"tool","tool":"code.search","query":"second"}),
+            json!({"action":"tool","tool":"code.search","query":"third"}),
+            json!({"action":"tool","tool":"code.search","query":"fourth"}),
+            json!({"action":"tool","tool":"code.search","query":"fifth"}),
+            json!({"action":"tool","tool":"code.search","query":"first","topK":3}),
+            json!({"action":"tool","tool":"code.search","query":"newSymbol"}),
+            json!({"action":"final","answer":"证据不足。"}),
+        ]);
+        let runtime = AgentRuntime::new("test", project.to_string_lossy(), None, Some(config), None);
+        let response = runtime.run_once(AgentChatRequest {
+            message: "检索源码。".into(),
+            tools: AgentToolOptions { wiki: true, web: false, code: true },
+            ..Default::default()
+        }).await.unwrap();
+        let prompts = worker.join().unwrap();
+        assert!(prompts[3].to_string().contains("调整检索策略"));
+        assert!(prompts[5].to_string().contains("重新评估证据缺口"));
+        assert!(prompts[6].to_string().contains("重复搜索"));
+        assert!(prompts[6].to_string().contains("- code.search:"));
+        assert_eq!(response.tool_events.iter().filter(|e| e.tool == "code.search" && e.status == "completed").count(), 6);
+        assert_eq!(response.message, "证据不足。");
+        fs::remove_dir_all(project).unwrap();
+    }
+
+    #[tokio::test]
+    async fn native_loop_extends_once_for_recent_evidence_then_reserves_final_turn() {
+        let project = temp_project("progress-extension");
+        fs::write(project.join("wiki/concepts/new.md"), "new evidence").unwrap();
+        let mut turns: Vec<_> = (1..35).map(|n| {
+            let (name, args) = if n == 28 {
+                ("wiki_read_page", json!({"path":"wiki/concepts/new.md"}))
+            } else {
+                ("code_search", json!({"query":format!("missing{n}")}))
+            };
+            json!({"role":"assistant","tool_calls":[{"id":format!("call_{n}"),"type":"function",
+                "function":{"name":name,"arguments":args.to_string()}}]})
+        }).collect();
+        turns.push(json!({"role":"assistant","content":"核验结束。"}));
+        let (config, worker) = scripted_native_model(turns);
+        let runtime = AgentRuntime::new("test", project.to_string_lossy(), None, Some(config), None);
+        let response = runtime.run_once(AgentChatRequest {
+            message:"继续核验。".into(),
+            tools: AgentToolOptions { wiki:true, code:true, web:false },
+            ..Default::default()
+        }).await.unwrap();
+        assert_eq!(response.message, "核验结束。");
+        let requests = worker.join().unwrap();
+        assert!(requests[29].get("tools").is_some());
+        assert!(requests[34].get("tools").is_none());
+        fs::remove_dir_all(project).unwrap();
+    }
+
+    #[tokio::test]
+    async fn text_loop_extends_after_verification_but_cache_hits_cannot_extend_again() {
+        let project = temp_project("text-extension");
+        let path = "wiki/concepts/verified.md";
+        fs::write(project.join(path), "verified content").unwrap();
+        let mut turns = vec![json!({"action":"tool","tool":"code.search","query":"missing"}); 28];
+        turns.extend(vec![json!({"action":"tool","tool":"wiki.read_page","path":path}); 6]);
+        turns.push(json!({"action":"final","answer":"已验证。"}));
+        let (config, worker) = scripted_agent_model(turns);
+        let runtime = AgentRuntime::new("test", project.to_string_lossy(), None, Some(config), None);
+        let response = runtime.run_once(AgentChatRequest {
+            message:"核对材料。".into(),
+            tools: AgentToolOptions { wiki:true, code:true, web:false },
+            ..Default::default()
+        }).await.unwrap();
+        assert_eq!(response.message, "已验证。");
+        let prompts = worker.join().unwrap();
+        assert!(prompts[3].to_string().contains("调整检索策略"));
+        assert!(prompts[5].to_string().contains("重新评估证据缺口"));
+        assert!(prompts[29].to_string().contains("step 30 of 35"));
+        assert!(prompts[34].to_string().contains("No tools are available now"));
+        assert_eq!(response.tool_events.iter().filter(|e| e.tool == "code.search" && e.status == "completed").count(), 1);
+        fs::remove_dir_all(project).unwrap();
+    }
+
+    #[test]
+    fn dynamic_budget_only_rewards_recent_progress_and_respects_ceiling() {
+        for (mode, cap) in [(AgentMode::Fast, 30), (AgentMode::Standard, 60),
+                            (AgentMode::LocalFirst, 60), (AgentMode::Deep, 120)] {
+            let mut progress = RetrievalProgress::default();
+            let initial = agent_loop_iteration_budget(mode);
+            let mut limit = initial;
+            for step in 1..=cap {
+                limit = progress.begin_step(step, limit, mode);
+                assert!(limit <= cap && limit >= step);
+                progress.mark_gain();
+            }
+            assert_eq!(limit, cap);
+            let mut stale = RetrievalProgress::default();
+            stale.begin_step(1, initial, mode);
+            stale.mark_gain();
+            assert_eq!(stale.begin_step(initial, initial, mode), initial);
+        }
+    }
+
+    #[test]
+    fn code_progress_counts_uncovered_ranges_and_revision_changes() {
+        let runtime = AgentRuntime::new("test", ".", None, None, None);
+        let mut refs = Vec::new();
+        let mut events = Vec::new();
+        let mut read = |start, end, revision: &str| {
+            runtime.record_loop_tool_success("code.read", json!({
+                "repository":"repo", "commit":"abc", "snippets":[{"path":"A.java",
+                "revision":revision,"startLine":start,"endLine":end,"text":"source"}]
+            }), &mut refs, &mut events, &None).unwrap();
+            refs.len()
+        };
+        assert_eq!(read(1, 20, "v1"), 1);
+        assert_eq!(read(15, 30, "v1"), 2);
+        assert_eq!(read(5, 25, "v1"), 2);
+        assert_eq!(read(5, 25, "v2"), 3);
+        let mut hit = refs[0].clone();
+        hit.knowledge_context.as_mut().unwrap().evidence[0]["startLine"] = json!(31);
+        hit.knowledge_context.as_mut().unwrap().evidence[0]["endLine"] = json!(50);
+        let result = runtime.record_loop_tool_success("code.search", json!([hit.clone(),hit]),
+            &mut refs, &mut events, &None).unwrap();
+        assert!(result.contains("2 source snippet(s), 1 new"));
+        assert!(result.contains("repo::A.java:31-50"));
+        assert_eq!(refs.len(), 4);
+    }
+
+    /// 最后一轮不再执行工具；即使模型仍请求工具，也应以已有观察收尾，
+    /// 不能因为没机会作答而只回「已达到工具调用上限」。
+    #[tokio::test]
+    async fn native_loop_finalizes_without_executing_last_turn_tools() {
+        let project = temp_project("native-finalize");
+        let output = "wiki/concepts/never-written.md";
+        let max_iterations = agent_loop_iteration_budget(AgentMode::Standard);
+        // 检索额度（90）高于迭代上限，可以每轮各查一次，把迭代耗尽到最后一轮。
+        let mut turns: Vec<Value> = (0..max_iterations - 1).map(|index| json!({
+            "role": "assistant",
+            "content": null,
+            "tool_calls": [{"id": format!("call_s_{index}"), "type": "function", "function": {
+                "name": "wiki_search", "arguments": json!({"query": format!("证据{index}")}).to_string()
+            }}]
+        })).collect();
+        // 最后一轮：模型无视收尾指令仍请求写入。该调用不能被执行。
+        turns.push(json!({"role": "assistant", "content": null, "tool_calls": [
+            {"id": "call_w", "type": "function", "function": {
+                "name": "wiki_write_page", "arguments": json!({"path": output, "content": "# 不应写入"}).to_string()
+            }}
+        ]}));
+        let (config, worker) = scripted_native_model(turns);
+        let runtime = AgentRuntime::new("test", project.to_string_lossy(), None, Some(config), None);
+        let response = runtime
+            .run_once(AgentChatRequest {
+                message: "查很多次后写入。".into(),
+                review_context: Some(serde_json::from_value(json!({"id": "finalize-review",
+                    "type": "conflict", "title": "终轮收尾", "description": "验证末轮不再执行工具。"})).unwrap()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let bodies = worker.join().unwrap();
+        assert_eq!(bodies.len(), max_iterations);
+        // 最后一轮系统提示必须声明这是收尾轮且不得再请求工具。
+        let final_system = bodies[max_iterations - 1]["messages"][0]["content"].as_str().unwrap();
+        assert!(final_system.contains("直接给出最终回答"));
+        assert!(bodies[max_iterations - 1].get("tools").is_none());
+        assert!(bodies[max_iterations - 1].get("tool_choice").is_none());
+        // 最后一轮请求的写入没有被执行：既无工具结果，页面也未创建。
+        let final_messages = bodies[max_iterations - 1]["messages"].as_array().unwrap();
+        assert!(!final_messages.iter().any(|message| message["role"] == "tool"
+            && message["tool_call_id"] == "call_w"));
+        assert!(!response.tool_events.iter().any(|event| event.tool == "wiki.write_page"));
+        assert!(!project.join(output).exists(), "上限后的写入不得执行");
+        assert!(response.message.contains("模型调用已达上限"));
+        fs::remove_dir_all(project).unwrap();
+    }
+
+    /// 原生路径下权限关闭时 code.search 被拒绝，不发起源码检索。
+    #[tokio::test]
+    async fn native_loop_rejects_code_search_when_source_verification_off() {
+        let project = temp_project("native-code");
+        let (config, worker) = scripted_native_model(vec![
+            json!({
+                "role": "assistant",
+                "content": null,
+                "tool_calls": [
+                    {"id": "call_c", "type": "function", "function": {"name": "code.search", "arguments": json!({"query": "Handler"}).to_string()}}
+                ]
+            }),
+            json!({"role": "assistant", "content": "源码核验未开启。"}),
+        ]);
+        let runtime = AgentRuntime::new("test", project.to_string_lossy(), None, Some(config), None);
+        let response = runtime
+            .run_once(AgentChatRequest {
+                message: "查源码。".into(),
+                tools: AgentToolOptions { wiki: true, web: false, code: false },
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let bodies = worker.join().unwrap();
+        // 未开启源码核验时，工具清单不应包含 code.search。
+        let tools = bodies[0]["tools"].as_array().unwrap();
+        assert!(!tools.iter().any(|tool| tool["function"]["name"] == "code_search"));
+        let second = bodies[1]["messages"].as_array().unwrap();
+        let rejection = second.iter().find(|message| message["role"] == "tool").unwrap();
+        assert!(rejection["content"].as_str().unwrap().contains("rejected"));
+        assert_eq!(response.message, "源码核验未开启。");
+    }
+
+    /// 网关拒绝 tools 时完整回退文本协议，历史行为保持不变。
+    #[tokio::test]
+    async fn native_tools_rejection_falls_back_to_text_protocol() {
+        let project = temp_project("native-fallback");
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}/v1", server.server_addr());
+        let worker = std::thread::spawn(move || {
+            let _ = server.recv_timeout(std::time::Duration::from_secs(10)).unwrap().unwrap()
+                .respond(tiny_http::Response::from_string(json!({"error": "tools are not supported"}).to_string())
+                    .with_status_code(400)
+                    .with_header(tiny_http::Header::from_bytes("Content-Type", "application/json").unwrap()));
+            // 文本兜底会继续走规划器与循环请求。
+            for _ in 0..3 {
+                let request = match server.recv_timeout(std::time::Duration::from_secs(10)) {
+                    Ok(Some(request)) => request,
+                    _ => break,
+                };
+                request.respond(tiny_http::Response::from_string(json!({
+                    "choices": [{"message": {"role": "assistant", "content": "{\"action\":\"final\",\"answer\":\"兜底回答\"}"}, "finish_reason": "stop"}],
+                    "usage": {"completion_tokens": 5}
+                }).to_string()).with_header(tiny_http::Header::from_bytes("Content-Type", "application/json").unwrap())).unwrap();
+            }
+        });
+        let config: LlmConfig = serde_json::from_value(json!({"provider":"custom","model":"test",
+            "customEndpoint":endpoint,"streamingEnabled":false,"nativeTools":true})).unwrap();
+        let runtime = AgentRuntime::new("test", project.to_string_lossy(), None, Some(config), None);
+        let response = runtime
+            .run_once(AgentChatRequest { message: "回答我。".into(), ..Default::default() })
+            .await
+            .unwrap();
+        let _ = worker.join().unwrap();
+        assert_eq!(response.message, "兜底回答");
+        assert!(response.tool_events.iter().any(|event| event.tool == "agent.native_tools" && event.status == "failed"));
     }
 
     /// 使用本地模型协议服务收集最终请求；真实文件工具、上下文、权限与事件不替换。
@@ -5348,8 +6898,10 @@ mod tests {
             }
             prompts
         });
+        // 文本协议测试必须显式关闭原生工具，否则脚本化的 action JSON 会被
+        // 原生路径当成纯文本最终回答。
         let config = serde_json::from_value(json!({"provider":"custom","model":"test",
-            "customEndpoint":endpoint,"streamingEnabled":false})).unwrap();
+            "customEndpoint":endpoint,"streamingEnabled":false,"nativeTools":false})).unwrap();
         (config, worker)
     }
 
@@ -5365,7 +6917,7 @@ mod tests {
             json!({"action":"tool","tool":"wiki.read_pages","pages":[{"path":a},{"path":b}]}),
             json!({"action":"final","answer":"两页已核对。"}),
         ]);
-        let runtime = AgentRuntime::new("test", project.to_string_lossy(), None, Some(config), None, None);
+        let runtime = AgentRuntime::new("test", project.to_string_lossy(), None, Some(config), None);
         let response = runtime.run_once(AgentChatRequest {
             message: "核对两页，不修改。".into(), ..Default::default()
         }).await.unwrap();
@@ -5380,25 +6932,28 @@ mod tests {
         fs::remove_dir_all(project).unwrap();
     }
 
-    /// 批量读取仍按实际页数计费检索预算，不能通过多页工具放大原有二十次上限。
+    /// 批量读取仍按实际页数计费检索预算，不能通过多页工具放大检索上限。
     #[tokio::test]
     async fn batch_read_charges_each_page_against_retrieval_budget() {
         let project = temp_project("batch-read-budget");
         let path = "wiki/concepts/evidence.md";
         fs::write(project.join(path), "# 证据\n可读正文\n").unwrap();
+        // 每批 4 页 = 4 次检索；预算内最多完整执行 budget/4 批，随后整批被拒绝。
+        let budget = agent_retrieval_budget(AgentMode::Standard);
+        let affordable_batches = budget / 4;
         let batch = json!({"action":"tool","tool":"wiki.read_pages","pages":vec![json!({"path":path});4]});
-        let mut actions = vec![batch; 6];
+        let mut actions = vec![batch; affordable_batches + 1];
         actions.push(json!({"action":"final","answer":"使用已有证据收尾。"}));
         let (config, worker) = scripted_agent_model(actions);
-        let runtime = AgentRuntime::new("test", project.to_string_lossy(), None, Some(config), None, None);
+        let runtime = AgentRuntime::new("test", project.to_string_lossy(), None, Some(config), None);
         let response = runtime.run_once(AgentChatRequest {
             message: "核对页面证据。".into(), ..Default::default()
         }).await.unwrap();
         let prompts = worker.join().unwrap();
-        assert_eq!(prompts.len(), 7);
-        assert_eq!(response.tool_events.iter().filter(|event| event.tool == "wiki.read_pages" && event.status == "completed").count(), 5);
+        assert_eq!(prompts.len(), affordable_batches + 2);
+        assert_eq!(response.tool_events.iter().filter(|event| event.tool == "wiki.read_pages" && event.status == "completed").count(), affordable_batches);
         assert!(response.tool_events.iter().any(|event| event.tool == "wiki.read_pages" && event.status == "failed"));
-        assert!(prompts[6]["messages"][1]["content"].as_str().unwrap().contains("检索预算已用完"));
+        assert!(prompts[affordable_batches + 1]["messages"][1]["content"].as_str().unwrap().contains("检索预算已用完"));
         fs::remove_dir_all(project).unwrap();
     }
 
@@ -5433,7 +6988,7 @@ mod tests {
             json!({"action":"tool","tool":"wiki.read_page","path":path,"startLine":tail_line}),
             json!({"action":"final","answer":"尾部引用已更新并读回验证。"}),
         ]);
-        let runtime = AgentRuntime::new("test", project.to_string_lossy(), None, Some(config), None, None);
+        let runtime = AgentRuntime::new("test", project.to_string_lossy(), None, Some(config), None);
         let response = runtime.run_once(AgentChatRequest {
             message: "只把长页面尾部的旧引用改为新引用，保留其他全部内容。".into(),
             review_context: Some(serde_json::from_value(json!({"id":"tail-review","type":"conflict",
@@ -5465,7 +7020,7 @@ mod tests {
             json!({"action":"final","answer":"已核对已有证据。"}),
         ]);
         config.max_context_size = Some(8_000);
-        let runtime = AgentRuntime::new("test", project.to_string_lossy(), None, Some(config), None, None);
+        let runtime = AgentRuntime::new("test", project.to_string_lossy(), None, Some(config), None);
         runtime.run_once(AgentChatRequest { message: "本轮请求保留标记".into(), ..Default::default() }).await.unwrap();
         let prompts = worker.join().unwrap();
         for prompt in &prompts {
@@ -5481,77 +7036,72 @@ mod tests {
         fs::remove_dir_all(project).unwrap();
     }
 
-    /// 二十次检索后拒绝第二十一次读取，但已授权写入仍可继续完成。
+    /// 检索预算用尽后拒绝继续读取，但已授权写入仍可继续完成。
+    /// 文本协议每个迭代只执行一个动作，因此用每次计 4 次的批量读取来耗满预算，
+    /// 保证在迭代上限内触达检索边界。
     #[tokio::test]
-    async fn review_retrieval_budget_allows_write_and_rejects_twenty_first_read() {
-        for read_count in [5, 20] {
-            let project = temp_project("review-retrieval-budget");
-            // 使用不同页面避免重复检索保护提前结束，明确隔离检索次数这一边界。
-            let mut actions = Vec::new();
-            let requested_reads = if read_count == 20 { read_count + 1 } else { read_count };
-            for index in 0..requested_reads {
-                let path = format!("wiki/concepts/evidence-{index}.md");
-                fs::write(project.join(&path), format!("# 核查材料 {index}\n独立证据。"))
-                    .unwrap();
-                actions.push(json!({"action":"tool", "tool":"wiki.read_page", "path":path}));
+    async fn review_retrieval_budget_allows_write_and_rejects_over_budget_read() {
+        let project = temp_project("review-retrieval-budget");
+        let path = "wiki/concepts/evidence.md";
+        fs::write(project.join(path), "# 核查材料\n独立证据。").unwrap();
+        let budget = agent_retrieval_budget(AgentMode::Standard);
+        let affordable = budget / 4;
+        let read = json!({"action":"tool", "tool":"wiki.read_pages", "pages":vec![json!({"path":path});4]});
+        let mut actions = vec![read; affordable + 1];
+        let output_path = "wiki/concepts/merged.md";
+        actions.push(json!({"action":"tool", "tool":"wiki.write_page",
+            "path":output_path, "content":"# 已合并\n已核查并保存。"}));
+        actions.push(json!({"action":"final", "answer":"核查结束。"}));
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}/v1", server.server_addr());
+        let worker = std::thread::spawn(move || {
+            let mut prompts = Vec::new();
+            for action in actions {
+                let mut request = server.recv_timeout(std::time::Duration::from_secs(10))
+                    .unwrap().expect("Agent 应请求下一轮模型响应");
+                let mut body = String::new();
+                request.as_reader().read_to_string(&mut body).unwrap();
+                let payload: Value = serde_json::from_str(&body).unwrap();
+                // 只模拟模型响应；检索计数、工具权限、文件读写及强制收尾均走真实代码。
+                let forced_final = payload["messages"][0]["content"].as_str().unwrap()
+                    .contains("No tools are available now");
+                let action = if forced_final {
+                    json!({"action":"final", "answer":"达到检索上限。"})
+                } else {
+                    action
+                };
+                let done = action["action"] == "final";
+                request.respond(tiny_http::Response::from_string(json!({
+                    "choices":[{"message":{"role":"assistant", "content":action.to_string()},
+                        "finish_reason":"stop"}]
+                }).to_string()).with_header(tiny_http::Header::from_bytes(
+                    "Content-Type", "application/json").unwrap())).unwrap();
+                prompts.push(payload);
+                if done { break; }
             }
-            let output_path = "wiki/concepts/merged.md";
-            actions.push(json!({"action":"tool", "tool":"wiki.write_page",
-                "path":output_path, "content":"# 已合并\n已核查并保存。"}));
-            actions.push(json!({"action":"final", "answer":"核查结束。"}));
-            let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
-            let endpoint = format!("http://{}/v1", server.server_addr());
-            let worker = std::thread::spawn(move || {
-                let mut prompts = Vec::new();
-                for action in actions {
-                    let mut request = server.recv_timeout(std::time::Duration::from_secs(10))
-                        .unwrap().expect("Agent 应请求下一轮模型响应");
-                    let mut body = String::new();
-                    request.as_reader().read_to_string(&mut body).unwrap();
-                    let payload: Value = serde_json::from_str(&body).unwrap();
-                    // 只模拟模型响应；检索计数、工具权限、文件读写及强制收尾均走真实代码。
-                    let forced_final = payload["messages"][0]["content"].as_str().unwrap()
-                        .contains("No tools are available now");
-                    let action = if forced_final {
-                        json!({"action":"final", "answer":"达到检索上限。"})
-                    } else {
-                        action
-                    };
-                    let done = action["action"] == "final";
-                    request.respond(tiny_http::Response::from_string(json!({
-                        "choices":[{"message":{"role":"assistant", "content":action.to_string()},
-                            "finish_reason":"stop"}]
-                    }).to_string()).with_header(tiny_http::Header::from_bytes(
-                        "Content-Type", "application/json").unwrap())).unwrap();
-                    prompts.push(payload);
-                    if done { break; }
-                }
-                prompts
-            });
-            let config = serde_json::from_value(json!({"provider":"custom", "model":"test",
-                "customEndpoint":endpoint, "streamingEnabled":false})).unwrap();
-            let runtime = AgentRuntime::new("test", project.to_string_lossy(), None, Some(config), None, None);
-            let response = runtime.run_once(AgentChatRequest {
-                message: "已授权：核查证据后将内容合并到 wiki/concepts/merged.md。".into(),
-                mode: AgentMode::Standard,
-                review_context: Some(serde_json::from_value(json!({"id":"budget-review",
-                    "type":"conflict", "title":"合并核查", "description":"核查并保存合并结果。"})).unwrap()),
-                ..Default::default()
-            }).await.unwrap();
-            let prompts = worker.join().unwrap();
-            let completed_reads = response.tool_events.iter()
-                .filter(|event| event.tool == "wiki.read_page" && event.status == "completed").count();
-            assert_eq!(completed_reads, read_count, "应读取全部预算内页面，不能提前收尾或执行第二十一次检索");
-            assert_eq!(fs::read_to_string(project.join(output_path)).unwrap(), "# 已合并\n已核查并保存。");
-            assert_eq!(response.message, "核查结束。");
-            assert_eq!(prompts.len(), requested_reads + 2, "检索达到上限后仍可写入，再正常回复");
-            if read_count == 20 {
-                assert!(response.tool_events.iter().any(|event| event.status == "failed"
-                    && event.detail.as_deref().is_some_and(|text| text.contains("检索预算已用完"))));
-            }
+            prompts
+        });
+        let config = serde_json::from_value(json!({"provider":"custom", "model":"test",
+            "customEndpoint":endpoint, "streamingEnabled":false, "nativeTools":false})).unwrap();
+        let runtime = AgentRuntime::new("test", project.to_string_lossy(), None, Some(config), None);
+        let response = runtime.run_once(AgentChatRequest {
+            message: "已授权：核查证据后将内容合并到 wiki/concepts/merged.md。".into(),
+            mode: AgentMode::Standard,
+            review_context: Some(serde_json::from_value(json!({"id":"budget-review",
+                "type":"conflict", "title":"合并核查", "description":"核查并保存合并结果。"})).unwrap()),
+            ..Default::default()
+        }).await.unwrap();
+        let prompts = worker.join().unwrap();
+        let completed_reads = response.tool_events.iter()
+            .filter(|event| event.tool == "wiki.read_pages" && event.status == "completed").count();
+        assert_eq!(completed_reads, affordable, "预算内的批量读取应全部执行");
+        assert_eq!(fs::read_to_string(project.join(output_path)).unwrap(), "# 已合并\n已核查并保存。");
+        assert_eq!(response.message, "核查结束。");
+        assert_eq!(prompts.len(), affordable + 3, "检索达到上限后仍可写入，再正常回复");
+        assert!(response.tool_events.iter().any(|event| event.status == "failed"
+            && event.detail.as_deref().is_some_and(|text| text.contains("检索预算已用完"))));
 
-            fs::remove_dir_all(project).unwrap();
-        }
+        fs::remove_dir_all(project).unwrap();
     }
 
     /// 重复读取不能中断已授权的合并；修改后必须能重新读回最新内容并继续清理旧页。
@@ -5611,8 +7161,8 @@ mod tests {
             prompts
         });
         let config = serde_json::from_value(json!({"provider":"custom", "model":"test",
-            "customEndpoint":endpoint, "streamingEnabled":false})).unwrap();
-        let runtime = AgentRuntime::new("test", project.to_string_lossy(), None, Some(config), None, None);
+            "customEndpoint":endpoint, "streamingEnabled":false, "nativeTools":false})).unwrap();
+        let runtime = AgentRuntime::new("test", project.to_string_lossy(), None, Some(config), None);
         let response = runtime.run_once(AgentChatRequest {
             message: "执行合并：保留独有内容，更新反链，核对写入结果后删除旧页。".into(),
             review_context: Some(serde_json::from_value(json!({"id":"merge-review",
@@ -5864,7 +7414,6 @@ mod tests {
         let runtime = AgentRuntime::new(
             "project-1",
             project.to_string_lossy(),
-            None,
             None,
             None,
             None,
@@ -6146,7 +7695,7 @@ mod tests {
             tools: AgentToolOptions {
                 wiki: true,
                 web: false,
-                anytxt: false,
+                code: false,
             },
             ..AgentChatRequest::default()
         };
@@ -6156,9 +7705,19 @@ mod tests {
         assert!(require_tool_permission("web.search", &request, &policy)
             .unwrap_err()
             .contains("disabled"));
-        assert!(require_tool_permission("anytxt.search", &request, &policy)
+        // 源码核验关闭时，源码工具必须被拒绝，不能靠模型自行决定读取代码。
+        assert!(require_tool_permission("code.search", &request, &policy)
             .unwrap_err()
-            .contains("disabled"));
+            .contains("source verification is disabled"));
+        assert!(require_tool_permission("code.read", &request, &policy)
+            .unwrap_err()
+            .contains("source verification is disabled"));
+
+        let enabled = AgentChatRequest {
+            tools: AgentToolOptions { wiki: true, web: false, code: true },
+            ..AgentChatRequest::default()
+        };
+        assert!(require_tool_permission("code.search", &enabled, &policy).is_ok());
     }
 
     #[test]
@@ -6168,7 +7727,7 @@ mod tests {
             tools: AgentToolOptions {
                 wiki: true,
                 web: true,
-                anytxt: true,
+                code: false,
             },
             ..AgentChatRequest::default()
         };
@@ -6180,7 +7739,6 @@ mod tests {
             "wiki.read_page",
             "graph.search",
             "web.search",
-            "anytxt.search",
         ] {
             assert!(require_tool_permission(tool, &request, &policy)
                 .unwrap_err()
@@ -6508,7 +8066,6 @@ mod tests {
             None,
             None,
             None,
-            None,
         );
         let mut references = Vec::new();
         let mut events = Vec::new();
@@ -6547,7 +8104,6 @@ mod tests {
         let runtime = AgentRuntime::new(
             "project-1",
             project.to_string_lossy(),
-            None,
             None,
             None,
             None,
@@ -6651,7 +8207,7 @@ mod tests {
         let tools = AgentToolOptions {
             wiki: true,
             web: false,
-            anytxt: false,
+            code: false,
         };
         assert!(should_fallback_wiki_search(true, &tools, true));
         assert!(!should_fallback_wiki_search(false, &tools, true));
@@ -6661,7 +8217,7 @@ mod tests {
             &AgentToolOptions {
                 wiki: false,
                 web: false,
-                anytxt: false,
+                code: false,
             },
             true,
         ));

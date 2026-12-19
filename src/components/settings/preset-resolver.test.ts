@@ -148,15 +148,16 @@ describe("resolveConfig", () => {
       .toBeUndefined()
   })
 
-  it("选择预设时只读取当前通道明确启用的严格 Schema", () => {
+  it("严格 Schema 默认开启，保留当前预设的关闭设置，且不继承其他预设的关闭设置", () => {
     const preset: LlmPreset = { id: "gateway", label: "Gateway", provider: "custom" }
     expect(resolveConfig(
       preset,
       { apiMode: "openai_responses", strictJsonSchema: true },
       fallbackConfig(),
     )).toMatchObject({ apiMode: "openai_responses", strictJsonSchema: true })
-    expect(resolveConfig(preset, undefined, fallbackConfig({ strictJsonSchema: true })).strictJsonSchema)
-      .toBeUndefined()
+    expect(resolveConfig(preset, undefined, fallbackConfig({ strictJsonSchema: false })).strictJsonSchema).toBe(true)
+    expect(resolveConfig(preset, { strictJsonSchema: false }, fallbackConfig()).strictJsonSchema).toBe(false)
+    expect(resolveConfig({ ...preset, provider: "google" }, undefined, fallbackConfig()).strictJsonSchema).toBe(false)
   })
 
   it("carries Azure API version and model family overrides", () => {

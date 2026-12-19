@@ -2,6 +2,7 @@ import { DEFAULT_MAX_CTX } from "@/lib/context-budget"
 import type { LlmConfig } from "@/stores/wiki-store"
 import type { ProviderOverride } from "@/stores/wiki-store"
 import { AZURE_OPENAI_API_VERSION } from "@/lib/azure-openai"
+import { supportsStrictJsonSchema } from "@/lib/llm-providers"
 import type { LlmPreset } from "./llm-presets"
 
 /**
@@ -17,7 +18,7 @@ export function disabledLlmConfig(fallback: LlmConfig): LlmConfig {
     ...fallback,
     provider: "openai",
     apiKey: "",
-    strictJsonSchema: undefined,
+    strictJsonSchema: false,
   }
 }
 
@@ -55,7 +56,7 @@ export function resolveConfig(
   // the previous provider's disabled state. Missing means legacy/default on.
   const streamingEnabled = ov.streamingEnabled
   const streamingConfig = streamingEnabled === undefined ? {} : { streamingEnabled }
-  const schemaConfig = ov.strictJsonSchema === true ? { strictJsonSchema: true } : {}
+  const schemaConfig = { strictJsonSchema: supportsStrictJsonSchema({ provider: preset.provider, strictJsonSchema: ov.strictJsonSchema }) }
 
   if (preset.provider === "custom") {
     return {

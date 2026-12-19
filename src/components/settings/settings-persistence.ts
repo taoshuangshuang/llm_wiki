@@ -107,7 +107,11 @@ export async function saveSettingsSection(section: ParameterSection, draft: Sett
       useChatStore.getState().setMaxHistoryMessages(draft.maxHistoryMessages)
       return
     case "general": {
-      const config = { autostart: draft.autostart, closeBehavior: draft.closeBehavior }
+      const config = {
+        autostart: draft.autostart,
+        closeBehavior: draft.closeBehavior,
+        detailedIngestLogs: draft.detailedIngestLogs,
+      }
       await storage.saveGeneralConfig(config)
       state.setGeneralConfig(config)
       if (config.autostart) await enable()

@@ -16,7 +16,7 @@ export type ChatAgentEventStage =
   | "searching_wiki"
   | "searching_graph"
   | "searching_web"
-  | "searching_anytxt"
+  | "searching_code"
   | "reading_context"
   | "writing"
 
@@ -39,7 +39,8 @@ export type ChatAgentToolName =
   | "wiki_search"
   | "graph_search"
   | "web_search"
-  | "anytxt_search"
+  | "code_search"
+  | "code_read"
   | "shell_exec"
   | "unknown_tool"
 

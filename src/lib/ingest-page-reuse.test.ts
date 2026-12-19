@@ -25,6 +25,7 @@ it.each([128_000, 524_288, 1_000_000])("上下文 %i 的核对输出随实际输
     await selectIngestPageTarget(config, incoming, pages, "核对主题")
     const call = vi.mocked(streamChat).mock.lastCall!
     const inputChars = call[1].reduce((sum, message) => sum + String(message.content).length, 0)
+      + (call[4]?.structuredOutput?.promptSuffix?.length ?? 0)
     const tokens = call[4]!.max_tokens!
     expect(tokens).toBe(Math.min(65_536, Math.floor((maxContextSize - inputChars - 1024) / 4)))
     expect(tokens).toBeLessThanOrEqual(previous)

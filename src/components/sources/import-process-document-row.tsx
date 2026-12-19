@@ -1,12 +1,12 @@
 import { useState, type ReactNode } from "react"
 import { ChevronRight } from "lucide-react"
-import type { IngestRun } from "@/lib/ingest-run"
+import type { IngestRunSummary } from "@/lib/ingest-history-summary"
 import { Button } from "@/components/ui/button"
-import { generationStatus, matchingWriteStatus, IMPORT_ROW_GRID } from "./import-process-run-row"
+import { countFailedContentRepairs, generationStatus, matchingWriteStatus, IMPORT_ROW_GRID, StatusBadge } from "./import-process-run-row"
 
 /** 父行只聚合真实子块状态；折叠状态属于组件，轮询不会覆盖人工选择。 */
 export function ImportProcessDocumentRow({ runs, status, pendingCount, children, onContinue, onCancel, onArchive, onExport, busy, active, feedback }: {
-  runs: IngestRun[]
+  runs: IngestRunSummary[]
   status: string
   pendingCount: number
   children: ReactNode
@@ -22,6 +22,7 @@ export function ImportProcessDocumentRow({ runs, status, pendingCount, children,
   const first = runs[0]
   const pages = new Set(runs.flatMap((run) => Object.keys(run.pages)))
   const complete = runs.filter((run) => run.reviewStatus === "complete").length
+  const failedRepairs = runs.reduce((total, run) => total + countFailedContentRepairs(run), 0)
   const failures = runs.filter((run) => ["partial", "failed", "cancelled", "recovery-required"].includes(run.writeStatus) || ["partial", "incomplete", "cancelled"].includes(run.reviewStatus)).length
   const total = first.chunk?.total ?? runs.length
   const generation = runs.map(generationStatus)
@@ -54,6 +55,7 @@ export function ImportProcessDocumentRow({ runs, status, pendingCount, children,
         <div className="min-w-0 text-xs leading-5 text-muted-foreground @min-[44rem]/import-list:row-start-1 @min-[44rem]/import-list:col-start-4">
           <p className="@min-[44rem]/import-list:sr-only">后置审阅</p>
           {stageSummary(reviews, ["partial", "incomplete", "cancelled"])}
+          {failedRepairs > 0 && <div className="mt-0.5"><StatusBadge label={`${failedRepairs} 次补录失败`} tone="warning" /></div>}
         </div>
         <div className="min-w-0 text-xs leading-5 text-muted-foreground @min-[44rem]/import-list:row-start-1 @min-[44rem]/import-list:col-start-5">
           <p className="@min-[44rem]/import-list:sr-only">人工待办</p>

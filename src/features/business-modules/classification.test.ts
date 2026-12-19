@@ -1,11 +1,11 @@
 import { beforeEach, describe, expect, it, vi } from "vitest"
-import { fileExists, readFile, writeFile } from "@/commands/fs"
+import { fileExists, readFile, compareAndWriteFile } from "@/commands/fs"
 import { streamChat } from "@/lib/llm-client"
 import { parseFrontmatter } from "@/lib/frontmatter"
 import type { LlmConfig } from "@/stores/wiki-store"
 import { createModuleTagWriter, refreshCachedModuleTags } from "./classification"
 
-vi.mock("@/commands/fs", () => ({ readFile: vi.fn(), writeFile: vi.fn(), fileExists: vi.fn(async () => true) }))
+vi.mock("@/commands/fs", () => ({ readFile: vi.fn(), compareAndWriteFile: vi.fn(), fileExists: vi.fn(async () => true) }))
 vi.mock("@/lib/llm-client", () => ({ streamChat: vi.fn() }))
 const schema = '## Business Modules\n```json\n{"version":1,"modules":[{"id":"query","name":"查询","description":"查询知识"}]}\n```'
 const config = { provider: "openai", model: "test" } as LlmConfig
@@ -15,7 +15,7 @@ beforeEach(() => {
   vi.clearAllMocks()
   vi.mocked(fileExists).mockImplementation(async (path) => !path.endsWith("/business-modules.md") && !path.endsWith("/page-rules.md"))
   vi.mocked(readFile).mockResolvedValue(schema)
-  vi.mocked(writeFile).mockResolvedValue(undefined)
+  vi.mocked(compareAndWriteFile).mockResolvedValue(undefined)
   vi.mocked(streamChat).mockImplementation(async (_config, _messages, callbacks) => {
     callbacks.onToken('{"moduleIds":["query"]}')
     callbacks.onDone()
@@ -23,13 +23,21 @@ beforeEach(() => {
 })
 
 describe("最终写入前的模块分类", () => {
+  it("分类请求明确下钻、父级回退与页面类型边界", async () => {
+    await (await createModuleTagWriter("/p", config))(content)
+    const system = String(vi.mocked(streamChat).mock.calls[0][1][0].content)
+    expect(system).toContain("逐层检查")
+    expect(system).toContain("所有子模块都无法承载")
+    expect(system).toContain("页面类型")
+    expect(system).toContain("不得同时选择同一路径上的父模块和子模块")
+  })
   it("独立字典优先于旧 schema，分类输入不带页面写作规范", async () => {
     vi.mocked(fileExists).mockResolvedValue(true)
     vi.mocked(readFile).mockImplementation(async (path) => path.endsWith("business-modules.md")
       ? schema : "## Frontmatter\nUNRELATED_PAGE_RULE")
     const result = await (await createModuleTagWriter("/p", config))(content)
     expect(parseFrontmatter(result.content).frontmatter?.tags).toContain("module/query")
-    expect(vi.mocked(streamChat).mock.calls[0][4]?.structuredOutput).toBeUndefined()
+    expect(vi.mocked(streamChat).mock.calls[0][4]?.structuredOutput?.name).toBe("module_classification")
     expect(readFile).not.toHaveBeenCalledWith("/p/schema.md")
     expect(vi.mocked(streamChat).mock.calls[0][1][0].content).not.toContain("UNRELATED_PAGE_RULE")
   })
@@ -107,7 +115,7 @@ describe("最终写入前的模块分类", () => {
     vi.mocked(streamChat).mockImplementation(async () => { controller.abort() })
     const classify = await createModuleTagWriter("/p", config, controller.signal)
     await expect(classify(content)).rejects.toThrow()
-    expect(writeFile).not.toHaveBeenCalled()
+    expect(compareAndWriteFile).not.toHaveBeenCalled()
   })
   it("网络失败时保留正文，进入未分类并提供告警", async () => {
     vi.mocked(streamChat).mockRejectedValue(new Error("network unavailable"))
@@ -122,12 +130,18 @@ describe("最终写入前的模块分类", () => {
     expect(readFile).toHaveBeenCalledTimes(1)
     expect(streamChat).not.toHaveBeenCalled()
   })
-  it("缓存命中也重新分类最终页面，跳过系统索引且只写入合法项目路径", async () => {
+  it("缓存命中保留有效模块，既不调用模型也不提交维护", async () => {
+    vi.mocked(readFile).mockImplementation(async path => path.endsWith("schema.md") ? schema : content.replace("module/old", "module/query"))
+    expect(await refreshCachedModuleTags("/p", ["wiki/concepts/a.md"], config)).toEqual({ updated: 0, warnings: [] })
+    expect(streamChat).not.toHaveBeenCalled()
+    expect(compareAndWriteFile).not.toHaveBeenCalled()
+  })
+  it("缓存命中补齐失效分类，跳过系统索引且只写入合法项目路径", async () => {
     vi.mocked(readFile).mockImplementation(async (path) => path.endsWith("schema.md") ? schema : content)
     const result = await refreshCachedModuleTags("/p", ["wiki/concepts/a.md", "wiki/index.md", "wiki/../outside.md"], config)
     expect(result.updated).toBe(1)
-    expect(writeFile).toHaveBeenCalledTimes(1)
-    expect(vi.mocked(writeFile).mock.calls[0][0]).toBe("/p/wiki/concepts/a.md")
-    expect(vi.mocked(writeFile).mock.calls[0][1]).not.toContain("module/old")
+    expect(compareAndWriteFile).toHaveBeenCalledTimes(1)
+    expect(vi.mocked(compareAndWriteFile).mock.calls[0][1]).toBe("wiki/concepts/a.md")
+    expect(vi.mocked(compareAndWriteFile).mock.calls[0][3]).not.toContain("module/old")
   })
 })

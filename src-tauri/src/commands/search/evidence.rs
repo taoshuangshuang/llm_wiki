@@ -23,7 +23,7 @@ fn read_config(path: &Path) -> Result<BTreeMap<String, bool>, String> {
 }
 
 fn global_channels() -> Result<BTreeMap<String, bool>, String> {
-    let mut channels = BTreeMap::from([("title".into(), true), ("vector".into(), true), ("keyword".into(), true), ("indexPage".into(), true), ("graph".into(), false)]);
+    let mut channels = BTreeMap::from([("title".into(), true), ("vector".into(), false), ("keyword".into(), true), ("indexPage".into(), true), ("graph".into(), false)]);
     if let Some(directory) = GLOBAL_CONFIG_DIRECTORY.get() { channels.extend(read_config(&directory.join("retrieval-defaults.json"))?); }
     Ok(channels)
 }
@@ -762,6 +762,17 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
+    fn vector_fixture() -> (std::path::PathBuf, Request) {
+        let (root, request) = fixture();
+        fs::write(root.join(".llm-wiki/retrieval.json"), r#"{"vector":true}"#).unwrap();
+        (root, request)
+    }
+
+    #[test]
+    fn vector_is_disabled_by_default() {
+        assert!(!global_channels().unwrap()["vector"]);
+    }
+
     fn fixture() -> (std::path::PathBuf, Request) {
         let root = std::env::temp_dir().join(format!("evidence-retrieval-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(root.join("wiki/concepts")).unwrap();
@@ -864,6 +875,7 @@ mod tests {
                 serde_json::from_value(args["queries"].clone()).map_err(|error| error.to_string())?,
                 serde_json::from_value(args["paths"].clone()).map_err(|error| error.to_string())?,
                 args["timeoutMs"].as_u64(),
+                serde_json::from_value(args.get("options").cloned().unwrap_or(Value::Null)).ok(),
             ).await?)),
             "verify_code_evidence" => Ok(json!(crate::commands::code_evidence::verify_code_evidence(
                 string("projectPath"),
@@ -1001,7 +1013,7 @@ mod tests {
     #[tokio::test]
     async fn navigation_index_vectors_do_not_become_evidence_or_warnings() {
         for index_quote in ["# Index", "已删除的目录旧正文"] {
-            let (root, mut request) = fixture();
+            let (root, mut request) = vector_fixture();
             for (path, text) in [("wiki/index.md", index_quote), ("wiki/concepts/cache-0.md", "缓存策略 Cache 的事实 0。")] {
                 vectorstore::vector_upsert_chunks(root.to_string_lossy().into_owned(), vector_page_id(path).unwrap(), vec![vectorstore::ChunkUpsertInput {
                     chunk_index: 0, chunk_text: text.into(), heading_path: String::new(), embedding: vec![1.0, 0.0],
@@ -1118,7 +1130,7 @@ mod tests {
 
     #[tokio::test]
     async fn code_fragment_context_preserves_raw_evidence_and_obeys_budget() {
-        let (root, mut request) = fixture();
+        let (root, mut request) = vector_fixture();
         let path = "wiki/concepts/cache-0.md";
         let body = "# Cache\n```text\nname|type|tenant\nA|Integer|0\nB|String|0\n```\n";
         let quote = "B|String|0";
@@ -1146,7 +1158,7 @@ mod tests {
 
     #[tokio::test]
     async fn stale_vector_quote_is_not_rebranded_as_current_evidence() {
-        let (root, mut request) = fixture();
+        let (root, mut request) = vector_fixture();
         let path = "wiki/concepts/cache-0.md";
         vectorstore::vector_upsert_chunks(root.to_string_lossy().into_owned(), vector_page_id(path).unwrap(), vec![vectorstore::ChunkUpsertInput {
             chunk_index: 0, chunk_text: "旧版已经删除的 Cache 事实".into(), heading_path: String::new(), embedding: vec![1.0, 0.0],
@@ -1164,7 +1176,7 @@ mod tests {
 
     #[tokio::test]
     async fn vector_chunks_keep_independent_facts_but_cannot_cast_repeated_page_votes() {
-        let (root, mut request) = fixture();
+        let (root, mut request) = vector_fixture();
         let path = "wiki/concepts/cache-0.md";
         let body = "# Cache\n\nCache fact one.\n\nCache fact two.";
         fs::write(root.join(path), body).unwrap();

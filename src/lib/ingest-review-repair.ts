@@ -1,3 +1,4 @@
+import { listIngestRunSummaries } from "./ingest-history-summary"
 /** 持久化的一轮自动修复、定向复查及历史候选兼容恢复。 */
 import { readFile } from "@/commands/fs"
 import { loadIngestRun, updateIngestRun } from "./ingest-run"
@@ -7,9 +8,10 @@ import { normalizeReviewItems, useReviewStore, type ReviewItem } from "@/stores/
 import { useWikiStore, type LlmConfig } from "@/stores/wiki-store"
 import { embedPage } from "./embedding"
 import { extractPageTitle } from "./frontmatter"
-import { contentRevision, listIngestRuns, readIngestRunSource, type IngestRepairAttempt } from "./ingest-run"
-import { REPAIR_RULES, VERIFY_RULES, normalizeStructure, repairRequest } from "./review-checks/repair"
+import { contentRevision, readIngestRunSource, type IngestRepairAttempt } from "./ingest-run"
+import { normalizeStructure, repairRequest } from "./review-checks/repair"
 import { inspectStructure } from "./review-checks/format"
+import { missingNewWikiMedia } from "./ingest-sanitize"
 import { parseSources } from "./sources-merge"
 import { withProjectLock } from "./project-mutex"
 import { loadReviewItems } from "./persist"
@@ -43,6 +45,7 @@ export async function recoverReviewRepair(projectPath: string, runId: string): P
 
 /** 标题与分段编号不参与问题身份，覆盖问题以来源事实标识，其他问题以逐字证据标识。 */
 export async function repairIssueKey(item: ReviewItem): Promise<string> {
+  if (item.subtype === "缺失知识关联" || item.subtype === "知识边界补充") return contentRevision(JSON.stringify([item.subtype, item.affectedPages]))
   const evidence = (item.evidence ?? []).filter((entry) => item.type !== "coverage" || ["source", "before"].includes(entry.snapshot?.side ?? ""))
   return contentRevision(JSON.stringify({ type: item.type, pages: item.type === "suggestion" ? [] : [...item.affectedPages ?? []].sort(),
     facts: item.type === "structure" ? [item.description] : evidence.map((entry) => [item.type === "suggestion" ? "" : entry.path, entry.text.replace(/\s+/g, "")]).sort() }))
@@ -131,10 +134,12 @@ async function verifyRepairCandidate(projectPath: string, runId: string, attempt
     const targets = (text: string) => [...text.matchAll(/(?<!!)\[\[([^\]|#]+)(?:[^\]]*)\]\]/g)].map((match) => match[1].trim().replace(/\.md$/, ""))
     const beforeTargets = new Set(targets(page.before))
     for (const target of targets(page.proposed)) if (!beforeTargets.has(target) && !available.has(target)) throw new Error(`修复引入无效引用：${path} -> ${target}`)
+    const missingImages = await missingNewWikiMedia(projectPath, page.before, page.proposed)
+    if (missingImages.size) throw new Error(`修复引入不存在的图片：${path} -> ${[...missingImages].join(", ")}`)
     const issues = inspectStructure(path, page.proposed, schema)
     if (issues.length) throw new Error(issues.map((entry) => `${path}：${entry.description}`).join("；"))
   }
-  const result = await repairRequest(config, VERIFY_RULES, { stage: attempt.stage, issues: attempt.issues, pages: attempt.pages, source: await readIngestRunSource(projectPath, runId), beforePages: Object.fromEntries(Object.values((await loadIngestRun(projectPath, runId)).pages).filter((page) => page.before !== null).map((page) => [page.path, page.before])) }, signal) as { passed?: boolean; reason?: string }
+  const result = await repairRequest(config, "verify", { stage: attempt.stage, issues: attempt.issues, pages: attempt.pages, source: await readIngestRunSource(projectPath, runId), beforePages: Object.fromEntries(Object.values((await loadIngestRun(projectPath, runId)).pages).filter((page) => page.before !== null).map((page) => [page.path, page.before])) }, signal) as { passed?: boolean; reason?: string }
   if (typeof result.reason !== "string" || !result.reason.trim() || result.passed !== true) throw new Error(result.reason || "修复复查未通过或协议无效")
   return result.reason
 }
@@ -173,8 +178,11 @@ export async function repairReviewIssues(projectPath: string, runId: string, sta
   const conflictedPaths = new Set(items.filter((item) => item.type === "contradiction" || item.type === "confirm").flatMap((item) => item.affectedPages ?? []))
   items = items.filter((item) => item.type !== "duplicate" || !item.affectedPages?.some((path) => conflictedPaths.has(path)))
   const run = await loadIngestRun(projectPath, runId)
-  const previous = (await listIngestRuns(projectPath)).filter((entry) => entry.sourceIdentity === run.sourceIdentity && entry.sourceRevision === run.sourceRevision)
-  const attempts = previous.flatMap((entry) => entry.repairAttempts ?? [])
+  const previous = await listIngestRunSummaries(projectPath, { sourceIdentity: run.sourceIdentity, sourceRevision: run.sourceRevision })
+  const attempts: IngestRepairAttempt[] = []
+  for (const entry of previous) {
+    if (entry.repairAttempts?.length) attempts.push(...(await loadIngestRun(projectPath, entry.runId)).repairAttempts ?? [])
+  }
   const local = useWikiStore.getState().project?.path === projectPath ? useReviewStore.getState().items : []
   const manual = normalizeReviewItems([...await loadReviewItems(projectPath), ...local])
   const manualKeys = new Map(await Promise.all(manual.filter((entry) => entry.resolved || entry.hidden || entry.dismissed).map(async (entry) => [await repairIssueKey(entry), entry] as const)))
@@ -214,7 +222,7 @@ export async function repairReviewIssues(projectPath: string, runId: string, sta
     const beforePages = Object.fromEntries(Object.values(run.pages).filter((page) => page.before !== null).map((page) => [page.path, page.before]))
     const normalized = Object.entries(pages).map(([path, content]) => ({ path, content: normalizeStructure(content) }))
     const deterministic = stage === "format" && normalized.every((entry) => !inspectStructure(entry.path, entry.content, schema).length)
-    const plan = deterministic ? { reason: "程序规范化来源和相关链接列表，保留正文", changes: normalized } : await repairRequest(config, REPAIR_RULES, { stage, issues: fresh, pages, beforePages, source: await readIngestRunSource(projectPath, runId), schema }, signal) as { reason?: string; changes?: { path: string; content: string }[] }
+    const plan = deterministic ? { reason: "程序规范化来源和相关链接列表，保留正文", changes: normalized } : await repairRequest(config, "generate", { stage, issues: fresh, pages, beforePages, source: await readIngestRunSource(projectPath, runId), schema }, signal) as { reason?: string; changes?: { path: string; content: string }[] }
     if (typeof plan.reason !== "string" || !plan.reason.trim() || !Array.isArray(plan.changes) || !plan.changes.length) throw new Error(plan.reason || "未生成有效修复方案")
     for (const change of plan.changes) {
       if (!Object.prototype.hasOwnProperty.call(pages, change.path) || typeof change.content !== "string" || !change.content.trim() || attempt.pages[change.path]) throw new Error("修复方案含无效、重复或未授权路径")

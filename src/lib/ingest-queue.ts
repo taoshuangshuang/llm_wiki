@@ -1037,12 +1037,14 @@ async function runTask(
   }
 
   const processLog = new IngestProcessLog(projectPath, fullSourcePath, crypto.randomUUID(), "queue")
+  if (processLog.detailed) console.log(`[Ingest Queue] Processing: ${task.sourcePath}`)
+  const attemptStarted = Date.now()
   let sourceSkip: import("./ingest-source-content").IngestSourceSkip | undefined
   let terminalStatus: IngestTask["status"] | "skipped" | undefined
   try {
     const config = getTaskLlmConfig("ingest")
     processLog.registerSecrets(config)
-    processLog.record("queue-attempt-start", { task })
+    processLog.record("queue-attempt-start", { task, status: task.status, retryCount: task.retryCount })
     const writtenFiles = await autoIngest(
       projectPath,
       fullSourcePath,
@@ -1083,7 +1085,7 @@ async function runTask(
     await saveQueue(projectPath)
     terminalStatus = "done"
     processLog.record("queue-completed", { writtenFiles })
-    console.log(`[Ingest Queue] Done: ${task.sourcePath}`)
+    if (processLog.detailed) console.log(`[Ingest Queue] Done: ${task.sourcePath}`)
   } catch (err) {
     processLog.record("queue-attempt-error", { error: err, aborted: run.controller.signal.aborted })
     if (currentProjectId !== projectId || run.epoch !== queueEpoch) return
@@ -1144,7 +1146,10 @@ async function runTask(
   } finally {
     const retained = run.epoch === queueEpoch ? queue.find((entry) => entry.id === task.id) : undefined
     const status = terminalStatus ?? retained?.status ?? "cancelled"
-    processLog.record("queue-attempt-finish", { task: { ...task, status }, retainedInQueue: Boolean(retained), writtenFiles: run.writtenFiles, aborted: run.controller.signal.aborted })
+    processLog.record("queue-attempt-finish", {
+      task: { ...task, status }, status, retryCount: task.retryCount, elapsedMs: Date.now() - attemptStarted,
+      retainedInQueue: Boolean(retained), writtenFiles: run.writtenFiles, aborted: run.controller.signal.aborted,
+    })
     if (activeRuns.get(task.id) === run) activeRuns.delete(task.id)
     if (currentProjectId === projectId && run.epoch === queueEpoch && !paused) processNext(projectId)
   }
@@ -1190,7 +1195,6 @@ async function startTask(projectId: string, task: IngestTask): Promise<boolean> 
     return false
   }
 
-  console.log(`[Ingest Queue] Processing: ${task.sourcePath} (${queue.filter((candidate) => candidate.projectId === projectId && candidate.status === "pending").length} remaining)`)
   const guardedCommit: IngestCommitRunner = async (operation) => {
     run.controller.signal.throwIfAborted()
     run.commitActive = true

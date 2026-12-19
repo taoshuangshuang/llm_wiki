@@ -64,6 +64,19 @@ describe("入库后的全库引用维护", () => {
     expect(await readFileRaw(`${project.path}/${history}`)).toBe(before)
   })
 
+  it("修正已登记草稿名的年份括号变体，保留实际存在的同名变体及未知原始文件名", async () => {
+    const before = markdown("历史", "[[特征设计（202508）#保留章节]] [[特征原始资料202508]] [[其他设计(202508)]]", '["特征设计（202508）", "其他设计(202508)"]')
+    await writeFileRaw(`${project.path}/${history}`, before)
+    await writeFileRaw(`${project.path}/wiki/concepts/其他设计（202508）.md`, markdown("其他设计(202508)", "独立内容。"))
+    const redirects = new Map([["特征设计202508", target], ["其他设计202508", target]])
+
+    await maintainWikiReferences(project.path, [target, history], redirects)
+
+    const after = await readFileRaw(`${project.path}/${history}`)
+    expect(after).toContain("[[B#保留章节]] [[特征原始资料202508]]")
+    expect(after).toContain('related: ["B", "其他设计（202508）"]')
+  })
+
   it("重定向链遇到仍存在的 B 即停止，不因部分内容归并而跨到 C", async () => {
     const c = "wiki/concepts/C.md"
     await writeFileRaw(`${project.path}/${c}`, markdown("C", "另一部分内容。"))

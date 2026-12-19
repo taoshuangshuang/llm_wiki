@@ -67,6 +67,9 @@ export function LintView() {
 
   // Dynamic type config based on i18n
   const typeConfig = useMemo(() => ({
+    isolated: { icon: Unlink, label: t("lint.typeLabels.isolated") },
+    relation: { icon: Link, label: t("lint.typeLabels.relation") },
+    boundary: { icon: BrainCircuit, label: t("lint.typeLabels.boundary") },
     orphan: { icon: Unlink, label: t("lint.typeLabels.orphan") },
     "broken-link": { icon: Link2Off, label: t("lint.typeLabels.broken-link") },
     "no-outlinks": { icon: ArrowUpRight, label: t("lint.typeLabels.no-outlinks") },
@@ -542,7 +545,7 @@ function LintCard({
   typeConfig: Record<string, { icon: typeof AlertTriangle; label: string }>
   t: (key: string, opts?: Record<string, unknown>) => string
 }) {
-  const config = typeConfig[item.type] ?? typeConfig.semantic
+  const config = typeConfig[item.isolated ? "isolated" : item.type] ?? typeConfig.semantic
   const Icon = config.icon
 
   return (
@@ -566,7 +569,13 @@ function LintCard({
         </div>
       </div>
 
-      <p className="mb-2 text-xs text-muted-foreground">{item.detail}</p>
+      <p className="mb-2 whitespace-pre-wrap text-xs text-muted-foreground">{item.detail}</p>
+      {(item.type === "relation" || item.type === "boundary") && item.reviewItem?.evidence?.map((entry) => (
+        <blockquote key={entry.path} className="mb-2 break-words border-l-2 pl-2 text-xs">
+          <div className="text-muted-foreground">{entry.path} · L{entry.startLine}</div>
+          {entry.text}
+        </blockquote>
+      ))}
       {item.reviewItem?.codeAnalysis && <CodeAnalysisDetails analysis={item.reviewItem.codeAnalysis} />}
 
       {(item.suggestedTarget || item.suggestedSource) && (

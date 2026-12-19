@@ -57,6 +57,8 @@ export interface KnowledgeCheckOptions {
   signal?: AbortSignal
   /** 调用方补充项目用途、检索覆盖范围等信息，不代替正文证据。 */
   context?: Record<string, unknown>
+  relationCheck?: boolean
+  onRelationSkipped?: () => void
   task?: string
   checkId?: string
   processLog?: ReviewCheckLog

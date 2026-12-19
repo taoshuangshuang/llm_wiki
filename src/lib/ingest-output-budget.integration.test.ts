@@ -75,6 +75,9 @@ it.each([128_000, 524_288])("上下文 %i 的分析、生成、核对、合并�
   ])
   for (const [, messages, , , overrides] of calls) {
     const inputChars = messages.reduce((sum, message) => sum + String(message.content).length, 0)
+      + (overrides?.structuredOutput?.promptSuffix?.length ?? 0)
+      // 合并请求的编号枚举随正文行数增长，须预留实际 Schema 的空间。
+      + (overrides?.structuredOutput?.name === "page_merge" ? JSON.stringify(overrides.structuredOutput.schema).length : 0)
     const limit = 65_536
     expect(overrides?.max_tokens).toBe(Math.min(limit, Math.floor((maxContextSize - inputChars - 1024) / 4)))
     expect(overrides?.max_tokens).toBeLessThanOrEqual(65_536)

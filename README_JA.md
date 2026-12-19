@@ -256,7 +256,7 @@ LLM Wiki は、手元の文書を整理された相互リンク付きの知識�
 
 元の設計にはありません。チャットはブラウザ内だけの TypeScript ループではなく、Rust バックエンドの Agent runtime で実行されます。
 
-- **ツール実行型 Agent** — Wiki 検索、Source 検索、Graph 検索、Web 検索、AnyTXT、workspace ファイルツール、承認済み shell コマンド、Skill ファイル読み取りを選択可能
+- **ツール実行型 Agent** — Wiki 検索、Source 検索、Graph 検索、Web 検索、任意の読み取り専用ソースコード検証、workspace ファイルツール、承認済み shell コマンド、Skill ファイル読み取りを選択可能
 - **Skill 管理** — プロジェクト単位・ユーザー単位の Skill フォルダをスキャンし、有効／無効を切り替え、会話ごとに `/skill` 補完で Skill を選択
 - **生成 workspace 出力** — Agent ツールが作成したファイルは `agent-workspace/` 配下に保存され、生成物として表示・プレビュー・フォルダオープンできます
 - **ユーザー入力フォーム** — Skill は単一選択、複数選択、自由入力などの構造化入力を要求でき、Skill ごとの専用 UI をハードコードする必要はありません
@@ -454,7 +454,7 @@ LLM Wiki は組み込みのローカル HTTP API（`http://127.0.0.1:19828` で�
 - `GET /api/v1/projects` — プロジェクト一覧
 - `GET /api/v1/projects/{id}/files` / `files/content` — ファイルツリーと本文の取得
 - `POST /api/v1/projects/{id}/search` — **ハイブリッド検索**（キーワード + ベクトル）。`mode`、`tokenHits`、`vectorHits` を返し、各結果に `vectorScore` を付与
-- `POST /api/v1/projects/{id}/chat` — 非ストリーミングの Rust バックエンド Agent chat エンドポイント。assistant message、references、usage、tool events を返し、Wiki / Source / Web / AnyTXT 検索に対応します。`mode: "deep"` では証拠収集範囲を広げます
+- `POST /api/v1/projects/{id}/chat` — 非ストリーミングの Rust バックエンド Agent chat エンドポイント。assistant message、references、usage、tool events を返し、Wiki / Source / Web 検索と任意のソースコード検証に対応します。`mode: "deep"` では証拠収集範囲を広げます
 - `GET /api/v1/projects/{id}/graph` — wikilinks の知識グラフ
 - `POST /api/v1/projects/{id}/sources/rescan` — バックエンドの再スキャンをトリガー
 - `POST /api/v1/projects/{id}/pages/embed` — 外部で作成・更新された単一の `wiki/*.md` ページを、ベクトル DB 全体を再構築せずにインデックス化

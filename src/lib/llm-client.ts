@@ -1,9 +1,10 @@
 import type { LlmConfig } from "@/stores/wiki-store"
 import { isAzureOpenAiEndpoint } from "@/lib/azure-openai"
-import { getProviderConfig, type RequestOverrides } from "./llm-providers"
+import { getProviderConfig, supportsStrictJsonSchema, type ChatMessage, type RequestOverrides } from "./llm-providers"
 import { getHttpFetch, isFetchNetworkError } from "./tauri-fetch"
 import { countReasoningCharsInLine, extractReasoningTextFromLine } from "./reasoning-detector"
 import { beginLlmObservation, type LlmObservation } from "./llm-observer"
+import { isStructuredOutputUnsupported, StructuredOutputUnsupportedError } from "./llm-json"
 
 export type { ChatMessage, ContentBlock, RequestOverrides } from "./llm-providers"
 export { isFetchNetworkError } from "./tauri-fetch"
@@ -123,14 +124,23 @@ function parseLines(
   return [lines, remaining]
 }
 
-interface EndpointErrorEnvelope {
-  error?: {
-    code?: string | number
-    message?: string
-  } | string
+interface EndpointErrorDetail {
+  code?: string | number
+  type?: string
+  message?: string
+  param?: string
 }
 
-function parseEndpointErrorEnvelope(record: string): Error | null {
+interface EndpointErrorEnvelope {
+  error?: EndpointErrorDetail | string
+}
+
+interface StreamEndpointError {
+  error: Error
+  detail?: EndpointErrorDetail
+}
+
+function parseEndpointErrorEnvelope(record: string): StreamEndpointError | null {
   const payload = record.startsWith("data:")
     ? record.slice(5).trim()
     : record
@@ -140,13 +150,14 @@ function parseEndpointErrorEnvelope(record: string): Error | null {
   try {
     const parsed = JSON.parse(payload) as EndpointErrorEnvelope & {
       type?: string
-      response?: { error?: { message?: string } | null }
+      response?: { error?: EndpointErrorDetail | null }
     }
     if (parsed.type === "response.failed") {
-      return new Error(parsed.response?.error?.message ?? "OpenAI Responses request failed")
+      const detail = parsed.response?.error ?? undefined
+      return { error: new Error(detail?.message ?? "OpenAI Responses request failed"), detail }
     }
     if (parsed.type === "response.refusal.delta" || parsed.type === "response.refusal.done") {
-      return new Error("OpenAI Responses request was refused")
+      return { error: new Error("OpenAI Responses request was refused") }
     }
     const message = typeof parsed.error === "string"
       ? parsed.error
@@ -156,7 +167,8 @@ function parseEndpointErrorEnvelope(record: string): Error | null {
     const code = typeof parsed.error === "object" && parsed.error?.code !== undefined
       ? ` ${parsed.error.code}`
       : ""
-    return new Error(`LLM endpoint error${code}: ${message}`)
+    const detail = typeof parsed.error === "object" ? parsed.error : undefined
+    return { error: new Error(`LLM endpoint error${code}: ${message}`), detail }
   } catch {
     return null
   }
@@ -253,7 +265,21 @@ export async function streamChat(
   }
 }
 
-/** 供应商传输保持原有行为；诊断只观测真实请求和回调，不改变输入输出。 */
+interface RequestOutcome {
+  retryTransport: boolean
+  schemaRejection?: string
+}
+
+function withStructuredOutputPrompt(config: LlmConfig, messages: ChatMessage[], overrides?: RequestOverrides) {
+  const suffix = overrides?.structuredOutput?.promptSuffix
+  if (!suffix || !supportsStrictJsonSchema(config)) return messages
+  const systemIndex = messages.findIndex((message) => message.role === "system" && typeof message.content === "string")
+  const index = systemIndex === -1
+    ? messages.findIndex((message) => message.role === "user" && typeof message.content === "string")
+    : systemIndex
+  return messages.map((message, position) => position === index ? { ...message, content: message.content + suffix } : message)
+}
+
 async function streamChatImpl(
   config: LlmConfig,
   messages: import("./llm-providers").ChatMessage[],
@@ -262,10 +288,20 @@ async function streamChatImpl(
   requestOverrides?: RequestOverrides,
   observation?: LlmObservation,
 ): Promise<void> {
-  for (let attempt = 0; ; attempt++) {
-    const outcome = { retryTransport: false }
+  let attempt = 0
+  for (;;) {
+    const outcome: RequestOutcome = { retryTransport: false }
     await streamChatOnce(config, messages, callbacks, signal, requestOverrides, observation, attempt, outcome)
+    if (outcome.schemaRejection && requestOverrides?.structuredOutput) {
+      if (signal?.aborted) { callbacks.onDone(); return }
+      const { structuredOutput, ...remainingOverrides } = requestOverrides
+      if (observation?.structuredOutputFallback) observation.structuredOutputFallback(structuredOutput.name, outcome.schemaRejection)
+      else console.warn("[LLM] Retrying without JSON Schema:", structuredOutput.name, outcome.schemaRejection)
+      requestOverrides = remainingOverrides
+      continue
+    }
     if (!outcome.retryTransport) return
+    attempt++
     await new Promise((resolve) => setTimeout(resolve, TRANSPORT_RETRY_DELAY_MS))
     if (signal?.aborted) { callbacks.onDone(); return }
   }
@@ -287,7 +323,7 @@ async function streamChatOnce(
   requestOverrides?: RequestOverrides,
   observation?: LlmObservation,
   transportAttempt = 0,
-  outcome: { retryTransport: boolean } = { retryTransport: false },
+  outcome: RequestOutcome = { retryTransport: false },
 ): Promise<void> {
   const { onToken, onDone, onError } = callbacks
   // 瞬时传输故障（连接中途断开、响应体解码失败）只在尚未向调用方交付任何
@@ -323,6 +359,11 @@ async function streamChatOnce(
 
   const providerConfig = getProviderConfig(config)
   const usesResponses = config.provider === "custom" && config.apiMode === "openai_responses"
+  const sendsSchema = requestOverrides?.structuredOutput !== undefined && supportsStrictJsonSchema(config)
+  const rejectSchema = (message: string, reason: string) => {
+    if (requestOverrides?.structuredOutput?.fallback === false) onError(new StructuredOutputUnsupportedError(message))
+    else outcome.schemaRejection = reason
+  }
 
   // Combined abort: (a) user cancel, (b) our long-horizon timeout.
   // The long timeout is a backstop for truly stuck requests; it's NOT
@@ -360,7 +401,7 @@ async function streamChatOnce(
   try {
     let response: Response
     try {
-      const body = providerConfig.buildBody(messages, requestOverrides)
+      const body = providerConfig.buildBody(withStructuredOutputPrompt(config, messages, requestOverrides), requestOverrides)
       const httpFetch = await getHttpFetch()
       await observation?.request(providerConfig.url, body)
       response = await httpFetch(providerConfig.url, {
@@ -417,6 +458,10 @@ async function streamChatOnce(
         if (body) errorDetail += ` — ${body}`
       } catch {
         // ignore body read failure
+      }
+      if (sendsSchema && isStructuredOutputUnsupported(response.status, errorDetail)) {
+        rejectSchema(errorDetail, `HTTP ${response.status}: endpoint does not support strict JSON Schema`)
+        return
       }
       if (shouldRetryWithoutTemperature(config, response.status, errorDetail, requestOverrides)) {
         const { temperature: _temperature, ...retryOverrides } = requestOverrides ?? {}
@@ -527,7 +572,7 @@ async function streamChatOnce(
         callbacks.onReasoningToken?.(part)
       }
     }
-    const processRecord = (line: string): Error | null => {
+    const processRecord = (line: string): StreamEndpointError | null => {
       observation?.rawResponse(`${line}\n`)
       const trimmed = line.trim()
       if (!trimmed) return null
@@ -542,7 +587,7 @@ async function streamChatOnce(
       }
       return parseEndpointErrorEnvelope(trimmed)
     }
-    const stopForEndpointError = async (error: Error) => {
+    const stopForEndpointError = async ({ error, detail }: StreamEndpointError) => {
       // An endpoint can emit an error event without closing its SSE response.
       // Cancel the body so that the transport does not keep the connection and
       // its buffers alive after the caller has already received the failure.
@@ -551,6 +596,17 @@ async function streamChatOnce(
         bodySettled = true
       } catch {
         // Preserve the endpoint's actionable error if transport cleanup fails.
+      }
+      // 只有请求级拒绝且流尚未输出时，才可以安全重发。
+      if (sendsSchema && detail && contentCharsEmitted === 0 && reasoningCharsObserved === 0) {
+        const errorCode = detail.code ?? detail.type
+        const status = /^(invalid_request(?:_error)?|unsupported_(?:parameter|value))$/i.test(String(errorCode))
+          ? 400
+          : Number(errorCode)
+        if (isStructuredOutputUnsupported(status, JSON.stringify({ error: detail }))) {
+          rejectSchema(error.message, "SSE request error: endpoint does not support strict JSON Schema")
+          return
+        }
       }
       onError(error)
     }

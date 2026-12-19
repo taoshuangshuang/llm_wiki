@@ -3,7 +3,7 @@ import { useChatStore } from "@/stores/chat-store"
 import { useReviewStore, type ReviewItem } from "@/stores/review-store"
 import { useReviewChatStore } from "@/stores/review-chat-store"
 import { useWikiStore } from "@/stores/wiki-store"
-import { confirmReviewConversationResolved, openReviewConversation, reviewChatMessage, reviewContextFiles } from "./review-chat"
+import { confirmReviewConversationResolved, openReviewConversation, reviewChatMessage, reviewCodePages, reviewContextFiles, reviewForConversation, reviewWireContext } from "./review-chat"
 
 const project = { id: "project-a", name: "知识库 A", path: "/projects/a", createdAt: 0, updatedAt: 0 }
 
@@ -95,7 +95,12 @@ describe("审阅证据与请求上下文", () => {
     expect(request).toContain("同一结论只保留一处")
     expect(request).toContain("审核经过、处理状态、修改理由和完成日期放在会话回复中")
     expect(request).toContain("将其中独有且有依据的事实、条件和引用合入对应正文")
-    expect(request).toContain("除用户明确要求保留审核历史外")
+        expect(request).toContain("除用户明确要求保留审核历史外")
+    // 核验与裁定的过程元数据不得进入正文。
+    expect(request).toContain("仓库名或路径、分支、commit 哈希")
+    expect(request).toContain("源码行号")
+    expect(request).toContain("核验方式（自动核验或人工裁定）")
+    expect(request).toContain("源码核验结论块和人工裁定备注同样按此清理")
     expect(reviewChatMessage("普通对话")).toBe("普通对话")
   })
 
@@ -119,6 +124,82 @@ describe("审阅证据与请求上下文", () => {
   it("规范化中文及 Windows 路径，去重并拒绝项目外和隐藏目录", () => {
     const item = { ...review(), affectedPages: ["concepts/版本", "wiki/concepts/版本.md", "C:\\vault\\wiki\\实体.md", "C:\\other\\秘密.md", "../秘密.md", "wiki/.hidden/资料.md", "wiki/a/../资料.md"], sourcePath: "C:\\vault\\raw\\sources\\资料.pdf" }
     expect(reviewContextFiles("C:\\vault", item)).toEqual(["wiki/concepts/版本.md", "wiki/实体.md", "raw/sources/资料.pdf"])
+  })
+
+  it("本轮重验不把旧核验结论作为 Agent 或 CLI 的输入", () => {
+    const item = { ...review(), codeAnalysis: { status: "complete" as const, summary: "历史结果不应发送",
+      checkedAt: 1, repositories: [], evidence: [], findings: [] } }
+    const wire = reviewWireContext(item, ["verify", "investigate"])
+    expect(wire.reviewActions).toEqual(["verify", "investigate"])
+    expect(wire).not.toHaveProperty("codeAnalysis")
+    const cli = reviewChatMessage("核查签名", item, ["verify", "investigate"])
+    expect(cli).not.toContain("历史结果不应发送")
+    expect(cli).toContain("用户尚未确认任何候选结论")
+    expect(cli).toContain("不修改该部分")
+    const followUp = reviewForConversation(item, [{ reviewActions: ["verify"] }])
+    expect(reviewChatMessage("继续", followUp)).not.toContain("历史结果不应发送")
+    expect(reviewForConversation(item, [{ reviewActions: ["confirm"] }])).toBe(item)
+    expect(item.codeAnalysis.summary).toBe("历史结果不应发送")
+  })
+
+  it("源码绑定只取关联页面和证据页，拒绝外部路径及原始来源", () => {
+    const evidence = ["wiki/a.md", "wiki/../b.md", "/other/wiki/c.md", "raw/sources/raw.md"]
+      .map((path) => ({ path, revision: "r", text: "x", startLine: 1, endLine: 1 }))
+    expect(reviewCodePages(project.path, { ...review(), evidence })).toEqual(["wiki/concepts/版本.md", "wiki/a.md"])
+  })
+
+  it("保留重新生成消息需要的逐题选择，不污染下一条普通问题", () => {
+    const id = openReviewConversation(project.path, review())!
+    const chat = useChatStore.getState()
+    chat.addMessageToConversation(id, "user", "核验签名", [], [], ["verify"])
+    chat.addMessageToConversation(id, "user", "还有其他情况吗？")
+    const messages = useChatStore.getState().getActiveMessages()
+    expect(messages[0].reviewActions).toEqual(["verify"])
+    expect(messages[1].reviewActions).toBeUndefined()
+  })
+
+  it("源码核验结论装载进对话上下文，但只保留片段索引避免撑大每轮请求", () => {
+    const analysis = {
+      status: "inconclusive" as const, summary: "已读取 5 段源码，未覆盖子实体继承链。", checkedAt: 1,
+      configurationRevision: "cfg",
+      repositories: [{ repository: "/repo/api", commit: "c0ffee", branch: "develop", dirty: true, notes: ["含本机修改"] }],
+      evidence: [{ id: "code-0-0", path: "src/A.java", revision: "sha256:x", startLine: 10, endLine: 20, text: "x".repeat(5_000), via: "codegraph", repository: "/repo/api", commit: "c0ffee" }],
+      findings: [{ description: "按分类合并。", citations: [{ id: "code-0-0", quote: "merge(term)" }] }],
+    }
+    const request = reviewChatMessage("继续核查", { ...review(), codeAnalysis: analysis })
+    expect(request).toContain("已读取 5 段源码，未覆盖子实体继承链。")
+    expect(request).toContain("src/A.java")
+    expect(request).toContain("按分类合并。")
+    expect(request).toContain("需要原文时请按 path 与行号读取文件")
+    // 核验元数据只用于核对，不得写进正文。
+    expect(request).toContain("不得写进页面正文")
+    expect(request).toContain("仓库、分支、commit、工作区状态、证据 ID、源码行号、核验时间与核验方式")
+    // 大段正文不随每轮重发，只保留可重取的索引。
+    expect(request.length).toBeLessThan(analysis.evidence[0].text.length)
+    expect(request).not.toContain("x".repeat(1_000))
+  })
+
+  it("发给后端的审阅上下文只带核验结论与片段索引，不重复大段源码正文", () => {
+    const analysis = {
+      status: "complete" as const, summary: "当前实现按分类合并。", checkedAt: 1,
+      repositories: [{ repository: "/repo/api", commit: "c0ffee", branch: "develop", dirty: false, notes: [] }],
+      evidence: [{ id: "code-0-0", path: "src/A.java", revision: "sha256:x", startLine: 10, endLine: 20, text: "y".repeat(6_000), via: "codegraph", repository: "/repo/api", commit: "c0ffee" }],
+      findings: [{ description: "按分类合并。", citations: [{ id: "code-0-0", quote: "merge(term)" }] }],
+    }
+    const wire = reviewWireContext({ ...review(), codeAnalysis: analysis })
+    const serialized = JSON.stringify(wire)
+    expect(serialized).toContain("当前实现按分类合并。")
+    expect(serialized).toContain("src/A.java")
+    expect(serialized).toContain('"startLine":10')
+    // 正文被压缩为索引，审阅材料块不会因数万字符被后端截断。
+    expect(serialized).not.toContain("y".repeat(100))
+    expect(serialized.length).toBeLessThan(2_000)
+  })
+
+  it("没有核验记录时保持其余字段原样传给后端", () => {
+    const wire = reviewWireContext(review())
+    expect(wire).toMatchObject({ id: "review-a", type: "contradiction", affectedPages: ["wiki/concepts/版本.md"] })
+    expect(wire).not.toHaveProperty("codeAnalysis")
   })
 
   it("每轮包含核查目标和用户请求，但不把预设操作或解决状态发送为指令", () => {

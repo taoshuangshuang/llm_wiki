@@ -60,6 +60,10 @@ export interface ChatMessage {
 export interface StructuredOutputSchema {
   name: string
   schema: Readonly<Record<string, unknown>>
+  /** 能力探测需要原样收到服务端的拒绝。 */
+  fallback?: false
+  /** 仅在发送 Schema 时追加到系统消息（无系统消息时追加到用户消息）。 */
+  promptSuffix?: string
 }
 
 export interface RequestOverrides {
@@ -378,7 +382,8 @@ function buildOpenAiResponsesBody(
     }
   }
   if (supportsStrictJsonSchema(config) && overrides?.structuredOutput) {
-    body.text = { format: { type: "json_schema", ...overrides.structuredOutput, strict: true } }
+    const { name, schema } = overrides.structuredOutput
+    body.text = { format: { type: "json_schema", name, schema, strict: true } }
   }
   return body
 }
@@ -521,9 +526,10 @@ function buildOpenAiCompatibleBody(
     streaming,
   )
   if (supportsStrictJsonSchema(config) && overrides?.structuredOutput) {
+    const { name, schema } = overrides.structuredOutput
     body.response_format = {
       type: "json_schema",
-      json_schema: { ...overrides.structuredOutput, strict: true },
+      json_schema: { name, schema, strict: true },
     }
   }
   adaptOpenAiStrictCompletionBody(config, body)
@@ -981,8 +987,8 @@ export function deriveAnthropicMaxTokens(maxContextSize: number | undefined, inp
   return requireRemainingOutputTokens(maxContextSize, inputChars ?? maxCtx - responseReserve)
 }
 
-export function supportsStrictJsonSchema(config: LlmConfig): boolean {
-  return config.strictJsonSchema === true &&
+export function supportsStrictJsonSchema(config: Pick<LlmConfig, "provider" | "strictJsonSchema">): boolean {
+  return config.strictJsonSchema !== false &&
     config.provider !== "google" && config.provider !== "claude-code" && config.provider !== "codex-cli"
 }
 

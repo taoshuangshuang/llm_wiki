@@ -12,7 +12,8 @@ import { ContextSizeSelector } from "../context-size-selector"
 import { disabledLlmConfig, resolveConfig } from "../preset-resolver"
 import { normalizeEndpoint } from "@/lib/endpoint-normalizer"
 import { AZURE_OPENAI_API_VERSION } from "@/lib/azure-openai"
-import { testLlmConnection, testLlmFunction, type ProviderTestResult } from "@/lib/connection-tests"
+import { testLlmConnection, testLlmFunction, testLlmStrictJsonSchema, type ProviderTestResult } from "@/lib/connection-tests"
+import { supportsStrictJsonSchema } from "@/lib/llm-providers"
 import { projectLlmProfile, resolveProjectLlmConfig } from "@/lib/llm-task-routing"
 import { saveProjectLlmOverride } from "@/lib/project-store"
 import { normalizeReasoningForProvider, resolveReasoningCapabilities } from "@/lib/reasoning-capabilities"
@@ -91,13 +92,13 @@ export function LlmProviderSection() {
   }
 
   function updateOverride(id: string, patch: ProviderOverride) {
-    const currentConfigs = useWikiStore.getState().providerConfigs
+    const { providerConfigs: currentConfigs, activePresetId: currentActive } = useWikiStore.getState()
     const merged: ProviderOverride = { ...(currentConfigs[id] ?? {}), ...patch }
     const next = { ...currentConfigs, [id]: merged }
     setProviderConfigs(next)
-    persist(next, activePresetId).catch(() => {})
+    persist(next, currentActive).catch(() => {})
     // If this preset is active, refresh the resolved LlmConfig live.
-    if (id === activePresetId) {
+    if (id === currentActive) {
       const preset = findLlmPreset(id, customLlmPresets)
       if (preset) {
         const resolved = resolveConfig(preset, merged, globalLlmConfig)
@@ -406,16 +407,37 @@ function PresetRow({
   )
 
   async function runProviderTest(kind: "connection" | "function") {
+    const { providerConfigs, globalLlmConfig } = useWikiStore.getState()
+    const testedOverride = providerConfigs[preset.id]
+    const testedConfig = resolveConfig(preset, testedOverride, globalLlmConfig)
     setTestState({
       kind: "running",
       label: kind === "connection"
         ? t("settings.sections.llm.testingConnection")
         : t("settings.sections.llm.testingFunction"),
     })
-    const result = kind === "connection"
-      ? await testLlmConnection(resolvedConfig)
-      : await testLlmFunction(resolvedConfig)
-    setTestState({ kind: "done", result })
+    try {
+      const result = kind === "connection"
+        ? await testLlmConnection(testedConfig)
+        : await testLlmFunction(testedConfig)
+      if (result.ok) {
+        const schema = await testLlmStrictJsonSchema(testedConfig)
+        if (useWikiStore.getState().providerConfigs[preset.id] !== testedOverride) {
+          setTestState({ kind: "idle" })
+          return
+        }
+        if (schema === "supported" || schema === "unsupported") {
+          const enabled = schema === "supported"
+          if (supportsStrictJsonSchema(testedConfig) !== enabled) onChange({ strictJsonSchema: enabled })
+        }
+        if (schema !== "not-applicable") {
+          result.message += " " + t(`settings.sections.llm.schemaTest.${schema}`)
+        }
+      }
+      setTestState({ kind: "done", result })
+    } catch (error) {
+      setTestState({ kind: "done", result: { ok: false, message: error instanceof Error ? error.message : String(error) } })
+    }
   }
 
   return (
@@ -525,7 +547,7 @@ function PresetRow({
                         // OpenAI, /apps/anthropic for Anthropic), flip
                         // the URL alongside the mode so users don't have
                         // to know both URLs or edit manually.
-                        const patch: ProviderOverride = { apiMode: m.value, strictJsonSchema: active ? ov.strictJsonSchema : false }
+                        const patch: ProviderOverride = { apiMode: m.value, strictJsonSchema: active ? ov.strictJsonSchema : undefined }
                         const nextBaseUrl = preset.baseUrlByMode?.[m.value]
                         if (nextBaseUrl) patch.baseUrl = nextBaseUrl
                         onChange(patch)
@@ -549,7 +571,7 @@ function PresetRow({
               value={baseUrl}
               mode={preset.provider === "azure" ? "azure" : apiMode}
               placeholder={preset.baseUrl ?? "https://your-api.example.com/v1"}
-              onChange={(v) => onChange({ baseUrl: v, ...(v !== baseUrl ? { strictJsonSchema: false } : {}) })}
+              onChange={(v) => onChange({ baseUrl: v, ...(v !== baseUrl ? { strictJsonSchema: undefined } : {}) })}
             />
           )}
 
@@ -682,7 +704,7 @@ function PresetRow({
               value={model}
               suggestions={preset.suggestedModels ?? []}
               placeholder={preset.defaultModel ?? "e.g. gpt-4o"}
-              onChange={(v) => onChange({ model: v })}
+              onChange={(v) => onChange({ model: v, ...(v !== model ? { strictJsonSchema: undefined } : {}) })}
             />
           </div>
 
@@ -739,7 +761,7 @@ function PresetRow({
               <label className="flex items-center gap-2 text-sm">
                 <input
                   type="checkbox"
-                  checked={ov.strictJsonSchema === true}
+                  checked={supportsStrictJsonSchema(resolvedConfig)}
                   onChange={(event) => onChange({ strictJsonSchema: event.target.checked })}
                 />
                 {t("settings.sections.llm.strictJsonSchema")}

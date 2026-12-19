@@ -1,9 +1,10 @@
 /** 应用级后台审阅调度：以 run 内持久请求为准，视图卸载不影响执行。 */
 import { getTaskLlmConfig } from "./llm-task-routing"
 import { hasUsableLlm } from "./has-usable-llm"
-import { listIngestRuns, loadIngestRun, recoverIngestRun, updateIngestRun } from "./ingest-run"
+import { loadIngestRun, recoverIngestRun, updateIngestRun } from "./ingest-run"
 import { abortIngestReviewExecution, publishInterruptedIngestReview, runIngestReview } from "./ingest-review"
 import { useWikiStore } from "@/stores/wiki-store"
+import { listIngestRunSummaries, listIngestDocumentSummaries } from "./ingest-history-summary"
 import { withIngestPipeline } from "./ingest-pipeline"
 import { queueChangedConflicts, recheckNextConflict } from "./conflict-recheck"
 
@@ -26,13 +27,13 @@ async function drain(path: string, executionEpoch: number): Promise<void> {
   while (projectPath === path && epoch === executionEpoch) {
     const progressed = await withIngestPipeline(async (lease) => {
       if (projectPath !== path || epoch !== executionEpoch) return false
-      const { listIngestDocuments } = await import("./ingest-document")
-      const archivedDocuments = new Set((await listIngestDocuments(path)).filter((document) => document.archived).map((document) => document.documentRunId))
-      const records = (await listIngestRuns(path)).filter((run) => !archivedDocuments.has(run.documentRunId ?? ""))
+      const archivedDocuments = new Set((await listIngestDocumentSummaries(path)).filter((document) => document.archived).map((document) => document.documentRunId))
+      const records = (await listIngestRunSummaries(path)).filter((run) => !archivedDocuments.has(run.documentRunId ?? ""))
       for (const old of records.filter((run) => !run.archived && !run.reviewRetry && run.reviewRequested && run.reviewStatus === "pending" && records.some((newer) => newer.sourceIdentity === run.sourceIdentity && (newer.documentSourceRevision ?? newer.sourceRevision) !== (run.documentSourceRevision ?? run.sourceRevision) && newer.createdAt > run.createdAt))) {
         await updateIngestRun(path, old.runId, (run) => { run.reviewStatus = "superseded"; run.reviewRequested = false })
+        old.reviewStatus = "superseded"; old.reviewRequested = false
       }
-      const next = (await listIngestRuns(path)).filter((run) => !run.archived && !archivedDocuments.has(run.documentRunId ?? "") && run.reviewRequested && run.reviewStatus === "pending" && run.writeStatus !== "running" && Object.keys(run.pages).length).sort((a, b) => a.createdAt - b.createdAt)[0]
+      const next = records.filter((run) => !run.archived && !archivedDocuments.has(run.documentRunId ?? "") && run.reviewRequested && run.reviewStatus === "pending" && run.writeStatus !== "running" && Object.keys(run.pages).length).sort((a, b) => a.createdAt - b.createdAt)[0]
       const config = getTaskLlmConfig("ingest")
       if (!next) {
         if (!scannedConflicts) {
@@ -110,12 +111,30 @@ export function wakeIngestReviewQueue(path: string): void {
 export async function restoreIngestReviewQueue(path: string): Promise<void> {
   await pauseIngestReviewQueue()
   projectPath = path
-  const { listIngestDocuments, ensureDocumentRuns } = await import("./ingest-document")
-  const documents = await listIngestDocuments(path)
+  const { loadIngestDocument, ensureDocumentRuns } = await import("./ingest-document")
+  const documents = await listIngestDocumentSummaries(path)
   const archivedDocuments = new Set(documents.filter((document) => document.archived).map((document) => document.documentRunId))
-  for (const document of documents) if (!document.archived) await ensureDocumentRuns(path, document)
-  for (const record of await listIngestRuns(path)) {
+  let records = await listIngestRunSummaries(path)
+  const existing = new Map(records.map((record) => [record.runId, record]))
+  let createdMissing = false
+  for (const document of documents) {
+    if (document.archived) continue
+    for (const chunk of document.chunks) {
+      const record = existing.get(chunk.runId)
+      // 保留原 ensureDocumentRuns 的身份校验，不能因跳过已完成全文而绕过。
+      if (record && (record.documentRunId !== document.documentRunId || record.chunk?.id !== chunk.id || record.sourceRevision !== chunk.sourceRevision)) {
+        throw new Error(`Child ingest identity does not match document plan: ${chunk.runId}`)
+      }
+    }
+    if (document.chunks.every((chunk) => existing.has(chunk.runId))) continue
+    await ensureDocumentRuns(path, await loadIngestDocument(path, document.documentRunId))
+    createdMissing = true
+  }
+  if (createdMissing) records = await listIngestRunSummaries(path)
+  for (const record of records) {
     if (record.archived || archivedDocuments.has(record.documentRunId ?? "")) continue
+    // 已完成且没有写入意图的历史无需再次解析全部证据。
+    if (!record.pending && record.generationStatus !== "running" && record.writeStatus !== "running" && record.reviewStatus !== "running") continue
     const run = await recoverIngestRun(path, record.runId)
     if (run.generationStatus === "running") await updateIngestRun(path, run.runId, (state) => { state.generationStatus = "pending" })
     if (run.writeStatus === "running") await updateIngestRun(path, run.runId, (state) => { state.writeStatus = Object.keys(state.pages).length ? "partial" : "failed"; state.writeError = "应用中断，可继续补写" })
@@ -137,7 +156,7 @@ export async function pauseIngestReviewQueue(): Promise<void> {
   abortIngestReviewExecution(pathBeforePause)
   // 模型可能忽略取消；只等待已发出的记录写入，不等待网络回调。
   const { withProjectLock } = await import("./project-mutex")
-  for (const run of await listIngestRuns(pathBeforePause)) {
+  for (const run of await listIngestRunSummaries(pathBeforePause)) {
     if (run.reviewStatus === "running") await updateIngestRun(pathBeforePause, run.runId, (state) => { state.reviewStatus = "pending"; state.reviewRequested = true; delete state.reviewExecutionId })
   }
   await withProjectLock(pathBeforePause, async () => {})

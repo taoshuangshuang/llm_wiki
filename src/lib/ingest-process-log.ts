@@ -1,9 +1,9 @@
-/** 每个来源一个 JSONL 文件，持续追加真实输入输出；日志异常不参与业务结果判断。 */
+/** 每个来源一个 JSONL 文件，持续追加阶段摘要，可选记录详细输入输出；日志异常不参与业务结果判断。 */
 import { appendIngestLog, readIngestLog } from "@/commands/fs"
 import { sourceIdentityForPath } from "./source-identity"
 import { normalizePath } from "./path-utils"
 import type { ObservedLlmCall, LlmObservation } from "./llm-observer"
-import type { LlmConfig } from "@/stores/wiki-store"
+import { useWikiStore, type LlmConfig } from "@/stores/wiki-store"
 
 const pending = new Map<string, Promise<void>>()
 const failures = new Map<string, string>()
@@ -20,6 +20,30 @@ export async function readSourceProcessLog(projectPath: string, sourcePath: stri
   catch (error) { return { text: "", error: `读取过程日志失败：${String(error)}` } }
 }
 
+const summaryFields = [
+  "callId", "runId", "step", "status", "elapsedMs", "attempt", "retryCount",
+  "batchId", "index", "total", "checkId", "hit", "cacheHit", "aborted", "retainedInQueue",
+  "receivedChars", "imageCount", "reason", "message", "schemaName",
+] as const
+
+/** 只提取摘要字段，避免通用事件意外落盘正文、候选页或模型配置。 */
+function summarize(data: unknown, redact: ReturnType<typeof createLogRedactor>): Record<string, unknown> {
+  if (!data || typeof data !== "object") return {}
+  const input = data as Record<string, unknown>
+  const summary: Record<string, unknown> = {}
+  for (const key of summaryFields) {
+    const value = input[key]
+    if (typeof value === "number" || typeof value === "boolean") summary[key] = value
+    if (typeof value === "string") summary[key] = String(redact(value)).split(/\r?\n/, 1)[0].slice(0, 240)
+  }
+  if (input.error != null) {
+    const error = input.error
+    const message = error instanceof Error ? error.message : String(error)
+    summary.error = { message: String(redact(message)).split(/\r?\n/, 1)[0].slice(0, 240) }
+  }
+  return summary
+}
+
 export class IngestProcessLog {
   private readonly key: string
   private readonly sourceIdentity: string
@@ -31,7 +55,13 @@ export class IngestProcessLog {
   private secrets = new Set<string>()
   private redact = createLogRedactor(this.secrets)
 
-  constructor(private projectPath: string, private sourcePath: string, readonly executionId: string, private phase: string) {
+  constructor(
+    private projectPath: string,
+    private sourcePath: string,
+    readonly executionId: string,
+    private phase: string,
+    readonly detailed = useWikiStore.getState().generalConfig.detailedIngestLogs === true,
+  ) {
     this.key = processLogKey(projectPath, sourcePath)
     this.sourceIdentity = sourceIdentityForPath(projectPath, sourcePath)
   }
@@ -61,11 +91,16 @@ export class IngestProcessLog {
   /** 入队前固定快照，避免可变对象在异步落盘前被后续阶段改写。 */
   record(event: string, data: unknown = {}, stage = this.phase): void {
     try {
-      const entry = JSON.parse(JSON.stringify(this.redact({
+      const metadata = {
         version: 1, time: new Date().toISOString(), executionId: this.executionId,
         runId: this.runId, attempt: this.attempt, sourceIdentity: this.sourceIdentity,
-        sourcePath: this.sourcePath, phase: this.phase, sequence: ++this.sequence, stage, event, data,
-      })))
+        sourcePath: this.detailed ? this.sourcePath : undefined,
+        detailed: this.detailed, phase: this.phase, sequence: ++this.sequence, stage, event,
+      }
+      const entry = JSON.parse(JSON.stringify({
+        ...this.redact(metadata) as typeof metadata,
+        data: this.detailed ? this.redact(data) : summarize(data, this.redact),
+      }))
       const write = (pending.get(this.key) ?? Promise.resolve()).then(async () => {
         try {
           // 后续写入恢复时把缺失风险一并保存，应用重启后仍能看到曾经丢失日志。
@@ -97,26 +132,33 @@ export class IngestProcessLog {
     let receivedChars = 0
     let transportTail = ""
     let error: unknown
-    let completion: unknown
+    let completion: Parameters<LlmObservation["done"]>[0]
     const emitOutput = () => {
       if (!output) return
       this.record("llm-output", { callId, text: output }, call.stage)
       output = ""
     }
-    this.record("llm-start", { callId, config: call.config, messages: call.messages, overrides: call.overrides }, call.stage)
-    const timer = setInterval(emitOutput, 3000)
+    this.record("llm-start", this.detailed
+      ? { callId, status: "running", config: call.config, messages: call.messages, overrides: call.overrides }
+      : { callId, status: "running" }, call.stage)
+    const timer = this.detailed ? setInterval(emitOutput, 3000) : undefined
     return {
-      request: async (url, body) => { this.record("llm-request", { callId, url, body }, call.stage) },
+      request: async (url, body) => { if (this.detailed) this.record("llm-request", { callId, url, body }, call.stage) },
       httpStatus: (status) => { this.record("llm-http-status", { callId, status }, call.stage) },
       transportError: (error, attempt) => { this.record("llm-transport-error", { callId, error, attempt }, call.stage) },
-      rawResponse: (text) => { receivedChars += text.length; transportTail = (transportTail + text).slice(-65536) },
-      token: (text) => { output += text },
+      structuredOutputFallback: (schemaName, reason) => { this.record("llm-schema-fallback", { callId, schemaName, reason }, call.stage) },
+      rawResponse: (text) => { receivedChars += text.length; if (this.detailed) transportTail = (transportTail + text).slice(-65536) },
+      token: (text) => { if (this.detailed) output += text },
       done: (value) => { completion = value },
       error: (value) => { error = value; this.record("llm-error", { callId, error: value }, call.stage) },
       finish: async (aborted) => {
         clearInterval(timer)
         emitOutput()
-        this.record("llm-finish", { callId, aborted, completion, error, receivedChars, transportTail, tailOnly: receivedChars > transportTail.length, elapsedMs: Date.now() - started }, call.stage)
+        const status = aborted ? "cancelled" : error !== undefined ? "failed" : completion?.truncated ? "truncated" : "completed"
+        this.record("llm-finish", {
+          callId, status, aborted, completion, error, receivedChars,
+          transportTail, tailOnly: receivedChars > transportTail.length, elapsedMs: Date.now() - started,
+        }, call.stage)
         await this.flush()
       },
     }

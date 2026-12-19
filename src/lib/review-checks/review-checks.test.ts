@@ -249,6 +249,50 @@ describe("内容冲突检查", () => {
     expect(result.pending ?? []).toEqual([])
   })
 
+  it("复核只在原文明确写出适用范围时才比对版本和条件", async () => {
+    vi.mocked(streamChat).mockImplementation(async (_config, messages, callbacks) => {
+      const system = String(messages[0].content)
+      if (system.includes("事实适用范围复核器")) {
+        expect(system).toContain("仅在双方原文都明确写出")
+        expect(system).toContain("缺少版本或适用条件不属于此类")
+        callbacks.onToken(JSON.stringify({ decision: "no-conflict", reason: "两条主张适用不同入口，可同时成立" }))
+      } else callbacks.onToken(JSON.stringify({ issues: [issue] }))
+      callbacks.onDone()
+    })
+    const result = await checkKnowledge(knowledge([page]))
+    expect(result).toMatchObject({ status: "complete", issues: [] })
+  })
+
+  it.each([null, ""])("原文未声明共同范围时允许 version/conditions 留空并明确标注：%s", async (empty) => {
+    vi.mocked(streamChat).mockImplementation(async (_config, messages, callbacks) => {
+      callbacks.onToken(JSON.stringify(String(messages[0].content).includes("事实适用范围复核器")
+        ? { decision: "conflict", reason: "两条明确主张不可同时成立", publication: {
+          subject: "接口", rule: "批量查询", version: empty, conditions: empty, impact: "调用方无法选择批量方法",
+          claims: ["新版接口：支持批量查询。", "旧说明：不支持批量查询。"].map((quote) => ({ id: page.id, quote, statement: quote })),
+        } } : { issues: [issue] }))
+      callbacks.onDone()
+    })
+    const result = await checkKnowledge({ ...knowledge([page]), criticalOnly: true })
+    expect(result.status).toBe("complete")
+    expect(result.issues).toHaveLength(1)
+    expect(result.issues[0].conflictReview).toMatchObject({ version: "", conditions: "" })
+    expect(result.issues[0].description).toContain("原文未声明共同适用范围")
+  })
+
+  it("声明了共同范围时 description 保留原文范围", async () => {
+    vi.mocked(streamChat).mockImplementation(async (_config, messages, callbacks) => {
+      callbacks.onToken(JSON.stringify(String(messages[0].content).includes("事实适用范围复核器")
+        ? { decision: "conflict", reason: "同一范围内不可同时成立", publication: {
+          subject: "接口", rule: "批量查询", version: "本说明", conditions: "同一查询场景", impact: "调用方无法选择批量方法",
+          claims: ["新版接口：支持批量查询。", "旧说明：不支持批量查询。"].map((quote) => ({ id: page.id, quote, statement: quote })),
+        } } : { issues: [issue] }))
+      callbacks.onDone()
+    })
+    const result = await checkKnowledge({ ...knowledge([page]), criticalOnly: true })
+    expect(result.issues[0].description).toContain("共同适用范围：本说明；同一查询场景")
+    expect(result.issues[0].description).not.toContain("未声明")
+  })
+
   it("材料编号各自唯一对应一条引文时，入库复核首轮直接通过", async () => {
     const existing = material("existing:lines-10-10", "wiki/concepts/existing.md", "批量查询尚未上线。", 10)
     const candidate = { ...issue, evidence: [issue.evidence[0], { id: existing.id, quote: existing.text }] }

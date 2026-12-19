@@ -8,7 +8,7 @@ import type { StreamCompletion } from "./llm-client"
 import { IngestProcessLog } from "./ingest-process-log"
 
 type RunStatus = "running" | "completed" | "failed" | "cancelled" | "skipped"
-interface CallSummary { file: string; stage: string; status: RunStatus | "truncated" }
+interface CallSummary { file?: string; stage: string; status: RunStatus | "truncated" }
 interface PageSnapshot { before?: string; after?: string; readError?: string }
 
 /** 每次尝试独立目录；失败重试和成功缓存命中都不会覆盖前次证据。 */
@@ -30,10 +30,10 @@ export class IngestDiagnostics {
     calls: CallSummary[]; writtenPaths: string[]; error?: unknown
   }
 
-  constructor(private projectPath: string, sourcePath: string, config: LlmConfig, mode = "auto") {
+  constructor(private projectPath: string, sourcePath: string, config: LlmConfig, mode = "auto", detailed?: boolean) {
     this.projectPath = normalizePath(projectPath).replace(/\/+$/, "")
     this.directory = `${this.projectPath}/.llm-wiki/ingest-diagnostics/${this.runId}`
-    this.process = new IngestProcessLog(this.projectPath, sourcePath, this.runId, mode)
+    this.process = new IngestProcessLog(this.projectPath, sourcePath, this.runId, mode, detailed)
     this.manifest = {
       version: 1, runId: this.runId, mode, sourcePath,
       sourceIdentity: sourceIdentityForPath(projectPath, sourcePath),
@@ -78,6 +78,7 @@ export class IngestDiagnostics {
 
   /** 固定文件名由调用方代码控制；不允许模型输出决定诊断目录。 */
   save(name: string, value: unknown): Promise<void> {
+    if (!this.process.detailed) return this.queue
     if (name !== "manifest.json" && name !== "events.json" && !name.startsWith("call-")) this.process.record("snapshot", { name, value })
     if (this.unavailable) return this.queue
     let contents: string
@@ -96,7 +97,7 @@ export class IngestDiagnostics {
   /** 保存阶段决策和程序处理结果，不把它们混入模型正文。 */
   event(stage: string, detail: unknown = {}): void {
     this.process.record("decision", detail, stage)
-    if (this.unavailable) return
+    if (!this.process.detailed || this.unavailable) return
     this.events.push({ at: new Date().toISOString(), stage, detail })
     void this.save("events.json", this.events)
   }
@@ -110,7 +111,7 @@ export class IngestDiagnostics {
 
   /** 每个页面只保留本轮首次修改前的版本。 */
   beforeWrite(path: string, content: string): void {
-    if (this.unavailable) return
+    if (!this.process.detailed || this.unavailable) return
     this.pages[path] ??= { before: content }
     this.dirtyPages.add(path)
     void this.save("pages.json", this.pages)
@@ -121,12 +122,12 @@ export class IngestDiagnostics {
     const normalized = normalizePath(path)
     const relative = normalized.startsWith(`${this.projectPath}/`) ? normalized.slice(this.projectPath.length + 1) : normalized
     if (!this.manifest.writtenPaths.includes(relative)) this.manifest.writtenPaths.push(relative)
-    this.dirtyPages.add(relative)
+    if (this.process.detailed) this.dirtyPages.add(relative)
   }
 
   /** 在短提交内只采集本轮变更的页面，避免重复读全量结果或混入其他任务后续写入。 */
   async capturePages(): Promise<void> {
-    if (this.unavailable) return
+    if (!this.process.detailed || this.unavailable) return
     const paths = [...this.dirtyPages]
     this.dirtyPages.clear()
     if (!paths.length) return
@@ -148,7 +149,10 @@ export class IngestDiagnostics {
       ? { name: error.name, message: error.message, stack: error.stack } : { message: String(error) }
     await this.save("manifest.json", this.manifest)
     await this.queue
-    this.process.record("execution-finish", { status, error, writtenPaths: this.manifest.writtenPaths })
+    this.process.record("execution-finish", {
+      status, error, writtenPaths: this.manifest.writtenPaths,
+      elapsedMs: Date.parse(this.manifest.finishedAt) - Date.parse(this.manifest.startedAt),
+    })
     await this.process.flush()
   }
 
@@ -162,10 +166,30 @@ export class IngestDiagnostics {
   /** 为单次模型调用分配文件，并定期保存流式返回的中间正文。 */
   private beginCall(call: ObservedLlmCall): LlmObservation | undefined {
     const processCall = this.process.observeCall(call)
-    if (this.unavailable) return processCall
-    const file = `call-${String(this.manifest.calls.length + 1).padStart(4, "0")}.json`
-    const summary: CallSummary = { file, stage: call.stage, status: "running" }
+    const summary: CallSummary = { stage: call.stage, status: "running" }
     this.manifest.calls.push(summary)
+    let settle!: () => void
+    const finished = new Promise<void>((resolve) => { settle = resolve })
+    this.pendingCalls.add(finished)
+    const markFinished = () => {
+      settle()
+      this.pendingCalls.delete(finished)
+    }
+    if (!this.process.detailed || this.unavailable) {
+      return {
+        ...processCall,
+        error: (error) => {
+          summary.status = "failed"
+          processCall.error(error)
+        },
+        finish: async (aborted) => {
+          try { await processCall.finish(aborted) }
+          finally { markFinished() }
+        },
+      }
+    }
+    const file = `call-${String(this.manifest.calls.length).padStart(4, "0")}.json`
+    summary.file = file
     const record: {
       stage: string; startedAt: string; finishedAt?: string; model: unknown
       messages: ObservedLlmCall["messages"]; overrides: ObservedLlmCall["overrides"]
@@ -179,9 +203,6 @@ export class IngestDiagnostics {
       transportResponse: { tail: "", observedChars: 0, tailOnly: false },
     }
     let dirty = false
-    let settle!: () => void
-    const finished = new Promise<void>((resolve) => { settle = resolve })
-    this.pendingCalls.add(finished)
     const persist = () => this.save(file, record)
     // 最多每三秒保存一次中间正文；请求前和调用结束时强制落盘。
     const timer = setInterval(() => {
@@ -198,6 +219,7 @@ export class IngestDiagnostics {
         dirty = true
       },
       transportError: (error, attempt) => { processCall.transportError?.(error, attempt) },
+      structuredOutputFallback: processCall.structuredOutputFallback,
       rawResponse: (text) => {
         processCall.rawResponse(text)
         const raw = record.transportResponse
@@ -219,7 +241,7 @@ export class IngestDiagnostics {
         record.finishedAt = new Date().toISOString()
         summary.status = record.status
         try { await processCall.finish(aborted); await persist(); await this.save("manifest.json", this.manifest) }
-        finally { settle(); this.pendingCalls.delete(finished) }
+        finally { markFinished() }
       },
     }
   }

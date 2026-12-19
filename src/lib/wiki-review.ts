@@ -1,3 +1,4 @@
+import { checkKnowledgeRelations, RELATION_RULES } from "./review-checks/relations"
 import { inspectWikiReferences } from "./wiki-reference-maintenance"
 /** Wiki 按最具体业务模块组织公共检查；内容覆盖始终留在入库流程。 */
 import { listDirectory, readFile, fileExists } from "@/commands/fs"
@@ -69,15 +70,18 @@ function moduleBatches(groups: Map<string, ReviewMaterial[]>, catalog: ModuleCat
 }
 
 async function findingItem(finding: ReviewFinding): Promise<ReviewItem> {
-  const identity = `${finding.type}\0${[...finding.affectedPages].sort().join("|")}\0${finding.evidence.map((entry) => entry.text).sort().join("|")}`
+  const relation = finding.subtype === "缺失知识关联" || finding.subtype === "知识边界补充"
+  const identity = relation
+    ? JSON.stringify([finding.subtype, finding.affectedPages])
+    : `${finding.type}\0${[...finding.affectedPages].sort().join("|")}\0${finding.evidence.map((entry) => entry.text).sort().join("|")}`
   const logicalId = (await contentRevision(identity)).slice(7)
-  const evidenceVersion = (await contentRevision(JSON.stringify(finding.evidence.map(({ path, revision, text }) => ({ path, revision, text })).sort((a, b) => a.path.localeCompare(b.path))))).slice(7)
+  const evidenceVersion = (await contentRevision(JSON.stringify(finding.evidence.map(({ path, revision, text }) => ({ path, revision, text: relation ? undefined : text })).sort((a, b) => a.path.localeCompare(b.path))))).slice(7)
   const item: ReviewItem = { ...finding, critical: Boolean(finding.conflictReview) || undefined, schemaVersion: 2, logicalId, evidenceVersion, id: "", options: [], resolved: false, createdAt: Date.now() }
   item.id = reviewIdFor(item)
   return item
 }
 
-/** 执行公共三项检查。检索以标题和完整介绍构造查询，事实检查消费实际正文。 */
+/** 执行公共检查。检索以标题和完整介绍构造查询，事实检查消费实际正文。 */
 export async function runWikiReview(projectPath: string, config: LlmConfig, signal?: AbortSignal, onProgress?: (progress: WikiReviewProgress) => void, onItems?: (items: ReviewItem[]) => void): Promise<WikiReviewReport> {
   const items = new Map<string, ReviewItem>()
   const reasons: string[] = []
@@ -101,7 +105,18 @@ export async function runWikiReview(projectPath: string, config: LlmConfig, sign
     const batches = await Promise.all(loaded.batches.map(async (batch) => ({ ...batch,
       key: await contentRevision(JSON.stringify({ moduleId: batch.moduleId, paths: batch.pages.map((page) => page.path) })),
     })))
-    const completed = new Set(batches.filter((batch) => canResumeWikiModule(checkpoints.modules[batch.key])).map((batch) => batch.key))
+    // 新增跨模块页面也可能给旧页带来例外。旧检查点只补跑关联，不重放已完成的自动整理。
+    const relationScope = await contentRevision(JSON.stringify([RELATION_RULES, [...knownPaths].sort()]))
+    const versions = new Map(loaded.pages.map(page => [page.path, page.revision]))
+    const relationOnly = new Set<string>()
+    const completed = new Set<string>()
+    for (const { key } of batches) {
+      const saved = checkpoints.modules[key]
+      if (saved?.relationOnly) { relationOnly.add(key); continue }
+      if (!canResumeWikiModule(saved)) continue
+      if (saved.relationScope === relationScope && (knownPaths.length < 2 || saved.dependencies.every(d => versions.get(d.path) === d.revision))) completed.add(key)
+      else relationOnly.add(key)
+    }
     const recheckedLegacyIds = new Set<string>()
     let processed = completed.size
     const oldItems = await loadReviewItems(projectPath)
@@ -142,12 +157,19 @@ export async function runWikiReview(projectPath: string, config: LlmConfig, sign
       try {
         // 格式或前一模块的自动整理可能改变正文，开始本批前刷新完整快照。
         const targets = await Promise.all(batch.pages.map(async (page) => { const text = await readFile(`${projectPath}/${page.path}`); return { ...page, text, revision: await contentRevision(text), endLine: text.split("\n").length } }))
-        const scopeChecks: NonNullable<WikiModuleCheckpoint["scopeChecks"]> = []
         const previous = checkpoints.modules[key]
+        const onlyRelations = relationOnly.has(key)
+        const scopeChecks: NonNullable<WikiModuleCheckpoint["scopeChecks"]> = onlyRelations ? previous.scopeChecks ?? [] : []
+        if (onlyRelations) {
+          for (const item of accept(previous.items.filter(item => item.subtype !== "缺失知识关联" && item.subtype !== "知识边界补充"))) {
+            moduleItems.set(item.id, item)
+            restoredItemIds.add(item.id)
+          }
+        }
         const legacyConflictIds = [...new Set([...previous?.legacyConflictIds ?? [],
           ...(previous?.items ?? []).filter(needsConflictPolicyRecheck).map((item) => item.id)])]
-        checkpoint = { executionId: crypto.randomUUID(), moduleId: batch.moduleId, name: batch.name, status: "running",
-          members: targets.map(({ path, revision }) => ({ path, revision })), dependencies: [], items: [], scopeChecks, ...(legacyConflictIds.length ? { legacyConflictIds } : {}), updatedAt: Date.now() }
+        checkpoint = { relationScope, relationOnly: onlyRelations, executionId: crypto.randomUUID(), moduleId: batch.moduleId, name: batch.name, status: "running",
+          members: targets.map(({ path, revision }) => ({ path, revision })), dependencies: [], items: [...moduleItems.values()], scopeChecks, ...(legacyConflictIds.length ? { legacyConflictIds } : {}), updatedAt: Date.now() }
         await saveWikiModuleCheckpoint(projectPath, key, checkpoint)
         const retrieved: RetrievalResult[] = []
         for (let offset = 0; offset < targets.length; offset += 8) retrieved.push(await prepareReviewMaterials({
@@ -167,7 +189,7 @@ export async function runWikiReview(projectPath: string, config: LlmConfig, sign
           complete = false
           reasons.push(`${batch.name}：检查材料已变化，召回包含同一页面的不同版本`)
         }
-        for (const segment of segments) {
+        if (!onlyRelations) for (const segment of segments) {
           const targetPaths = segment.filter((page) => page.role === "page").map((page) => page.path)
           const result = await checkKnowledge({ ...common, materials: segment, targetPaths, context, criticalOnly: true,
             onScopeCheck: async (verdict, evidence, reason) => { scopeChecks.push({ verdict, evidence, reason }) },
@@ -177,15 +199,21 @@ export async function runWikiReview(projectPath: string, config: LlmConfig, sign
           knowledgeItems.push(...await Promise.all(findings.map(findingItem)))
         }
         // 只有本批关系检查完整时才自动整理，避免遗漏冲突的部分材料触发合并。
-        acceptModule(complete ? await repairWikiReviewIssues(projectPath, "knowledge", knowledgeItems, config, schema, knownPaths, signal, onChanged) : knowledgeItems)
-        // 补充检查消费自动整理后的正文，不沿用修改前的片段。
+        if (!onlyRelations) acceptModule(complete ? await repairWikiReviewIssues(projectPath, "knowledge", knowledgeItems, config, schema, knownPaths, signal, onChanged) : knowledgeItems)
+        // 关联与补充均使用整理后的正文，关联建议不进入自动合并。
+        onProgress?.({ completed: processed, total: batches.length, detail: `知识关联检查：${batch.name}` })
         for (const segment of segments) {
           const refreshed = await Promise.all(segment.map(async (page) => {
             const text = await readFile(`${projectPath}/${page.path}`)
             if (await contentRevision(text) === page.revision) return page
             return { ...page, text, revision: await contentRevision(text), startLine: 1, endLine: text.split("\n").length }
           }))
-          const result = await checkSupplements({ ...common, materials: refreshed, targetPaths: refreshed.filter((page) => page.role === "page").map((page) => page.path), context })
+          const targetPaths = refreshed.filter(page => page.role === "page").map(page => page.path)
+          const relations = await checkKnowledgeRelations(projectPath, { ...common, materials: refreshed, targetPaths }, [...moduleItems.values()])
+          if (relations.status !== "complete") { complete = false; reasons.push(`${batch.name}：${relations.reason ?? "知识关联检查未完成"}`) }
+          acceptModule(await Promise.all(relations.issues.map(findingItem)))
+          if (onlyRelations) continue
+          const result = await checkSupplements({ ...common, materials: refreshed, targetPaths, context })
           if (result.status !== "complete") { complete = false; reasons.push(`${batch.name}：${result.reason ?? "知识补充检查未完成"}`) }
           acceptModule(await Promise.all(result.issues.map(findingItem)))
         }
@@ -194,6 +222,7 @@ export async function runWikiReview(projectPath: string, config: LlmConfig, sign
         checkpoint.dependencies = consumed.map(({ path, revision }) => ({ path, revision: automaticVersions.get(path) ?? revision }))
         if (!await checkpointDependenciesCurrent(projectPath, checkpoint.dependencies)) { complete = false; reasons.push(`${batch.name}：检查材料已变化，模块未标记完成`) }
         checkpoint.status = complete && !signal?.aborted && !loaded.errors.length ? "complete" : "incomplete"
+        if (checkpoint.status === "complete") delete checkpoint.relationOnly
         checkpoint.items = [...moduleItems.values()]
         checkpoint.reason = checkpoint.status === "complete" ? undefined : "模块存在未完成检查或证据变化"
         checkpoint.updatedAt = Date.now()

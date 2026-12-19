@@ -20,7 +20,7 @@ import { loadReviewItems, saveReviewItems } from "./persist"
 import { reviewIdFor, type ReviewItem } from "@/stores/review-store"
 import { ignoreAndArchiveIngestReview } from "./ingest-review-archive"
 import { withIngestPipeline } from "./ingest-pipeline"
-import { queueChangedConflicts, reconcilePublishedConflicts, reusePublishedConflicts } from "./conflict-recheck"
+import { queueChangedConflicts, reconcilePublishedConflicts, reusePublishedConflicts, sameConflict } from "./conflict-recheck"
 
 let project: Awaited<ReturnType<typeof createTempProject>>
 let release: (() => void) | undefined
@@ -425,6 +425,21 @@ describe("既有冲突的自动复核", () => {
     expect(retained?.evidenceHistory).toEqual(expect.arrayContaining([second.evidence, third.evidence]))
     expect(saved.filter((item) => item.supersededBy === firstId)).toHaveLength(2)
     expect(streamChat).not.toHaveBeenCalled()
+  })
+
+  it("原文未声明范围的两条冲突不会仅凭空范围被判为同一事项", () => {
+    const path = "wiki/concepts/scope.md"
+    const evidence = (text: string, startLine: number) => ({ path, text, revision: "rev-1", startLine, endLine: startLine })
+    const base = { type: "contradiction" as const, title: "空范围", description: "", options: [], resolved: false, createdAt: 1 }
+    const first: ReviewItem = { ...base, id: "first", affectedPages: [path], evidence: [evidence("支持批量同步。", 10), evidence("不支持批量同步。", 20)],
+      conflictReview: { subject: "同步", rule: "批量能力", version: "", conditions: "", claims: ["支持批量同步。", "不支持批量同步。"], reason: "需核对", impact: "影响调用" } }
+    const unrelated: ReviewItem = { ...first, id: "unrelated",
+      evidence: [evidence("支持实时同步。", 30), evidence("不支持实时同步。", 40)],
+      conflictReview: { ...first.conflictReview!, rule: "实时能力", claims: ["支持实时同步。", "不支持实时同步。"] } }
+
+    // 两条都未声明版本与条件：即使 label 相同也必须靠引文锚点区分，不能合并成一条。
+    expect(sameConflict(first, unrelated)).toBe(false)
+    expect(sameConflict(first, { ...unrelated, conflictReview: { ...unrelated.conflictReview!, rule: "批量能力" } })).toBe(false)
   })
 
   it("独立小节追加后自动更新版本，保留原冲突和可追溯引文，省去模型调用", async () => {

@@ -1,9 +1,10 @@
 /** 内容覆盖检查：对照来源、旧页及写入后正文；仅适用于入库。 */
 import type { LlmConfig } from "@/stores/wiki-store"
 import { streamChat } from "../llm-client"
-import { parseLlmJson } from "../llm-json"
+import { parseLlmJson, strictJsonObject } from "../llm-json"
 import { computeRemainingOutputBudget } from "../context-budget"
 import { withLlmStage } from "../llm-observer"
+import type { StructuredOutputSchema } from "../llm-providers"
 import { resolveReviewQuote } from "./evidence"
 import { contentRevision } from "../content-revision"
 import { failureResult, isReviewContentPath, type PageCheckIssue, type ReviewCheckLog, type ReviewCheckResult, type ReviewCheckScope } from "./types"
@@ -72,10 +73,38 @@ function parseIssue(value: unknown): PageCheckIssue {
   return { kind, description, sourceEvidence, pageEvidence, pages }
 }
 
+const COVERAGE_SCHEMA = {
+  name: "ingest_coverage",
+  schema: strictJsonObject({
+    summary: { type: "string" },
+    issues: { type: "array", items: strictJsonObject({
+      kind: { type: "string", enum: ["coverage"] },
+      description: { type: "string" },
+      sourceEvidence: { type: "string" },
+      pageEvidence: { type: "string" },
+      pages: { type: "array", items: { type: "string" } },
+    }) },
+  }),
+}
+const COVERAGE_QUOTE_SCHEMA = {
+  name: "ingest_coverage_quote",
+  schema: strictJsonObject({
+    summary: { type: "string" },
+    issues: { type: "array", items: strictJsonObject({ sourceEvidence: { type: "string" } }) },
+  }),
+}
+const COVERAGE_RECHECK_SCHEMA = {
+  name: "ingest_coverage_recheck",
+  schema: strictJsonObject({
+    summary: { type: "string" },
+    issues: { type: "array", items: strictJsonObject({ candidateId: { type: "string" } }) },
+  }),
+}
+
 const ACCEPTANCE_PROTOCOL = "\n只校验决定实际使用的事实、版本和条件。来源是否做过验证、提供过哪些材料或计划日后核查等入库过程信息，留存于运行记录，正文省略这些内容时不报覆盖问题。发现两个无法同时成立的关键主张时，交冲突检查核查，不要求正文补写待确认事项。如果本次写入新增了来源和旧页均未支持的优先级断言，将其标为 coverage，逐字引用与断言不符的来源原文和新增措辞。不要求裁定双方结论。\n初筛和证据恢复的引文约束：coverage 的 sourceEvidence 必须是 source 或 beforePages 中连续、逐字、可直接搜索的原文片段，不能附加行号、来源位置、说明、引号或转述。pageEvidence 若非空也应直接引用页面原文；完全遗漏时可为空。位置由程序计算。"
 
 /** 为入库审阅按完整输入后的剩余空间分配输出；容量不足时明确失败，不裁掉来源或页面。 */
-async function requestAcceptance(options: CoverageCheckOptions, system: string, input: object): Promise<string> {
+async function requestAcceptance(options: CoverageCheckOptions, system: string, input: object, structuredOutput: StructuredOutputSchema = COVERAGE_SCHEMA): Promise<string> {
   system += ACCEPTANCE_PROTOCOL
   const user = JSON.stringify(input)
   const { outputTokens } = computeRemainingOutputBudget(options.llmConfig.maxContextSize, system.length + user.length)
@@ -91,7 +120,7 @@ async function requestAcceptance(options: CoverageCheckOptions, system: string, 
     onToken: (token) => { output += token },
     onDone: (completion) => { if (completion?.truncated) failure = new Error("入库审阅响应被截断") },
     onError: (error) => { failure = error },
-  }, options.signal, { temperature: 0.1, reasoning: { mode: "off" }, max_tokens: outputTokens })
+  }, options.signal, { temperature: 0.1, reasoning: { mode: "off" }, max_tokens: outputTokens, structuredOutput })
   if (options.signal?.aborted) throw new Error("入库审阅已取消")
   if (failure) throw failure
   if (!output.trim()) throw new Error("入库审阅返回空响应")
@@ -99,14 +128,14 @@ async function requestAcceptance(options: CoverageCheckOptions, system: string, 
 }
 
 /** 协议校验失败时携带错误重试一次；完整材料重新核对，不补写缺失字段或吞掉问题。 */
-async function requestParsedAcceptance(options: CoverageCheckOptions, system: string, input: object): Promise<ReturnType<typeof parseAcceptance>> {
+async function requestParsedAcceptance(options: CoverageCheckOptions, system: string, input: object, structuredOutput?: StructuredOutputSchema): Promise<ReturnType<typeof parseAcceptance>> {
   let lastError: unknown
   for (let attempt = 0; attempt < 2; attempt++) {
     const correction = attempt
       ? `\n上次响应未通过协议校验：${JSON.stringify((lastError instanceof Error ? lastError.message : String(lastError)).slice(0, 1_024))}。这只是格式错误反馈，不是事实依据。请重新核对本次完整材料，仅返回一个合法 JSON 对象，必须包含非空字符串 summary 和 issues 数组；无问题时显式返回 issues: []，不要提前闭合对象或输出额外文本。`
       : ""
     // 网络、取消及截断错误不属于 JSON 协议纠正，交由上层明确报告。
-    const output = await requestAcceptance(options, system + correction, input)
+    const output = await requestAcceptance(options, system + correction, input, structuredOutput)
     try {
       return parseAcceptance(output)
     } catch (error) {
@@ -197,7 +226,7 @@ async function inspectCoverage(options: CoverageCheckOptions, round: { summaries
               : "只纠正 failedIssue 的无效字段，返回恰好一条完整的 coverage。"
             const retry = parseAcceptance(await requestAcceptance(options, `${options.prompt}\n${correction} 保留原候选的问题和范围，不重审整段或新增发现。`, {
               ...input, failedIssue: { index: itemIndex + 1, issue: raw, reason: initialReason },
-            }))
+            }, candidate ? COVERAGE_QUOTE_SCHEMA : COVERAGE_SCHEMA))
             if (retry.issues.length !== 1) throw new Error("定向恢复必须只返回原候选一条")
             const recovered = retry.issues[0] as Partial<PageCheckIssue> | null
             const issue = parseIssue(candidate ? { ...candidate, sourceEvidence: recovered?.sourceEvidence } : recovered)
@@ -227,7 +256,7 @@ async function inspectCoverage(options: CoverageCheckOptions, round: { summaries
           }
           const candidateIssues = result.issues.map((issue, index) => ({ ...issue, candidateId: `c${index + 1}` }))
           const candidates = new Map(candidateIssues.map(({ candidateId }, index) => [candidateId, result.issues[index]]))
-          const recheck = await requestParsedAcceptance(options, `${options.prompt}\n这是遗漏发布前的定向复查。只核对 candidateIssues 在 pages 与本组 relatedPages 中是否仍属于关键遗漏。issues 只列仍需保留的候选，每条只返回 {"candidateId":"候选编号"}。已有承载、非关键或证据不足的候选不返回。全部撤销时返回 issues: []。`, { ...input, relatedPages, candidateIssues })
+          const recheck = await requestParsedAcceptance(options, `${options.prompt}\n这是遗漏发布前的定向复查。只核对 candidateIssues 在 pages 与本组 relatedPages 中是否仍属于关键遗漏。issues 只列仍需保留的候选，每条只返回 {"candidateId":"候选编号"}。已有承载、非关键或证据不足的候选不返回。全部撤销时返回 issues: []。`, { ...input, relatedPages, candidateIssues }, COVERAGE_RECHECK_SCHEMA)
           result.summary = recheck.summary
           const retained = new Set<PageCheckIssue>()
           for (const [itemIndex, raw] of recheck.issues.entries()) {

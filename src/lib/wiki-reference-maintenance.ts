@@ -20,6 +20,15 @@ export function referenceContext(projectPath: string, paths: string[], targets: 
 const canonical = (target: string) => target.trim().replace(/\\/g, "/").replace(/^(?:\.\/)+/, "").replace(/^wiki\//, "").replace(/\.md$/i, "")
 const stem = (path: string) => canonical(path).split("/").pop()!
 const safePath = (path: string) => /^wiki\/.+\.md$/.test(path) && !/[\\:\x00-\x1f]/.test(path) && path.split("/").every((part) => part && !part.startsWith("."))
+const withoutVersionBrackets = (name: string) => canonical(name).replace(/(?:\((\d{4,8})\)|（(\d{4,8})）)$/, "$1$2")
+
+function redirectNames(name: string): string[] {
+  const bare = withoutVersionBrackets(name)
+  const suffix = bare.match(/(?<!\d)(\d{4,8})$/)?.[1]
+  if (!suffix) return [name]
+  const prefix = bare.slice(0, -suffix.length)
+  return [name, bare, `${prefix}(${suffix})`, `${prefix}（${suffix}）`]
+}
 
 /** 唯一名称才可解析；重名不猜测，也不通过语义相似度替换引用。 */
 function resolver(pages: ReferencePage[]) {
@@ -81,7 +90,7 @@ export async function maintainWikiReferences(
   projectPath: string, writtenPaths: string[], redirects: ReadonlyMap<string, string>, runId?: string,
   onChanged?: (path: string) => void,
 ): Promise<string[]> {
-  const context = await referenceContext(projectPath, writtenPaths, [...redirects.keys()])
+  const context = await referenceContext(projectPath, writtenPaths, [...new Set([...redirects.keys()].flatMap(redirectNames))])
   const paths = context.pages.map((page) => page.path)
   const resolve = resolver(context.pages)
   const mapping = new Map<string, string>()
@@ -97,6 +106,15 @@ export async function maintainWikiReferences(
     if (!safePath(target) || !paths.includes(target)) throw new Error(`引用重定向目标不存在：${target}`)
     mapping.set(canonical(from), target)
   }
+  const liveNames = new Set(context.pages.flatMap((page) =>
+    [page.path, stem(page.path), ...page.names].map(withoutVersionBrackets)))
+  const variants = new Map<string, string | null>()
+  for (const [from, target] of mapping) {
+    const key = withoutVersionBrackets(from)
+    if (liveNames.has(key)) continue
+    if (!variants.has(key)) variants.set(key, target)
+    else if (variants.get(key) !== target) variants.set(key, null)
+  }
   const titles = new Map<string, string>()
   for (const page of context.pages) for (const name of page.names) if (resolve(name, "") === page.path) titles.set(name, page.path)
   const targetContents = new Map<string, string>()
@@ -111,7 +129,7 @@ export async function maintainWikiReferences(
       const rewrite = (raw: string): string => {
         const hash = raw.indexOf("#")
         const name = hash < 0 ? raw : raw.slice(0, hash)
-        const target = mapping.get(canonical(name))
+        const target = mapping.get(canonical(name)) ?? variants.get(withoutVersionBrackets(name))
         if (!target) return raw
         const anchor = hash < 0 ? "" : raw.slice(hash + 1)
         if (anchor && !hasWikiSection(targetContents.get(target)!, anchor)) return raw
